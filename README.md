@@ -1,93 +1,51 @@
 # Liang
 
-Python project for simulated Binance trading experiments using `python-binance`.
+Local workspace for Binance Spot demo/testnet experiments.
 
-This repository is intended for paper trading and Binance Spot Testnet workflows only. Do not connect it to a live Binance account or commit API keys.
+This repository currently keeps only environment-variable setup files and documentation. Trading code has been cleared and should be rebuilt from a clean baseline.
 
-## Setup
+## Environment Variables
 
-Create and use the project virtual environment:
+The project uses these variable names for Binance Spot demo/testnet credentials:
 
-```powershell
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install -r requirements.txt
+```text
+BINANCE_TESTNET_API_KEY=replace-with-demo-or-testnet-api-key
+BINANCE_TESTNET_API_SECRET=replace-with-demo-or-testnet-api-secret
 ```
 
-If PowerShell blocks activation, use the virtual environment Python directly:
+Use demo/testnet credentials only. Do not use live Binance account credentials in this repository.
 
-```powershell
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-```
+## Option 1: Local `.env`
 
-## Testnet Credentials
-
-Create a local `.env` file from `.env.example` and paste Binance Spot Testnet credentials only:
+Create a local `.env` file from `.env.example`:
 
 ```powershell
 Copy-Item .env.example .env
+notepad .env
 ```
 
-Required variables:
+`.env` is ignored by git. `.env.example` is safe to commit because it contains placeholders only.
+
+## Option 2: Persistent Windows Variables
+
+Run `configure_testnet_env.bat` as Administrator:
+
+1. Right-click `configure_testnet_env.bat`.
+2. Choose `Run as administrator`.
+3. Enter the Binance Spot demo/testnet API key.
+4. Enter the Binance Spot demo/testnet API secret.
+5. Open a new terminal before running any future project command.
+
+The script saves machine-level Windows environment variables:
 
 ```text
-BINANCE_TESTNET_API_KEY=replace-with-testnet-api-key
-BINANCE_TESTNET_API_SECRET=replace-with-testnet-api-secret
-```
-
-The `.env` file is ignored by git. Do not put real Binance account keys in this project.
-
-## Spot MVP Usage
-
-Show non-zero Spot Testnet balances:
-
-```powershell
-.\.venv\Scripts\python.exe -m spot_mvp account
-```
-
-Show a ticker:
-
-```powershell
-.\.venv\Scripts\python.exe -m spot_mvp ticker --symbol BTCUSDT
-```
-
-Preview a market buy without submitting it:
-
-```powershell
-.\.venv\Scripts\python.exe -m spot_mvp order --symbol BTCUSDT --side BUY --type MARKET --quote-quantity 10
-```
-
-Submit a real Binance Spot Testnet market buy:
-
-```powershell
-.\.venv\Scripts\python.exe -m spot_mvp order --symbol BTCUSDT --side BUY --type MARKET --quote-quantity 10 --confirm-testnet-order
-```
-
-Submit a real Binance Spot Testnet limit sell:
-
-```powershell
-.\.venv\Scripts\python.exe -m spot_mvp order --symbol BTCUSDT --side SELL --type LIMIT --quantity 0.001 --price 70000 --confirm-testnet-order
+BINANCE_TESTNET_API_KEY
+BINANCE_TESTNET_API_SECRET
 ```
 
 ## Safety Notes
 
-- This code is testnet-only. The Binance client is created with `testnet=True`.
-- The CLI has no mainnet mode, no live trading flag, and no configurable production base URL.
-- Orders are dry-run previews unless `--confirm-testnet-order` is present.
-- A confirmed order can still change your Binance Spot Testnet balances.
-- Use Binance Spot Testnet API keys only. Never use mainnet keys here.
 - Keep credentials in local environment variables or an untracked `.env` file.
 - Never commit secrets, account identifiers, `.env`, logs, caches, or virtual environment files.
-
-## Tests
-
-Run the unit tests with the project virtual environment:
-
-```powershell
-.\.venv\Scripts\python.exe -m unittest
-```
-
-## Dependencies
-
-- `python-binance`
-- `python-dotenv`
+- Use Binance Spot demo/testnet keys only unless the project scope is explicitly changed.
+- Do not add live trading, mainnet order execution, or real-account integration without an explicit scope change.
