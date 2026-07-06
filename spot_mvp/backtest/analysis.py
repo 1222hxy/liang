@@ -945,6 +945,38 @@ def percent_return(initial: float, final: float) -> float:
     return round(final / initial - 1, 6)
 
 
+def approximate_sharpe(equity_series: list[dict[str, Any]]) -> float:
+    returns = []
+    for previous, current in zip(equity_series, equity_series[1:]):
+        base = float(previous["value"])
+        if base > 0:
+            returns.append(float(current["value"]) / base - 1)
+    if len(returns) < 2:
+        return 0.0
+    mean = sum(returns) / len(returns)
+    variance = sum((item - mean) ** 2 for item in returns) / (len(returns) - 1)
+    stdev = math.sqrt(variance)
+    if stdev <= 0:
+        return 0.0
+    return round((mean / stdev) * math.sqrt(252), 6)
+
+
+def reliability_score_from_costs(
+    *,
+    fees: float,
+    slippage: float,
+    uses_snapshot: bool,
+    uses_delayed_execution: bool,
+) -> int:
+    score = 25
+    score += 20 if fees > 0 else 4
+    score += 20 if slippage > 0 else 4
+    score += 20 if uses_delayed_execution else 8
+    score += 10 if uses_snapshot else 0
+    score += 5 if uses_delayed_execution else 0
+    return min(100, max(0, score))
+
+
 def sensitivity_rows(summary: dict[str, Any], cost_key: str) -> list[dict[str, Any]]:
     initial = float(summary.get("initialCapital") or 0.0)
     net_profit = float(summary.get("netProfit") or 0.0)
@@ -1366,6 +1398,17 @@ def summarize_report(
     gross_profit = sum(max(0.0, float(trade["pnl"])) for trade in trades)
     gross_loss = abs(sum(min(0.0, float(trade["pnl"])) for trade in trades))
     win_count = sum(1 for trade in trades if float(trade["pnl"]) >= 0)
+    net_profit = final_capital - initial_capital
+    total_trading_cost = total_fees + total_slippage
+    gross_return = 0.0 if initial_capital == 0 else (final_capital + total_trading_cost) / initial_capital - 1
+    after_fees_return = 0.0 if initial_capital == 0 else (final_capital + total_slippage) / initial_capital - 1
+    cost_to_profit = total_trading_cost / net_profit if abs(net_profit) > 1e-12 else 0.0
+    reliability_score = reliability_score_from_costs(
+        fees=total_fees,
+        slippage=total_slippage,
+        uses_snapshot=True,
+        uses_delayed_execution=True,
+    )
     peak = equity_series[0]["value"]
     for point in equity_series:
         peak = max(peak, point["value"])
@@ -1376,16 +1419,23 @@ def summarize_report(
     return {
         "initialCapital": round(initial_capital, 6),
         "finalCapital": round(final_capital, 6),
-        "netProfit": round(final_capital - initial_capital, 6),
+        "netProfit": round(net_profit, 6),
+        "grossReturn": round(gross_return, 6),
+        "afterFeesReturn": round(after_fees_return, 6),
+        "netReturn": round(total_return, 6),
         "totalReturn": round(total_return, 6),
         "annualizedReturn": round(annualized, 6),
         "maxDrawdown": round(abs(max_drawdown), 6),
+        "sharpeRatio": approximate_sharpe(equity_series),
         "maxDrawdownAmount": round(abs(max_drawdown_amount), 6),
         "winRate": round(win_count / len(trades), 6) if trades else 0.0,
         "profitFactor": round(gross_profit / gross_loss, 6) if gross_loss > 0 else 0.0,
         "tradeCount": len(trades),
         "fees": round(total_fees, 6),
         "slippage": round(total_slippage, 6),
+        "totalTradingCost": round(total_trading_cost, 6),
+        "costToProfitRatio": round(cost_to_profit, 6),
+        "reliabilityScore": reliability_score,
         "avgHoldingMinutes": round(sum(trade["holdingMinutes"] for trade in trades) / len(trades), 2)
         if trades
         else 0.0,
