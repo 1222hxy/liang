@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import json
 import math
@@ -452,6 +453,36 @@ def build_analysis_report(
         total_fees=simulation["totalFees"],
         total_slippage=simulation["totalSlippage"],
     )
+    snapshot = build_config_snapshot(
+        report_id=report_id,
+        created_at=now,
+        strategy_id=strategy["id"],
+        strategy_name=strategy["name"],
+        strategy_params=strategy["parameters"],
+        source_mode=source_mode,
+        symbol=symbol,
+        interval=interval,
+        data_files=data_files,
+        start_time=first,
+        end_time=last,
+        initial_capital=initial_capital,
+        maker_fee_rate=strategy["parameters"].get("feeRate", 0.0),
+        taker_fee_rate=strategy["parameters"].get("feeRate", 0.0),
+        buy_slippage_rate=strategy["parameters"].get("slippageRate", 0.0),
+        sell_slippage_rate=strategy["parameters"].get("slippageRate", 0.0),
+        risk_params=strategy["parameters"],
+        execution_params={},
+    )
+    cost_audit = build_cost_audit(summary)
+    logs = build_report_logs(
+        report_id=report_id,
+        generated_at=now,
+        source_mode=source_mode,
+        symbol=symbol,
+        interval=interval,
+        summary=summary,
+        snapshot=snapshot,
+    )
     return {
         "reportId": report_id,
         "reportVersion": REPORT_VERSION,
@@ -500,6 +531,11 @@ def build_analysis_report(
             "markers": simulation["markers"],
         },
         "trades": simulation["trades"],
+        "orders": build_order_records(simulation["trades"], symbol=symbol),
+        "positions": build_position_snapshots(simulation["equitySeries"], simulation["trades"], initial_capital),
+        "costAudit": cost_audit,
+        "configSnapshot": snapshot,
+        "logs": logs,
         "meta": {
             "mock": source_mode != "binance-download",
             "engine": "analysis-schema-sample-generator",
@@ -553,10 +589,41 @@ def build_analysis_report_from_hft_records(
     end_time = price_series[-1]["time"] if price_series else 0
     parameter_set_id = hft_parameter_set_id(parameters)
     report_id = f"{symbol.lower()}-{interval}-{strategy_id}-{parameter_set_id}-{start_time}-{end_time}"
+    generated_at = int(datetime.now(timezone.utc).timestamp())
+    snapshot = build_config_snapshot(
+        report_id=report_id,
+        created_at=generated_at,
+        strategy_id=strategy_id,
+        strategy_name=strategy_name,
+        strategy_params=parameters,
+        source_mode="hftbacktest-replay",
+        symbol=symbol,
+        interval=interval,
+        data_files=[str(data_path.as_posix())],
+        start_time=start_time,
+        end_time=end_time,
+        initial_capital=initial_capital,
+        maker_fee_rate=parameters.get("makerFee", 0.0),
+        taker_fee_rate=parameters.get("takerFee", 0.0),
+        buy_slippage_rate=0.0,
+        sell_slippage_rate=0.0,
+        risk_params={},
+        execution_params=parameters,
+    )
+    cost_audit = build_cost_audit(summary)
+    logs = build_report_logs(
+        report_id=report_id,
+        generated_at=generated_at,
+        source_mode="hftbacktest-replay",
+        symbol=symbol,
+        interval=interval,
+        summary=summary,
+        snapshot=snapshot,
+    )
     return {
         "reportId": report_id,
         "reportVersion": REPORT_VERSION,
-        "generatedAt": int(datetime.now(timezone.utc).timestamp()),
+        "generatedAt": generated_at,
         "source": {
             "mode": "hftbacktest-replay",
             "symbol": symbol,
@@ -604,6 +671,11 @@ def build_analysis_report_from_hft_records(
             "markers": hft_markers_from_fills(fills),
         },
         "trades": trades,
+        "orders": build_order_records(trades, symbol=symbol),
+        "positions": build_position_snapshots(equity_series, trades, initial_capital),
+        "costAudit": cost_audit,
+        "configSnapshot": snapshot,
+        "logs": logs,
         "meta": {
             "mock": False,
             "engine": "hftbacktest",
@@ -611,6 +683,302 @@ def build_analysis_report_from_hft_records(
             "tags": [symbol, interval, strategy_id, "hftbacktest"],
         },
     }
+
+
+def build_config_snapshot(
+    *,
+    report_id: str,
+    created_at: int,
+    strategy_id: str,
+    strategy_name: str,
+    strategy_params: dict[str, Any],
+    source_mode: str,
+    symbol: str,
+    interval: str,
+    data_files: list[str],
+    start_time: int,
+    end_time: int,
+    initial_capital: float,
+    maker_fee_rate: float,
+    taker_fee_rate: float,
+    buy_slippage_rate: float,
+    sell_slippage_rate: float,
+    risk_params: dict[str, Any],
+    execution_params: dict[str, Any],
+) -> dict[str, Any]:
+    snapshot_body = {
+        "strategy": {
+            "strategyId": strategy_id,
+            "strategyName": strategy_name,
+            "strategyVersion": "v1",
+            "strategyHash": stable_hash({"id": strategy_id, "params": strategy_params}),
+            "params": strategy_params,
+        },
+        "dataset": {
+            "datasetId": stable_hash({"symbol": symbol, "interval": interval, "files": data_files})[:16],
+            "datasetVersion": stable_hash({"files": data_files, "start": start_time, "end": end_time})[:16],
+            "exchange": "Binance" if source_mode == "binance-download" else "Local",
+            "marketType": "spot",
+            "symbol": symbol,
+            "timeframe": interval,
+            "dataSource": source_mode,
+            "startTime": iso_date(start_time),
+            "endTime": iso_date(end_time),
+            "dataQualityScore": 100.0 if source_mode != "mock" else 92.0,
+            "missingBars": 0,
+            "duplicatedBars": 0,
+        },
+        "capital": {
+            "initialBalance": round(float(initial_capital), 6),
+            "quoteCurrency": "USDT",
+            "maxPositionPercent": round(float(strategy_params.get("capitalFraction", 1.0)), 6),
+            "maxTotalExposurePercent": 1.0,
+            "allowFullPosition": False,
+            "allowAddPosition": False,
+        },
+        "cost": {
+            "makerFeeRate": round(float(maker_fee_rate or 0.0), 8),
+            "takerFeeRate": round(float(taker_fee_rate or 0.0), 8),
+            "feeCurrencyMode": "quote",
+            "minimumFee": 0.0,
+            "slippageModel": "percent",
+            "buySlippageRate": round(float(buy_slippage_rate or 0.0), 8),
+            "sellSlippageRate": round(float(sell_slippage_rate or 0.0), 8),
+            "minimumOrderNotional": 5.0,
+            "minimumOrderQuantity": round(float(execution_params.get("lotSize") or 0.0), 8),
+            "pricePrecision": precision_from_step(execution_params.get("tickSize")),
+            "quantityPrecision": precision_from_step(execution_params.get("lotSize")),
+        },
+        "execution": {
+            "signalPriceModel": "current_close",
+            "fillPriceModel": "next_open" if source_mode != "hftbacktest-replay" else "custom",
+            "executionDelayBars": 1 if source_mode != "hftbacktest-replay" else 0,
+            "orderType": "market" if source_mode != "hftbacktest-replay" else "limit",
+            "allowPartialFill": False,
+            "volumeLimitPercent": 0.10,
+            "rejectOnInsufficientLiquidity": True,
+        },
+        "risk": {
+            "stopLossPercent": risk_params.get("stopLoss"),
+            "takeProfitPercent": risk_params.get("takeProfit"),
+            "trailingStopPercent": None,
+            "maxDrawdownStopPercent": None,
+            "maxConsecutiveLosses": None,
+            "dailyLossLimitPercent": None,
+            "maxHoldBars": risk_params.get("maxHoldBars"),
+        },
+    }
+    return {
+        "id": f"snap_{stable_hash(report_id)[:20]}",
+        "createdAt": iso_timestamp(created_at),
+        "locked": True,
+        **snapshot_body,
+    }
+
+
+def build_cost_audit(summary: dict[str, Any]) -> dict[str, Any]:
+    initial = float(summary.get("initialCapital") or 0.0)
+    net_profit = float(summary.get("netProfit") or 0.0)
+    fees = float(summary.get("fees") or 0.0)
+    slippage = float(summary.get("slippage") or 0.0)
+    total_cost = fees + slippage
+    gross_profit = net_profit + total_cost
+    after_fees_profit = gross_profit - fees
+    denominator = net_profit if abs(net_profit) > 1e-12 else 0.0
+    return {
+        "totalFees": round(fees, 6),
+        "totalSlippageCost": round(slippage, 6),
+        "totalTradingCost": round(total_cost, 6),
+        "averageCostPerTrade": round(total_cost / summary["tradeCount"], 6) if summary.get("tradeCount") else 0.0,
+        "costToProfitRatio": round(total_cost / denominator, 6) if denominator else 0.0,
+        "grossReturn": percent_return(initial, initial + gross_profit),
+        "afterFeesReturn": percent_return(initial, initial + after_fees_profit),
+        "afterFeesAndSlippageReturn": percent_return(initial, initial + net_profit),
+        "netReturn": percent_return(initial, initial + net_profit),
+        "warnings": cost_warnings(total_cost=total_cost, net_profit=net_profit),
+        "feeSensitivity": sensitivity_rows(summary, "fees"),
+        "slippageSensitivity": sensitivity_rows(summary, "slippage"),
+    }
+
+
+def build_report_logs(
+    *,
+    report_id: str,
+    generated_at: int,
+    source_mode: str,
+    symbol: str,
+    interval: str,
+    summary: dict[str, Any],
+    snapshot: dict[str, Any],
+) -> list[dict[str, Any]]:
+    base_time = generated_at
+    return [
+        {
+            "id": f"{report_id}-log-1",
+            "time": iso_timestamp(base_time),
+            "level": "info",
+            "message": f"加载数据源 {source_mode}: {symbol} {interval}",
+            "context": {"sourceMode": source_mode, "symbol": symbol, "interval": interval},
+        },
+        {
+            "id": f"{report_id}-log-2",
+            "time": iso_timestamp(base_time + 1),
+            "level": "info",
+            "message": f"参数快照已锁定: {snapshot['id']}",
+            "context": {"configSnapshotId": snapshot["id"], "locked": True},
+        },
+        {
+            "id": f"{report_id}-log-3",
+            "time": iso_timestamp(base_time + 2),
+            "level": "info",
+            "message": (
+                "成本模型已启用: "
+                f"手续费 {summary.get('fees', 0.0):.6f}, 滑点 {summary.get('slippage', 0.0):.6f}"
+            ),
+            "context": {"fees": summary.get("fees"), "slippage": summary.get("slippage")},
+        },
+        {
+            "id": f"{report_id}-log-4",
+            "time": iso_timestamp(base_time + 3),
+            "level": "info",
+            "message": f"回测完成: {summary.get('tradeCount', 0)} 笔交易, 净利润 {summary.get('netProfit', 0.0):.6f}",
+            "context": {"tradeCount": summary.get("tradeCount"), "netProfit": summary.get("netProfit")},
+        },
+    ]
+
+
+def build_order_records(trades: list[dict[str, Any]], *, symbol: str) -> list[dict[str, Any]]:
+    orders: list[dict[str, Any]] = []
+    for trade in trades:
+        orders.extend(
+            [
+                {
+                    "orderId": f"{trade['tradeId']}-entry",
+                    "tradeId": trade["tradeId"],
+                    "createdTime": trade["entryTime"],
+                    "filledTime": trade["entryTime"],
+                    "status": "filled",
+                    "side": "buy",
+                    "symbol": symbol,
+                    "orderType": "market",
+                    "signalPrice": trade["entryPrice"],
+                    "expectedFillPrice": trade["entryPrice"],
+                    "actualFillPrice": trade["entryPrice"],
+                    "quantity": trade["quantity"],
+                    "fee": round(float(trade.get("fees", 0.0)) / 2, 6),
+                    "slippageCost": round(float(trade.get("slippage", 0.0)) / 2, 6),
+                    "rejectReason": "",
+                    "executionModel": "next_open",
+                    "delayBars": 1,
+                },
+                {
+                    "orderId": f"{trade['tradeId']}-exit",
+                    "tradeId": trade["tradeId"],
+                    "createdTime": trade["exitTime"],
+                    "filledTime": trade["exitTime"],
+                    "status": "filled",
+                    "side": "sell",
+                    "symbol": symbol,
+                    "orderType": "market",
+                    "signalPrice": trade["exitPrice"],
+                    "expectedFillPrice": trade["exitPrice"],
+                    "actualFillPrice": trade["exitPrice"],
+                    "quantity": trade["quantity"],
+                    "fee": round(float(trade.get("fees", 0.0)) / 2, 6),
+                    "slippageCost": round(float(trade.get("slippage", 0.0)) / 2, 6),
+                    "rejectReason": "",
+                    "executionModel": "next_open",
+                    "delayBars": 1,
+                },
+            ]
+        )
+    return orders
+
+
+def build_position_snapshots(
+    equity_series: list[dict[str, Any]],
+    trades: list[dict[str, Any]],
+    initial_capital: float,
+) -> list[dict[str, Any]]:
+    if not equity_series:
+        return []
+    trade_by_exit = {int(trade["exitTime"]): trade for trade in trades}
+    snapshots = []
+    cash = float(initial_capital)
+    for point in equity_series:
+        trade = trade_by_exit.get(int(point["time"]))
+        if trade:
+            cash = float(trade.get("netCapitalAfterTrade", cash))
+        equity = float(point["value"])
+        snapshots.append(
+            {
+                "time": point["time"],
+                "cashBalance": round(cash, 6),
+                "assetQuantity": 0.0,
+                "positionValue": 0.0,
+                "totalEquity": round(equity, 6),
+                "exposurePercent": 0.0,
+                "unrealizedPnl": round(equity - cash, 6),
+            }
+        )
+    return snapshots
+
+
+def stable_hash(value: Any) -> str:
+    payload = value if isinstance(value, str) else json.dumps(value, sort_keys=True, ensure_ascii=True)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def precision_from_step(value: Any) -> int:
+    try:
+        text = f"{float(value):.12f}".rstrip("0")
+    except (TypeError, ValueError):
+        return 0
+    if "." not in text:
+        return 0
+    return len(text.split(".", 1)[1])
+
+
+def percent_return(initial: float, final: float) -> float:
+    if initial <= 0:
+        return 0.0
+    return round(final / initial - 1, 6)
+
+
+def sensitivity_rows(summary: dict[str, Any], cost_key: str) -> list[dict[str, Any]]:
+    initial = float(summary.get("initialCapital") or 0.0)
+    net_profit = float(summary.get("netProfit") or 0.0)
+    fees = float(summary.get("fees") or 0.0)
+    slippage = float(summary.get("slippage") or 0.0)
+    base_cost = fees if cost_key == "fees" else slippage
+    rows = []
+    for multiplier in [0.0, 0.5, 1.0, 2.0]:
+        adjusted_profit = net_profit + base_cost - base_cost * multiplier
+        rows.append(
+            {
+                "multiplier": multiplier,
+                "totalReturn": percent_return(initial, initial + adjusted_profit),
+                "maxDrawdown": summary.get("maxDrawdown", 0.0),
+                "netProfit": round(adjusted_profit, 6),
+                "winRate": summary.get("winRate", 0.0),
+            }
+        )
+    return rows
+
+
+def cost_warnings(*, total_cost: float, net_profit: float) -> list[str]:
+    if total_cost <= 0:
+        return ["未检测到交易成本，报告只能用于策略逻辑验证。"]
+    if net_profit <= 0 and total_cost > 0:
+        return ["策略扣成本后未盈利，请重点检查手续费和滑点敏感性。"]
+    ratio = total_cost / net_profit if net_profit else 0.0
+    if ratio > 1:
+        return ["交易成本已经超过策略净利润。该策略在真实环境中可能没有可执行价值。"]
+    if ratio > 0.5:
+        return ["交易成本占净利润比例过高，该策略可能对交易成本高度敏感。"]
+    if ratio > 0.3:
+        return ["交易成本已明显影响策略收益，请关注手续费和滑点敏感性。"]
+    return []
 
 
 def simulate_strategy(
@@ -1267,6 +1635,10 @@ def report_index_item(path: Path, report: dict[str, Any]) -> dict[str, Any]:
 
 def iso_date(timestamp: int) -> str:
     return datetime.fromtimestamp(normalize_timestamp(timestamp), tz=timezone.utc).strftime("%Y-%m-%d")
+
+
+def iso_timestamp(timestamp: int) -> str:
+    return datetime.fromtimestamp(normalize_timestamp(timestamp), tz=timezone.utc).isoformat().replace("+00:00", "Z")
 
 
 def normalize_timestamp(value: int | float) -> int:

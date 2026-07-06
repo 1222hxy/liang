@@ -156,6 +156,14 @@ def test_generate_analysis_bundle_creates_mock_reports():
     assert report["summary"]["initialCapital"] == 10_000
     assert report["summary"]["tradeCount"] >= 1
     assert report["summary"]["maxDrawdown"] >= 0
+    assert report["summary"]["totalTradingCost"] == report["summary"]["fees"] + report["summary"]["slippage"]
+    assert report["costAudit"]["netReturn"] == report["summary"]["totalReturn"]
+    assert report["configSnapshot"]["locked"] is True
+    assert report["configSnapshot"]["cost"]["slippageModel"] == "percent"
+    assert report["logs"]
+    assert "参数快照已锁定" in report["logs"][1]["message"]
+    assert report["orders"]
+    assert report["positions"]
     assert report["series"]["price"]
     assert report["series"]["equity"]
     assert report["trades"][0]["exitReason"]
@@ -197,6 +205,11 @@ def test_build_analysis_report_from_hft_records_reconstructs_trades():
 
     assert report["source"]["mode"] == "hftbacktest-replay"
     assert report["summary"]["tradeCount"] == 1
+    assert report["costAudit"]["totalTradingCost"] >= report["summary"]["fees"]
+    assert report["configSnapshot"]["dataset"]["dataSource"] == "hftbacktest-replay"
+    assert report["configSnapshot"]["locked"] is True
+    assert report["orders"][0]["status"] == "filled"
+    assert report["positions"]
     assert report["trades"][0]["direction"] == "LONG"
     assert report["trades"][0]["exitReason"] == "position-flattened"
     assert report["series"]["markers"][0]["side"] == "BUY"
