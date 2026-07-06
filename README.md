@@ -12,14 +12,16 @@ It does not use `https://testnet.binance.vision`.
 
 ## Environment Variables
 
-The project uses these variable names for Binance Spot demo credentials:
+The project uses product-neutral variable names for Binance demo credentials:
 
 ```text
-BINANCE_DEMO_API_KEY=replace-with-demo-api-key
-BINANCE_DEMO_API_SECRET=replace-with-demo-api-secret
+BINANCE_DEMO_API_KEY=replace-with-binance-demo-api-key
+BINANCE_DEMO_API_SECRET=replace-with-binance-demo-api-secret
 ```
 
 Use Binance demo credentials only. Do not use live Binance account credentials in this repository.
+
+These names are intentionally not spot-specific. Binance spot and futures demo/testnet workflows can use the same Binance credential pair for the same environment; this app currently only calls Spot demo endpoints.
 
 ## Option 1: Local `.env`
 
@@ -37,8 +39,8 @@ notepad .env
 Run `configure_demo_env.bat`:
 
 1. Double-click `configure_demo_env.bat`, or run it from PowerShell or Command Prompt.
-2. Enter the Binance Spot demo API key.
-3. Enter the Binance Spot demo API secret.
+2. Enter the Binance demo API key.
+3. Enter the Binance demo API secret.
 4. Open a new terminal before running any future project command.
 
 The script saves user-level Windows environment variables:
@@ -84,5 +86,5 @@ Place an order on the demo API only:
 
 - Keep credentials in local environment variables or an untracked `.env` file.
 - Never commit secrets, account identifiers, `.env`, logs, caches, or virtual environment files.
-- Use Binance Spot demo keys only unless the project scope is explicitly changed.
+- Use Binance demo keys only unless the project scope is explicitly changed.
 - Do not add live trading, mainnet order execution, or real-account integration without an explicit scope change.

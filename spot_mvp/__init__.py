@@ -1,2 +1,1 @@
-"""Minimal Binance Spot demo API client."""
-
+"""Minimal Binance demo API client for Spot endpoints."""
