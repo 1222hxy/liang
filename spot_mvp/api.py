@@ -1,0 +1,1339 @@
+import asyncio
+import json
+import re
+import time
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any, Literal
+
+import httpx
+from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import Response
+from pydantic import BaseModel, Field
+
+from binance_common.errors import Error as BinanceSDKError
+from binance_sdk_spot.rest_api.models import (
+    NewOrderSideEnum,
+    NewOrderTimeInForceEnum,
+    NewOrderTypeEnum,
+    OrderTestSideEnum,
+    OrderTestTimeInForceEnum,
+    OrderTestTypeEnum,
+)
+
+from .cli import (
+    API_KEY_ENV,
+    API_SECRET_ENV,
+    DEMO_REST_BASE_URL,
+    build_client,
+    response_payload,
+    to_jsonable,
+)
+from .network import ensure_binance_no_proxy
+
+APP_ROOT = Path(__file__).resolve().parent.parent
+DATA_ROOT = APP_ROOT / "data"
+REPORTS_ROOT = APP_ROOT / "reports"
+ANALYSIS_REPORTS_ROOT = REPORTS_ROOT / "backtests"
+HFT_RAW_REPORTS_ROOT = REPORTS_ROOT / "hft-raw"
+BINANCE_PUBLIC_REST_BASE_URLS = (
+    "https://data-api.binance.vision",
+    "https://api.binance.com",
+)
+BINANCE_PUBLIC_WS_BASE_URLS = (
+    "wss://data-stream.binance.vision/stream",
+    "wss://stream.binance.com:443/stream",
+    "wss://stream.binance.com:9443/stream",
+)
+MARKET_INTERVALS = {"1m", "5m", "15m", "1h", "4h", "1d"}
+MARKET_DEPTH_LEVELS = {5, 10, 20}
+MARKET_BASE_PRIORITY = [
+    "BTC",
+    "ETH",
+    "BNB",
+    "SOL",
+    "XRP",
+    "DOGE",
+    "ADA",
+    "TRX",
+    "LINK",
+    "AVAX",
+    "DOT",
+    "LTC",
+    "BCH",
+]
+SYMBOL_RE = re.compile(r"^[A-Z0-9]{3,20}$")
+ASSET_RE = re.compile(r"^[A-Z0-9]{1,20}$")
+
+app = FastAPI(title="Liang Trading Workbench API", version="0.1.0")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "http://localhost:7584",
+        "http://127.0.0.1:7584",
+        "http://localhost:7586",
+        "http://127.0.0.1:7586",
+    ],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+class ApiError(BaseModel):
+    detail: str
+
+
+class OrderRequest(BaseModel):
+    symbol: str = "BTCUSDT"
+    side: Literal["BUY", "SELL"]
+    type: Literal["MARKET", "LIMIT", "LIMIT_MAKER"] = "MARKET"
+    quantity: float | None = None
+    quote_order_qty: float | None = Field(default=None, alias="quoteOrderQty")
+    price: float | None = None
+    time_in_force: Literal["GTC", "IOC", "FOK"] | None = Field(
+        default=None, alias="timeInForce"
+    )
+    recv_window: float = Field(default=5000, alias="recvWindow")
+    confirm: bool = False
+
+
+class CancelAllOrdersRequest(BaseModel):
+    symbol: str = "BTCUSDT"
+    recv_window: float = Field(default=5000, alias="recvWindow")
+    confirm: bool = False
+
+
+class FundPoolItem(BaseModel):
+    id: str
+    name: str
+    asset: str = "USDT"
+    available: float = 0
+    reserved: float = 0
+    target_percent: float | None = Field(default=None, alias="targetPercent")
+    note: str = ""
+
+
+class FundPoolRequest(BaseModel):
+    items: list[FundPoolItem] = Field(default_factory=list)
+
+
+class TinyMakerRequest(BaseModel):
+    data: str = "data/hft/BTCUSDT-quick-feed.npz"
+    output: str = "reports/BTCUSDT-tiny-maker-web.npz"
+    tick_size: float = Field(default=0.01, alias="tickSize")
+    lot_size: float = Field(default=0.00001, alias="lotSize")
+    maker_fee: float = Field(default=0.001, alias="makerFee")
+    taker_fee: float = Field(default=0.001, alias="takerFee")
+    order_qty: float = Field(default=0.0001, alias="orderQty")
+    interval_ns: int = Field(default=1_000_000_000, alias="intervalNs")
+    max_steps: int = Field(default=1000, alias="maxSteps")
+
+
+class BacktestAnalysisGenerateRequest(BaseModel):
+    symbol: str = "BTCUSDT"
+    interval: Literal["1m", "5m", "15m", "1h", "4h", "1d"] = "1h"
+    start_date: str = Field(default="2026-06-20", alias="startDate")
+    end_date: str = Field(default="2026-06-27", alias="endDate")
+    initial_capital: float = Field(default=10_000.0, alias="initialCapital")
+    use_binance_data: bool = Field(default=True, alias="useBinanceData")
+    strategies: list[str] = Field(default_factory=list)
+
+
+class BacktestDataPrepareRequest(BaseModel):
+    symbol: str = "BTCUSDT"
+    interval: Literal["1m", "5m", "15m", "1h", "4h", "1d"] = "1h"
+    start_date: str = Field(default="2026-06-20", alias="startDate")
+    end_date: str = Field(default="2026-06-27", alias="endDate")
+
+
+class BacktestHftRunRequest(BaseModel):
+    data: str = "data/hft/BTCUSDT-quick-feed.npz"
+    symbol: str = "BTCUSDT"
+    interval: str = "1m"
+    strategy: Literal["aggressive-replay", "tiny-maker"] = "aggressive-replay"
+    initial_capital: float = Field(default=10_000.0, alias="initialCapital")
+    tick_size: float = Field(default=0.01, alias="tickSize")
+    lot_size: float = Field(default=0.00001, alias="lotSize")
+    maker_fee: float = Field(default=0.001, alias="makerFee")
+    taker_fee: float = Field(default=0.001, alias="takerFee")
+    order_qty: float = Field(default=0.0001, alias="orderQty")
+    interval_ns: int = Field(default=1_000_000_000, alias="intervalNs")
+    max_steps: int = Field(default=1000, alias="maxSteps")
+
+
+@app.get("/api/health")
+def health() -> dict[str, Any]:
+    import os
+
+    return {
+        "status": "ok",
+        "environment": "BINANCE_DEMO",
+        "baseUrl": DEMO_REST_BASE_URL,
+        "credentials": {
+            "apiKey": bool(os.getenv(API_KEY_ENV)),
+            "apiSecret": bool(os.getenv(API_SECRET_ENV)),
+        },
+    }
+
+
+@app.get("/api/market/ticker")
+def ticker(symbol: str = "BTCUSDT") -> dict[str, Any]:
+    try:
+        client = build_client(require_credentials=False)
+        return response_payload(client.rest_api.ticker_price(symbol=symbol.upper()))
+    except (BinanceSDKError, ValueError) as exc:
+        raise _http_error(exc)
+
+
+@app.get("/api/market/klines")
+async def market_klines(
+    symbol: str = "BTCUSDT",
+    interval: str = "1m",
+    limit: int = Query(default=500, ge=1, le=1000),
+) -> dict[str, Any]:
+    try:
+        symbol = _market_symbol(symbol)
+        _market_interval(interval)
+        klines = await fetch_public_klines(symbol=symbol, interval=interval, limit=limit)
+        return {
+            "symbol": symbol,
+            "interval": interval,
+            "klines": [normalize_kline_row(item, symbol=symbol, interval=interval) for item in klines],
+        }
+    except (httpx.HTTPError, ValueError) as exc:
+        raise _http_error(exc)
+
+
+@app.get("/api/market/ticker24")
+async def market_ticker24(symbol: str = "BTCUSDT") -> dict[str, Any]:
+    try:
+        symbol = _market_symbol(symbol)
+        return await fetch_public_ticker24(symbol=symbol)
+    except (httpx.HTTPError, ValueError) as exc:
+        raise _http_error(exc)
+
+
+@app.get("/api/market/symbol-info")
+async def market_symbol_info(symbol: str = "BTCUSDT") -> dict[str, Any]:
+    try:
+        symbol = _market_symbol(symbol)
+        return await fetch_public_symbol_info(symbol=symbol)
+    except (httpx.HTTPError, ValueError) as exc:
+        raise _http_error(exc)
+
+
+@app.get("/api/market/depth")
+async def market_depth_snapshot(
+    symbol: str = "BTCUSDT",
+    limit: int = Query(default=100, ge=5, le=1000),
+) -> dict[str, Any]:
+    try:
+        symbol = _market_symbol(symbol)
+        payload = await fetch_public_depth(symbol=symbol, limit=_market_depth_limit(limit))
+        return normalize_depth_snapshot(payload, symbol=symbol)
+    except (httpx.HTTPError, ValueError) as exc:
+        raise _http_error(exc)
+
+
+@app.get("/api/market/recent-trades")
+async def market_recent_trades(
+    symbol: str = "BTCUSDT",
+    limit: int = Query(default=40, ge=1, le=1000),
+) -> dict[str, Any]:
+    try:
+        symbol = _market_symbol(symbol)
+        payload = await fetch_public_recent_trades(symbol=symbol, limit=limit)
+        return {
+            "symbol": symbol,
+            "trades": [normalize_agg_trade(item, symbol=symbol) for item in payload],
+        }
+    except (httpx.HTTPError, ValueError) as exc:
+        raise _http_error(exc)
+
+
+@app.get("/api/market/symbols")
+async def market_symbols(
+    quote_asset: str = Query(default="USDT", alias="quoteAsset"),
+    limit: int = Query(default=300, ge=1, le=2000),
+) -> dict[str, Any]:
+    try:
+        quote_asset = _market_asset(quote_asset)
+        symbols = await fetch_public_symbols(quote_asset=quote_asset, limit=limit)
+        return {"quoteAsset": quote_asset, "symbols": symbols}
+    except (httpx.HTTPError, ValueError) as exc:
+        raise _http_error(exc)
+
+
+@app.websocket("/ws/market")
+async def market_ws(
+    websocket: WebSocket,
+    symbol: str = "BTCUSDT",
+    interval: str = "1m",
+    depth: int = 20,
+    includeDepth: bool = True,
+    includeKline: bool = True,
+    includeTrades: bool = True,
+) -> None:
+    await websocket.accept()
+    try:
+        symbol = _market_symbol(symbol)
+        if includeKline:
+            _market_interval(interval)
+        if includeDepth:
+            _market_depth(depth)
+        build_market_stream_names(
+            symbol,
+            interval,
+            depth,
+            include_depth=includeDepth,
+            include_kline=includeKline,
+            include_trades=includeTrades,
+        )
+    except ValueError as exc:
+        await websocket.send_json({"type": "error", "message": str(exc)})
+        await websocket.close(code=1008)
+        return
+
+    streams = build_market_stream_names(
+        symbol,
+        interval,
+        depth,
+        include_depth=includeDepth,
+        include_kline=includeKline,
+        include_trades=includeTrades,
+    )
+    await websocket.send_json(
+        {"type": "status", "status": "connecting", "symbol": symbol, "interval": interval}
+    )
+
+    try:
+        ensure_binance_no_proxy()
+        async with connect_public_market_stream(streams) as upstream:
+            await websocket.send_json(
+                {"type": "status", "status": "live", "symbol": symbol, "interval": interval}
+            )
+            while True:
+                message = await upstream.recv()
+                event = normalize_market_stream_message(message)
+                if event:
+                    await websocket.send_json(event)
+                await asyncio.sleep(0)
+    except WebSocketDisconnect:
+        return
+    except Exception as exc:
+        try:
+            await websocket.send_json({"type": "error", "message": str(exc)})
+        except RuntimeError:
+            return
+        await websocket.close()
+
+
+@asynccontextmanager
+async def connect_public_market_stream(streams: str):
+    import websockets
+
+    last_error = None
+    for base_url in BINANCE_PUBLIC_WS_BASE_URLS:
+        url = f"{base_url}?streams={streams}"
+        try:
+            async with websockets.connect(
+                url,
+                ping_interval=20,
+                ping_timeout=20,
+                proxy=None,
+            ) as upstream:
+                yield upstream
+                return
+        except Exception as exc:  # pragma: no cover - network fallback path
+            last_error = exc
+    if last_error is None:
+        raise RuntimeError("No Binance public market stream endpoints configured.")
+    raise last_error
+
+
+async def fetch_public_klines(symbol: str, interval: str, limit: int) -> list[Any]:
+    payload = await fetch_public_json(
+        "/api/v3/klines",
+        params={"symbol": symbol, "interval": interval, "limit": limit},
+    )
+    if not isinstance(payload, list):
+        raise ValueError("Unexpected Binance kline response.")
+    return payload
+
+
+async def fetch_public_ticker24(symbol: str) -> dict[str, Any]:
+    payload = await fetch_public_json("/api/v3/ticker/24hr", params={"symbol": symbol})
+    return normalize_ticker24(payload)
+
+
+async def fetch_public_symbol_info(symbol: str) -> dict[str, Any]:
+    payload = await fetch_public_json("/api/v3/exchangeInfo", params={"symbol": symbol})
+    items = payload.get("symbols", [])
+    if not isinstance(items, list) or not items:
+        raise ValueError(f"Symbol not found: {symbol}")
+    return normalize_symbol_trading_rules(items[0])
+
+
+async def fetch_public_depth(symbol: str, limit: int) -> dict[str, Any]:
+    payload = await fetch_public_json("/api/v3/depth", params={"symbol": symbol, "limit": limit})
+    if not isinstance(payload, dict):
+        raise ValueError("Unexpected Binance depth response.")
+    return payload
+
+
+async def fetch_public_recent_trades(symbol: str, limit: int) -> list[Any]:
+    payload = await fetch_public_json("/api/v3/aggTrades", params={"symbol": symbol, "limit": limit})
+    if not isinstance(payload, list):
+        raise ValueError("Unexpected Binance recent trades response.")
+    return payload
+
+
+async def fetch_public_symbols(quote_asset: str, limit: int) -> list[dict[str, Any]]:
+    payload = await fetch_public_json("/api/v3/exchangeInfo")
+    ticker_payload = await fetch_public_json("/api/v3/ticker/24hr")
+    items = payload.get("symbols", [])
+    if not isinstance(items, list):
+        raise ValueError("Unexpected Binance exchangeInfo response.")
+    if not isinstance(ticker_payload, list):
+        raise ValueError("Unexpected Binance ticker response.")
+    tickers = {
+        item.get("symbol"): normalize_ticker24(item)
+        for item in ticker_payload
+        if isinstance(item, dict) and item.get("symbol")
+    }
+    symbols = [
+        normalize_market_symbol_listing(item, tickers.get(item.get("symbol")))
+        for item in items
+        if item.get("status") == "TRADING"
+        and item.get("isSpotTradingAllowed", True)
+        and item.get("quoteAsset") == quote_asset
+    ]
+    priority = {asset: index for index, asset in enumerate(MARKET_BASE_PRIORITY)}
+    symbols.sort(key=lambda item: (priority.get(item["baseAsset"], 999), item["baseAsset"]))
+    return symbols[:limit]
+
+
+async def fetch_public_json(path: str, params: dict[str, Any] | None = None) -> Any:
+    ensure_binance_no_proxy()
+    last_error = None
+    for base_url in BINANCE_PUBLIC_REST_BASE_URLS:
+        try:
+            async with httpx.AsyncClient(
+                base_url=base_url,
+                headers={"User-Agent": "liang-workbench/0.1"},
+                timeout=15,
+                proxy=None,
+            ) as client:
+                response = await client.get(path, params=params)
+                response.raise_for_status()
+                return response.json()
+        except httpx.HTTPError as exc:
+            last_error = exc
+    if last_error is None:
+        raise ValueError("No Binance public REST endpoints configured.")
+    raise last_error
+
+
+def normalize_market_stream_message(message: str | dict[str, Any]) -> dict[str, Any] | None:
+    payload = json.loads(message) if isinstance(message, str) else message
+    data = payload.get("data", payload)
+    event_type = data.get("e")
+    if event_type is None and {"bids", "asks"}.issubset(data):
+        return normalize_depth_event(data)
+    if event_type == "depthUpdate" or {"b", "a"}.issubset(data):
+        return normalize_depth_event(data)
+    if event_type == "kline" or "k" in data:
+        return normalize_kline_event(data)
+    if event_type == "trade":
+        return normalize_trade_event(data)
+    return None
+
+
+def build_market_stream_names(
+    symbol: str,
+    interval: str,
+    depth: int,
+    *,
+    include_depth: bool = True,
+    include_kline: bool = True,
+    include_trades: bool = True,
+) -> str:
+    lower_symbol = symbol.lower()
+    streams = []
+    if include_depth:
+        streams.append(f"{lower_symbol}@depth{depth}@100ms")
+    if include_kline:
+        streams.append(f"{lower_symbol}@kline_{interval}")
+    if include_trades:
+        streams.append(f"{lower_symbol}@trade")
+    if not streams:
+        raise ValueError("At least one market stream must be enabled.")
+    return "/".join(streams)
+
+
+def normalize_kline_row(
+    item: list[Any],
+    *,
+    symbol: str,
+    interval: str,
+) -> dict[str, Any]:
+    if len(item) < 7:
+        raise ValueError("Malformed kline row.")
+    return {
+        "time": int(item[0]) // 1000,
+        "closeTime": int(item[6]),
+        "symbol": symbol,
+        "interval": interval,
+        "open": _float(item[1]),
+        "high": _float(item[2]),
+        "low": _float(item[3]),
+        "close": _float(item[4]),
+        "volume": _float(item[5]),
+    }
+
+
+def normalize_depth_event(data: dict[str, Any]) -> dict[str, Any]:
+    bids = data.get("bids", data.get("b", []))
+    asks = data.get("asks", data.get("a", []))
+    return {
+        "type": "depth",
+        "symbol": data.get("s"),
+        "eventTime": data.get("E"),
+        "lastUpdateId": data.get("lastUpdateId", data.get("u")),
+        "bids": [_price_qty(item) for item in bids],
+        "asks": [_price_qty(item) for item in asks],
+    }
+
+
+def normalize_depth_snapshot(data: dict[str, Any], *, symbol: str) -> dict[str, Any]:
+    return {
+        "type": "depth",
+        "symbol": symbol,
+        "lastUpdateId": data.get("lastUpdateId"),
+        "bids": [_price_qty(item) for item in data.get("bids", [])],
+        "asks": [_price_qty(item) for item in data.get("asks", [])],
+    }
+
+
+def normalize_kline_event(data: dict[str, Any]) -> dict[str, Any]:
+    kline = data["k"]
+    return {
+        "type": "kline",
+        "symbol": kline.get("s", data.get("s")),
+        "eventTime": data.get("E"),
+        "time": int(kline["t"]) // 1000,
+        "closeTime": int(kline["T"]),
+        "interval": kline.get("i"),
+        "open": _float(kline["o"]),
+        "high": _float(kline["h"]),
+        "low": _float(kline["l"]),
+        "close": _float(kline["c"]),
+        "volume": _float(kline["v"]),
+        "isFinal": bool(kline.get("x")),
+    }
+
+
+def normalize_trade_event(data: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "type": "trade",
+        "symbol": data.get("s"),
+        "eventTime": data.get("E"),
+        "tradeId": data.get("t"),
+        "time": data.get("T"),
+        "price": _float(data["p"]),
+        "quantity": _float(data["q"]),
+        "isBuyerMaker": bool(data.get("m")),
+    }
+
+
+def normalize_agg_trade(data: dict[str, Any], *, symbol: str) -> dict[str, Any]:
+    return {
+        "type": "trade",
+        "symbol": symbol,
+        "eventTime": data.get("T"),
+        "tradeId": data.get("a"),
+        "time": data.get("T"),
+        "price": _float(data["p"]),
+        "quantity": _float(data["q"]),
+        "isBuyerMaker": bool(data.get("m")),
+    }
+
+
+def normalize_ticker24(data: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "symbol": data.get("symbol"),
+        "priceChangePercent": _float(data.get("priceChangePercent", 0)),
+        "lastPrice": _float(data.get("lastPrice", 0)),
+        "highPrice": _float(data.get("highPrice", 0)),
+        "lowPrice": _float(data.get("lowPrice", 0)),
+        "volume": _float(data.get("volume", 0)),
+        "quoteVolume": _float(data.get("quoteVolume", 0)),
+    }
+
+
+def normalize_exchange_symbol(data: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "symbol": data["symbol"],
+        "baseAsset": data["baseAsset"],
+        "quoteAsset": data["quoteAsset"],
+        "status": data["status"],
+    }
+
+
+def normalize_symbol_trading_rules(data: dict[str, Any]) -> dict[str, Any]:
+    filters = {item.get("filterType"): item for item in data.get("filters", []) if isinstance(item, dict)}
+    price_filter = filters.get("PRICE_FILTER", {})
+    lot_size = filters.get("LOT_SIZE", {})
+    market_lot_size = filters.get("MARKET_LOT_SIZE", {})
+    min_notional = filters.get("MIN_NOTIONAL") or filters.get("NOTIONAL") or {}
+    percent_price = filters.get("PERCENT_PRICE_BY_SIDE") or filters.get("PERCENT_PRICE") or {}
+    min_notional_value = _optional_float(min_notional.get("minNotional")) or 0.0
+    return {
+        **normalize_exchange_symbol(data),
+        "baseAssetPrecision": data.get("baseAssetPrecision"),
+        "quoteAssetPrecision": data.get("quoteAssetPrecision"),
+        "baseCommissionPrecision": data.get("baseCommissionPrecision"),
+        "quoteCommissionPrecision": data.get("quoteCommissionPrecision"),
+        "isSpotTradingAllowed": bool(data.get("isSpotTradingAllowed", True)),
+        "orderTypes": data.get("orderTypes", []),
+        "permissions": data.get("permissions", []),
+        "priceFilter": {
+            "minPrice": _optional_float(price_filter.get("minPrice")) or 0.0,
+            "maxPrice": _optional_float(price_filter.get("maxPrice")) or 0.0,
+            "tickSize": _optional_float(price_filter.get("tickSize")) or 0.0,
+        },
+        "lotSize": {
+            "minQty": _optional_float(lot_size.get("minQty")) or 0.0,
+            "maxQty": _optional_float(lot_size.get("maxQty")) or 0.0,
+            "stepSize": _optional_float(lot_size.get("stepSize")) or 0.0,
+        },
+        "marketLotSize": {
+            "minQty": _optional_float(market_lot_size.get("minQty")) or 0.0,
+            "maxQty": _optional_float(market_lot_size.get("maxQty")) or 0.0,
+            "stepSize": _optional_float(market_lot_size.get("stepSize")) or 0.0,
+        },
+        "notional": {
+            "minNotional": min_notional_value,
+            "maxNotional": _optional_float(min_notional.get("maxNotional")) or 0.0,
+            "applyToMarket": bool(min_notional.get("applyToMarket", min_notional.get("applyMinToMarket", True))),
+        },
+        "percentPrice": percent_price,
+        "rawFilters": data.get("filters", []),
+    }
+
+
+def normalize_market_symbol_listing(
+    data: dict[str, Any],
+    ticker: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    item = normalize_exchange_symbol(data)
+    if ticker:
+        item.update(
+            {
+                "lastPrice": ticker.get("lastPrice"),
+                "priceChangePercent": ticker.get("priceChangePercent"),
+                "quoteVolume": ticker.get("quoteVolume"),
+            }
+        )
+    return item
+
+
+def normalize_order_item(data: dict[str, Any]) -> dict[str, Any]:
+    quantity = _optional_float(data.get("origQty", data.get("quantity")))
+    executed = _optional_float(data.get("executedQty")) or 0.0
+    quote_amount = _optional_float(
+        data.get("cummulativeQuoteQty", data.get("cumulativeQuoteQty"))
+    )
+    price = _optional_float(data.get("price")) or 0.0
+    amount = quote_amount if quote_amount and quote_amount > 0 else price * (quantity or 0.0)
+    filled_percent = None
+    if quantity and quantity > 0:
+        filled_percent = min(100.0, executed / quantity * 100.0)
+
+    return {
+        "orderId": data.get("orderId"),
+        "clientOrderId": data.get("clientOrderId"),
+        "date": data.get("time") or data.get("updateTime") or data.get("transactTime") or data.get("workingTime"),
+        "updateTime": data.get("updateTime"),
+        "symbol": data.get("symbol"),
+        "type": data.get("type"),
+        "side": data.get("side"),
+        "status": data.get("status"),
+        "price": price,
+        "quantity": quantity,
+        "executedQuantity": executed,
+        "icebergQuantity": _optional_float(data.get("icebergQty")),
+        "filledPercent": filled_percent,
+        "amount": amount,
+        "triggerCondition": _first_present(
+            data,
+            ["stopPrice", "trailingDelta", "trailingTime", "strategyType"],
+        ),
+        "sor": bool(data.get("usedSor") or data.get("workingFloor") == "SOR"),
+        "takeProfitStopLoss": _joined_present(data, ["stopPrice", "trailingDelta"]),
+        "timeInForce": data.get("timeInForce"),
+        "raw": data,
+    }
+
+
+def normalize_trade_history_item(data: dict[str, Any], *, symbol: str) -> dict[str, Any]:
+    price = _optional_float(data.get("price")) or 0.0
+    quantity = _optional_float(data.get("qty", data.get("quantity"))) or 0.0
+    amount = _optional_float(data.get("quoteQty")) or price * quantity
+    is_buyer = data.get("isBuyer")
+    side = "BUY" if is_buyer is True else "SELL" if is_buyer is False else data.get("side")
+    return {
+        "id": data.get("id"),
+        "orderId": data.get("orderId"),
+        "date": data.get("time"),
+        "symbol": data.get("symbol") or symbol,
+        "side": side,
+        "price": price,
+        "quantity": quantity,
+        "amount": amount,
+        "commission": _optional_float(data.get("commission")),
+        "commissionAsset": data.get("commissionAsset"),
+        "isMaker": data.get("isMaker"),
+        "raw": data,
+    }
+
+
+@app.get("/api/account/balances")
+def balances(nonzero_only: bool = True) -> dict[str, Any]:
+    try:
+        client = build_client(require_credentials=True)
+        account = client.rest_api.get_account(omit_zero_balances=nonzero_only).data()
+        items = to_jsonable(account).get("balances", [])
+        if nonzero_only:
+            items = [
+                item
+                for item in items
+                if float(item.get("free", 0)) != 0
+                or float(item.get("locked", 0)) != 0
+            ]
+        return {"baseUrl": DEMO_REST_BASE_URL, "balances": items}
+    except (BinanceSDKError, RuntimeError, ValueError) as exc:
+        raise _http_error(exc)
+
+
+@app.get("/api/orders/open")
+def open_orders(symbol: str = "BTCUSDT") -> dict[str, Any]:
+    try:
+        symbol = _market_symbol(symbol)
+        client = build_client(require_credentials=True)
+        payload = response_payload(client.rest_api.get_open_orders(symbol=symbol))
+        payload["data"] = [normalize_order_item(item) for item in payload.get("data", [])]
+        return payload
+    except (BinanceSDKError, RuntimeError, ValueError) as exc:
+        raise _http_error(exc)
+
+
+@app.get("/api/orders/history")
+def order_history(
+    symbol: str = "BTCUSDT",
+    limit: int = Query(default=100, ge=1, le=1000),
+) -> dict[str, Any]:
+    try:
+        symbol = _market_symbol(symbol)
+        client = build_client(require_credentials=True)
+        payload = response_payload(
+            client.rest_api.all_orders(
+                symbol=symbol,
+                limit=limit,
+                recv_window=5000,
+            )
+        )
+        payload["data"] = [normalize_order_item(item) for item in payload.get("data", [])]
+        return payload
+    except (BinanceSDKError, RuntimeError, ValueError) as exc:
+        raise _http_error(exc)
+
+
+@app.get("/api/orders/trades")
+def trade_history(
+    symbol: str = "BTCUSDT",
+    limit: int = Query(default=100, ge=1, le=1000),
+) -> dict[str, Any]:
+    try:
+        symbol = _market_symbol(symbol)
+        client = build_client(require_credentials=True)
+        payload = response_payload(
+            client.rest_api.my_trades(
+                symbol=symbol,
+                limit=limit,
+                recv_window=5000,
+            )
+        )
+        payload["data"] = [
+            normalize_trade_history_item(item, symbol=symbol)
+            for item in payload.get("data", [])
+        ]
+        return payload
+    except (BinanceSDKError, RuntimeError, ValueError) as exc:
+        raise _http_error(exc)
+
+
+@app.post("/api/orders/test")
+def test_order(order: OrderRequest) -> dict[str, Any]:
+    try:
+        client = build_client(require_credentials=True)
+        return response_payload(
+            client.rest_api.order_test(
+                symbol=order.symbol.upper(),
+                side=OrderTestSideEnum(order.side),
+                type=OrderTestTypeEnum(order.type),
+                time_in_force=(
+                    OrderTestTimeInForceEnum(order.time_in_force)
+                    if order.time_in_force
+                    else None
+                ),
+                quantity=order.quantity,
+                quote_order_qty=order.quote_order_qty,
+                price=order.price,
+                recv_window=order.recv_window,
+            )
+        )
+    except (BinanceSDKError, RuntimeError, ValueError) as exc:
+        raise _http_error(exc)
+
+
+@app.post("/api/orders/place")
+def place_order(order: OrderRequest) -> dict[str, Any]:
+    if not order.confirm:
+        raise HTTPException(
+            status_code=400,
+            detail="Demo order refused without confirm=true.",
+        )
+    try:
+        client = build_client(require_credentials=True)
+        return response_payload(
+            client.rest_api.new_order(
+                symbol=order.symbol.upper(),
+                side=NewOrderSideEnum(order.side),
+                type=NewOrderTypeEnum(order.type),
+                time_in_force=(
+                    NewOrderTimeInForceEnum(order.time_in_force)
+                    if order.time_in_force
+                    else None
+                ),
+                quantity=order.quantity,
+                quote_order_qty=order.quote_order_qty,
+                price=order.price,
+                recv_window=order.recv_window,
+            )
+        )
+    except (BinanceSDKError, RuntimeError, ValueError) as exc:
+        raise _http_error(exc)
+
+
+@app.post("/api/orders/cancel-all")
+def cancel_all_orders(request: CancelAllOrdersRequest) -> dict[str, Any]:
+    if not request.confirm:
+        raise HTTPException(
+            status_code=400,
+            detail="Demo cancel-all refused without confirm=true.",
+        )
+    try:
+        symbol = _market_symbol(request.symbol)
+        client = build_client(require_credentials=True)
+        return response_payload(
+            client.rest_api.delete_open_orders(
+                symbol=symbol,
+                recv_window=request.recv_window,
+            )
+        )
+    except (BinanceSDKError, RuntimeError, ValueError) as exc:
+        raise _http_error(exc)
+
+
+@app.get("/api/fund-pool")
+def get_fund_pool() -> dict[str, Any]:
+    payload = _load_fund_pool()
+    return _fund_pool_response(payload.get("items", []))
+
+
+@app.put("/api/fund-pool")
+def put_fund_pool(request: FundPoolRequest) -> dict[str, Any]:
+    items = [_normalize_fund_pool_item(item) for item in request.items]
+    path = _fund_pool_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"items": items}, indent=2, sort_keys=True), encoding="utf-8")
+    return _fund_pool_response(items)
+
+
+@app.get("/api/backtests/reports")
+def reports() -> dict[str, Any]:
+    REPORTS_ROOT.mkdir(parents=True, exist_ok=True)
+    DATA_ROOT.mkdir(parents=True, exist_ok=True)
+    files = []
+    for root in [REPORTS_ROOT, DATA_ROOT / "hft"]:
+        if not root.exists():
+            continue
+        for path in root.glob("*.npz"):
+            stat = path.stat()
+            files.append(
+                {
+                    "path": _relative_path(path),
+                    "name": path.name,
+                    "bytes": stat.st_size,
+                    "modified": stat.st_mtime,
+                    "kind": _guess_report_kind(path),
+                }
+            )
+    return {"reports": sorted(files, key=lambda item: item["modified"], reverse=True)}
+
+
+@app.get("/api/backtests/report")
+def report(
+    path: str = Query(...),
+    kind: Literal["strategy", "bbo", "hft-data"] = "strategy",
+) -> dict[str, Any]:
+    target = _resolve_report_or_data(path)
+    try:
+        if kind == "strategy":
+            from .backtest.hft_runner import summarize_tiny_maker_output
+
+            return summarize_tiny_maker_output(target)
+        if kind == "bbo":
+            from .backtest.hft_runner import report_bbo_probe
+
+            return report_bbo_probe(target)
+        from .backtest.hft_data import summarize_hft_npz
+
+        return summarize_hft_npz(target)
+    except (OSError, RuntimeError, ValueError, KeyError) as exc:
+        raise _http_error(exc)
+
+
+@app.post("/api/backtests/run-tiny-maker")
+def run_tiny_maker(request: TinyMakerRequest) -> dict[str, Any]:
+    data_path = _resolve_data_path(request.data)
+    output_path = _resolve_output_path(request.output)
+    try:
+        from .backtest.hft_runner import run_tiny_maker_strategy
+
+        return run_tiny_maker_strategy(
+            data_path=data_path,
+            output_path=output_path,
+            tick_size=request.tick_size,
+            lot_size=request.lot_size,
+            maker_fee=request.maker_fee,
+            taker_fee=request.taker_fee,
+            order_qty=request.order_qty,
+            interval_ns=request.interval_ns,
+            max_steps=request.max_steps,
+        )
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise _http_error(exc)
+
+
+@app.get("/api/backtests/analysis/runs")
+def analysis_runs() -> dict[str, Any]:
+    from .backtest.analysis import ensure_mock_reports, list_analysis_reports
+
+    ANALYSIS_REPORTS_ROOT.mkdir(parents=True, exist_ok=True)
+    if not list(ANALYSIS_REPORTS_ROOT.glob("*.json")):
+        ensure_mock_reports(ANALYSIS_REPORTS_ROOT)
+    items = []
+    for item in list_analysis_reports(ANALYSIS_REPORTS_ROOT):
+        path = Path(item["path"])
+        item = {**item, "path": _path_for_client(path, ANALYSIS_REPORTS_ROOT)}
+        items.append(item)
+    return {"runs": items}
+
+
+@app.get("/api/backtests/analysis/run")
+def analysis_run(path: str = Query(...)) -> dict[str, Any]:
+    from .backtest.analysis import load_analysis_report
+
+    target = _resolve_analysis_report_path(path)
+    try:
+        return load_analysis_report(target)
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        raise _http_error(exc)
+
+
+@app.post("/api/backtests/analysis/generate-sample")
+def generate_analysis_sample(request: BacktestAnalysisGenerateRequest) -> dict[str, Any]:
+    from .backtest.analysis import generate_analysis_bundle
+
+    try:
+        result = generate_analysis_bundle(
+            symbol=_market_symbol(request.symbol),
+            interval=_market_interval(request.interval),
+            start_date=request.start_date,
+            end_date=request.end_date,
+            initial_capital=request.initial_capital,
+            reports_root=ANALYSIS_REPORTS_ROOT,
+            data_root=DATA_ROOT,
+            use_binance_data=request.use_binance_data,
+            strategies=request.strategies or None,
+        )
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise _http_error(exc)
+
+    created = [{**item, "path": _path_for_client(Path(item["path"]), ANALYSIS_REPORTS_ROOT)} for item in result["created"]]
+    return {**result, "created": created}
+
+
+@app.get("/api/backtests/analysis/datasets")
+def analysis_datasets() -> dict[str, Any]:
+    from .backtest.analysis import dataset_inventory
+
+    inventory = dataset_inventory(DATA_ROOT)
+    return {
+        "datasets": [{**item, "path": _path_for_client(Path(item["path"]), DATA_ROOT)} for item in inventory["hftDatasets"]],
+        "inventory": {
+            "hftDatasets": [{**item, "path": _path_for_client(Path(item["path"]), DATA_ROOT)} for item in inventory["hftDatasets"]],
+            "rawFeeds": [{**item, "path": _path_for_client(Path(item["path"]), DATA_ROOT)} for item in inventory["rawFeeds"]],
+            "binanceKlines": [{**item, "path": _path_for_client(Path(item["path"]), DATA_ROOT)} for item in inventory["binanceKlines"]],
+        },
+    }
+
+
+@app.post("/api/backtests/analysis/prepare-data")
+def analysis_prepare_data(request: BacktestDataPrepareRequest) -> dict[str, Any]:
+    from .backtest.analysis import dataset_inventory, prepare_binance_klines
+
+    try:
+        result = prepare_binance_klines(
+            symbol=_market_symbol(request.symbol),
+            interval=_market_interval(request.interval),
+            start_date=request.start_date,
+            end_date=request.end_date,
+            data_root=DATA_ROOT,
+        )
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise _http_error(exc)
+
+    files = [{**item, "path": _path_for_client(Path(item["path"]), DATA_ROOT)} for item in result["files"]]
+    inventory = dataset_inventory(DATA_ROOT)
+    return {
+        **result,
+        "files": files,
+        "inventory": {
+            "hftDatasets": [{**item, "path": _path_for_client(Path(item["path"]), DATA_ROOT)} for item in inventory["hftDatasets"]],
+            "rawFeeds": [{**item, "path": _path_for_client(Path(item["path"]), DATA_ROOT)} for item in inventory["rawFeeds"]],
+            "binanceKlines": [{**item, "path": _path_for_client(Path(item["path"]), DATA_ROOT)} for item in inventory["binanceKlines"]],
+        },
+    }
+
+
+@app.post("/api/backtests/analysis/run-hft")
+def analysis_run_hft(request: BacktestHftRunRequest) -> dict[str, Any]:
+    from .backtest.analysis import generate_hft_backtest_analysis
+
+    data_path = _resolve_data_path(request.data)
+    symbol = _market_symbol(request.symbol)
+    raw_output_path = _resolve_reports_child_path(
+        REPORTS_ROOT / "hft-raw" / f"{symbol}-{request.strategy}-live.npz"
+    )
+    try:
+        result = generate_hft_backtest_analysis(
+            data_path=data_path,
+            reports_root=ANALYSIS_REPORTS_ROOT,
+            raw_output_path=raw_output_path,
+            symbol=symbol,
+            interval=request.interval,
+            strategy_id=request.strategy,
+            initial_capital=request.initial_capital,
+            tick_size=request.tick_size,
+            lot_size=request.lot_size,
+            maker_fee=request.maker_fee,
+            taker_fee=request.taker_fee,
+            order_qty=request.order_qty,
+            interval_ns=request.interval_ns,
+            max_steps=request.max_steps,
+        )
+    except (OSError, RuntimeError, ValueError, KeyError) as exc:
+        raise _http_error(exc)
+    return {"run": {**result, "path": _path_for_client(Path(result["path"]), ANALYSIS_REPORTS_ROOT)}}
+
+
+@app.get("/api/backtests/analysis/export")
+def export_analysis(
+    path: str = Query(...),
+    format: Literal["json", "csv"] = "json",
+) -> Response:
+    from .backtest.analysis import export_trades_csv, load_analysis_report
+
+    target = _resolve_analysis_report_path(path)
+    try:
+        report = load_analysis_report(target)
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        raise _http_error(exc)
+
+    if format == "csv":
+        payload = export_trades_csv(report)
+        filename = f"{target.stem}-trades.csv"
+        return Response(
+            content=payload,
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+
+    return Response(
+        content=json.dumps(report, indent=2),
+        media_type="application/json; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{target.stem}.json"'},
+    )
+
+
+def _resolve_data_path(value: str) -> Path:
+    path = _resolve_client_path(value, DATA_ROOT)
+    data_root = DATA_ROOT.resolve()
+    if not _is_relative_to(path, data_root):
+        raise HTTPException(status_code=400, detail="Data path must be under data/.")
+    if not path.exists():
+        raise HTTPException(status_code=404, detail=f"Data file not found: {value}")
+    return path
+
+
+def _resolve_output_path(value: str) -> Path:
+    path = _resolve_client_path(value, REPORTS_ROOT)
+    reports_root = REPORTS_ROOT.resolve()
+    if not _is_relative_to(path, reports_root):
+        raise HTTPException(status_code=400, detail="Output path must be under reports/.")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def _resolve_report_or_data(value: str) -> Path:
+    path = _resolve_client_path(value, REPORTS_ROOT)
+    if not path.exists() and not _is_relative_to(path, REPORTS_ROOT.resolve()):
+        path = _resolve_client_path(value, DATA_ROOT)
+    roots = [REPORTS_ROOT.resolve(), (DATA_ROOT / "hft").resolve()]
+    if not any(_is_relative_to(path, root) for root in roots):
+        raise HTTPException(
+            status_code=400,
+            detail="Report path must be under reports/ or data/hft/.",
+        )
+    if not path.exists():
+        raise HTTPException(status_code=404, detail=f"Report file not found: {value}")
+    return path
+
+
+def _resolve_reports_child_path(path: Path) -> Path:
+    resolved = path.resolve()
+    reports_root = REPORTS_ROOT.resolve()
+    if not _is_relative_to(resolved, reports_root):
+        raise HTTPException(status_code=400, detail="Output path must be under reports/.")
+    resolved.parent.mkdir(parents=True, exist_ok=True)
+    return resolved
+
+
+def _resolve_analysis_report_path(value: str) -> Path:
+    path = _resolve_client_path(value, ANALYSIS_REPORTS_ROOT)
+    reports_root = ANALYSIS_REPORTS_ROOT.resolve()
+    if not _is_relative_to(path, reports_root):
+        raise HTTPException(status_code=400, detail="Analysis report path must be under reports/backtests/.")
+    if not path.exists():
+        raise HTTPException(status_code=404, detail=f"Analysis report file not found: {value}")
+    return path
+
+
+def _is_relative_to(path: Path, root: Path) -> bool:
+    try:
+        path.relative_to(root)
+    except ValueError:
+        return False
+    return True
+
+
+def _resolve_client_path(value: str, root: Path) -> Path:
+    raw = Path(value)
+    if raw.is_absolute():
+        return raw.resolve()
+
+    root = root.resolve()
+    candidates = []
+    parts = raw.parts
+    if parts:
+        first = parts[0].lower()
+        if first == root.name.lower():
+            candidates.append(root.parent / raw)
+        if root.parent.name and first == root.parent.name.lower():
+            candidates.append(root.parent.parent / raw)
+    candidates.append(APP_ROOT / raw)
+
+    for candidate in candidates:
+        resolved = candidate.resolve()
+        if _is_relative_to(resolved, root):
+            return resolved
+    return candidates[0].resolve()
+
+
+def _relative_path(path: Path) -> str:
+    resolved = path.resolve()
+    roots = [
+        (DATA_ROOT.resolve(), "data"),
+        (REPORTS_ROOT.resolve(), "reports"),
+        (APP_ROOT.resolve(), ""),
+    ]
+    for root, prefix in roots:
+        if _is_relative_to(resolved, root):
+            relative = resolved.relative_to(root).as_posix()
+            return f"{prefix}/{relative}".strip("/")
+    return resolved.as_posix()
+
+
+def _path_for_client(path: Path, preferred_root: Path) -> str:
+    resolved = path.resolve()
+    app_root = APP_ROOT.resolve()
+    if _is_relative_to(resolved, app_root):
+        return resolved.relative_to(app_root).as_posix()
+    root = preferred_root.resolve()
+    if _is_relative_to(resolved, root):
+        return resolved.relative_to(root.parent).as_posix()
+    return resolved.as_posix()
+
+
+def _guess_report_kind(path: Path) -> str:
+    name = path.name.lower()
+    if "bbo" in name:
+        return "bbo"
+    if "feed" in name:
+        return "hft-data"
+    return "strategy"
+
+
+def _fund_pool_path() -> Path:
+    return DATA_ROOT / "fund_pool.json"
+
+
+def _load_fund_pool() -> dict[str, Any]:
+    path = _fund_pool_path()
+    if not path.exists():
+        return {
+            "items": [
+                {
+                    "id": "trading",
+                    "name": "交易资金池",
+                    "asset": "USDT",
+                    "available": 0,
+                    "reserved": 0,
+                    "targetPercent": 60,
+                    "note": "Demo trading budget",
+                },
+                {
+                    "id": "reserve",
+                    "name": "风险预留",
+                    "asset": "USDT",
+                    "available": 0,
+                    "reserved": 0,
+                    "targetPercent": 40,
+                    "note": "Do not allocate to orders",
+                },
+            ]
+        }
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise HTTPException(status_code=400, detail=f"Fund pool file is invalid JSON: {exc}")
+    if not isinstance(payload, dict) or not isinstance(payload.get("items"), list):
+        raise HTTPException(status_code=400, detail="Fund pool file must contain an items list.")
+    return payload
+
+
+def _fund_pool_response(items: list[dict[str, Any]]) -> dict[str, Any]:
+    totals: dict[str, dict[str, float]] = {}
+    for item in items:
+        asset = str(item.get("asset", "USDT")).upper()
+        bucket = totals.setdefault(asset, {"available": 0.0, "reserved": 0.0, "total": 0.0})
+        available = float(item.get("available", 0) or 0)
+        reserved = float(item.get("reserved", 0) or 0)
+        bucket["available"] += available
+        bucket["reserved"] += reserved
+        bucket["total"] += available + reserved
+    return {"items": items, "totals": totals, "path": _relative_path(_fund_pool_path())}
+
+
+def _normalize_fund_pool_item(item: FundPoolItem) -> dict[str, Any]:
+    if item.available < 0 or item.reserved < 0:
+        raise HTTPException(status_code=400, detail="Fund pool amounts must be non-negative.")
+    if item.target_percent is not None and not 0 <= item.target_percent <= 100:
+        raise HTTPException(status_code=400, detail="Target percent must be between 0 and 100.")
+    name = item.name.strip()
+    asset = item.asset.strip().upper()
+    if not name:
+        raise HTTPException(status_code=400, detail="Fund pool name is required.")
+    _market_asset(asset)
+    return {
+        "id": item.id.strip() or str(int(time.time() * 1000)),
+        "name": name,
+        "asset": asset,
+        "available": float(item.available),
+        "reserved": float(item.reserved),
+        "targetPercent": item.target_percent,
+        "note": item.note.strip(),
+    }
+
+
+def _market_symbol(value: str) -> str:
+    symbol = value.strip().upper()
+    if not SYMBOL_RE.fullmatch(symbol):
+        raise ValueError("Symbol must be 3-20 uppercase letters or digits.")
+    return symbol
+
+
+def _market_interval(value: str) -> str:
+    if value not in MARKET_INTERVALS:
+        raise ValueError(f"Interval must be one of: {', '.join(sorted(MARKET_INTERVALS))}.")
+    return value
+
+
+def _market_asset(value: str) -> str:
+    asset = value.strip().upper()
+    if not ASSET_RE.fullmatch(asset):
+        raise ValueError("Asset must be 1-20 uppercase letters or digits.")
+    return asset
+
+
+def _market_depth(value: int) -> int:
+    if value not in MARKET_DEPTH_LEVELS:
+        raise ValueError("Depth must be one of: 5, 10, 20.")
+    return value
+
+
+def _market_depth_limit(value: int) -> int:
+    allowed = {5, 10, 20, 50, 100, 500, 1000}
+    if value not in allowed:
+        raise ValueError("Depth limit must be one of: 5, 10, 20, 50, 100, 500, 1000.")
+    return value
+
+
+def _price_qty(item: list[Any] | tuple[Any, ...]) -> dict[str, float]:
+    return {"price": _float(item[0]), "quantity": _float(item[1])}
+
+
+def _float(value: Any) -> float:
+    return float(value)
+
+
+def _optional_float(value: Any) -> float | None:
+    if value in {None, ""}:
+        return None
+    return float(value)
+
+
+def _first_present(data: dict[str, Any], keys: list[str]) -> Any:
+    for key in keys:
+        value = data.get(key)
+        if value not in {None, "", 0, "0", -1, "-1"}:
+            return value
+    return None
+
+
+def _joined_present(data: dict[str, Any], keys: list[str]) -> str | None:
+    values = [str(data[key]) for key in keys if data.get(key) not in {None, "", 0, "0", -1, "-1"}]
+    if not values:
+        return None
+    return " / ".join(values)
+
+
+def _http_error(exc: Exception) -> HTTPException:
+    return HTTPException(status_code=400, detail=str(exc))

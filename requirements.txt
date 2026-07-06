@@ -1,2 +1,12 @@
 binance-sdk-spot==9.2.0
+binance-sdk-derivatives-trading-usds-futures @ git+https://github.com/binance/binance-connector-python.git@61e6c420fd00a5ca4362717da018828a4e4d0d39#subdirectory=clients/derivatives_trading_usds_futures
+fastapi==0.125.0
+# Python 3.14/Windows requires the HftBacktest workaround documented in README.md.
+hftbacktest==2.4.4; python_version < "3.14"
+httpx==0.28.1
+numba==0.66.0; python_version >= "3.14"
+numpy==2.4.6; python_version >= "3.14"
 python-dotenv==1.1.1
+pytest==9.1.1
+uvicorn[standard]==0.38.0
+websockets==15.0.1

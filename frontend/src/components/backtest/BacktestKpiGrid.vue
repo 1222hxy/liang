@@ -1,0 +1,149 @@
+<script setup>
+import { computed } from 'vue'
+import { displayParameterLabel, displayStrategyDescription, displayStrategyName } from './backtestDisplay'
+
+const props = defineProps({
+  summary: { type: Object, default: null },
+  strategy: { type: Object, default: null },
+})
+
+function formatNumber(value, digits = 2) {
+  const number = Number(value)
+  if (!Number.isFinite(number)) return '--'
+  return number.toLocaleString(undefined, {
+    minimumFractionDigits: digits,
+    maximumFractionDigits: digits,
+  })
+}
+
+function formatPercent(value) {
+  const number = Number(value)
+  if (!Number.isFinite(number)) return '--'
+  return `${(number * 100).toFixed(2)}%`
+}
+
+const cards = computed(() => {
+  if (!props.summary) return []
+  return [
+    { label: '初始资金', value: formatNumber(props.summary.initialCapital, 2) },
+    { label: '期末资金', value: formatNumber(props.summary.finalCapital, 2) },
+    { label: '累计收益率', value: formatPercent(props.summary.totalReturn), positive: props.summary.totalReturn >= 0 },
+    { label: '年化收益率', value: formatPercent(props.summary.annualizedReturn), positive: props.summary.annualizedReturn >= 0 },
+    { label: '最大回撤', value: formatPercent(props.summary.maxDrawdown), danger: true },
+    { label: '盈亏比', value: formatNumber(props.summary.profitFactor, 2) },
+    { label: '胜率', value: formatPercent(props.summary.winRate) },
+    { label: '交易笔数', value: props.summary.tradeCount ?? '--' },
+    { label: '手续费', value: formatNumber(props.summary.fees, 2) },
+    { label: '滑点成本', value: formatNumber(props.summary.slippage, 2) },
+  ]
+})
+</script>
+
+<template>
+  <section class="kpi-grid">
+    <div class="kpi-grid__header">
+      <div>
+        <h3>{{ strategy ? displayStrategyName(strategy) : '回测摘要' }}</h3>
+        <p>{{ strategy ? displayStrategyDescription(strategy) : '标准化绩效报告已就绪，可用于收益、风险和成交分析。' }}</p>
+      </div>
+      <div class="kpi-grid__badge">
+        <span>{{ displayParameterLabel(strategy?.parameterLabel) || '预设' }}</span>
+      </div>
+    </div>
+
+    <div class="kpi-grid__cards">
+      <article
+        v-for="item in cards"
+        :key="item.label"
+        class="kpi-card"
+        :class="item.positive ? 'kpi-card--positive' : item.danger ? 'kpi-card--danger' : ''"
+      >
+        <span>{{ item.label }}</span>
+        <strong>{{ item.value }}</strong>
+      </article>
+    </div>
+  </section>
+</template>
+
+<style scoped>
+.kpi-grid {
+  display: grid;
+  gap: 14px;
+}
+
+.kpi-grid__header {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+  align-items: flex-start;
+}
+
+.kpi-grid__header h3 {
+  margin: 0;
+  color: var(--bt-ink, #0f172a);
+  font-size: 18px;
+}
+
+.kpi-grid__header p {
+  margin: 6px 0 0;
+  color: var(--bt-muted, #64748b);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.kpi-grid__badge {
+  border: 1px solid #fcd34d;
+  background: var(--bt-amber-soft, #fffbeb);
+  padding: 8px 10px;
+  color: var(--bt-amber, #92400e);
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.kpi-grid__cards {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.kpi-card {
+  display: grid;
+  gap: 10px;
+  border: 1px solid var(--bt-line, #d7e3dc);
+  background: var(--bt-panel, #ffffff);
+  padding: 14px;
+}
+
+.kpi-card span {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--bt-muted, #64748b);
+}
+
+.kpi-card strong {
+  color: var(--bt-ink, #0f172a);
+  font-size: 24px;
+  font-weight: 700;
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+}
+
+.kpi-card--positive strong {
+  color: var(--bt-green, #047857);
+}
+
+.kpi-card--danger strong {
+  color: var(--bt-red, #be123c);
+}
+
+@media (max-width: 1280px) {
+  .kpi-grid__cards {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 720px) {
+  .kpi-grid__cards {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+</style>

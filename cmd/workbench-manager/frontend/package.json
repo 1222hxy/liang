@@ -1,0 +1,20 @@
+{
+  "name": "liang-workbench-manager",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1 --port 34115",
+    "build": "vite build"
+  },
+  "dependencies": {
+    "@lucide/vue": "^1.23.0",
+    "@vitejs/plugin-vue": "latest",
+    "class-variance-authority": "^0.7.1",
+    "clsx": "^2.1.1",
+    "reka-ui": "^2.10.1",
+    "tailwind-merge": "^3.6.0",
+    "vite": "latest",
+    "vue": "latest"
+  }
+}

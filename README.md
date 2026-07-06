@@ -60,7 +60,8 @@ Older `BINANCE_TESTNET_API_KEY` and `BINANCE_TESTNET_API_SECRET` variables are i
 
 ## Commands
 
-All commands use `https://demo-api.binance.com`.
+Account, balance, and order-validation commands use `https://demo-api.binance.com`.
+Backtest commands are read-only market-data workflows described below.
 
 ```powershell
 .\.venv\Scripts\python.exe -m spot_mvp ping
@@ -69,6 +70,109 @@ All commands use `https://demo-api.binance.com`.
 .\.venv\Scripts\python.exe -m spot_mvp balances --nonzero-only
 .\.venv\Scripts\python.exe -m spot_mvp open-orders --symbol BTCUSDT
 ```
+
+## HftBacktest Spot Replay
+
+The backtest commands are read-only market-data workflows. They do not place
+orders and do not use account credentials.
+
+Install the dependencies:
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+
+On Python 3.14 for Windows, HftBacktest 2.4.4 currently declares older
+NumPy/Numba constraints than the available wheels. If the `backtest` commands
+say HftBacktest is not importable after installing requirements, use the
+working local workaround:
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install numpy==2.4.6 numba==0.66.0 hftbacktest==2.4.4 --no-deps
+```
+
+Download public Spot data and symbol rules:
+
+```powershell
+.\.venv\Scripts\python.exe -m spot_mvp backtest fetch-spot-data --symbol BTCUSDT --dataset aggTrades --start-date 2026-07-01 --end-date 2026-07-01 --exchange-info --output-dir data/binance
+```
+
+For true order-book replay, collect a current Spot depth/trade feed:
+
+```powershell
+.\.venv\Scripts\python.exe -m spot_mvp backtest collect-spot-feed --symbol BTCUSDT --duration-seconds 60 --output data/binance/raw/BTCUSDT-feed.jsonl
+```
+
+Convert the collected JSONL to HftBacktest npz format:
+
+```powershell
+.\.venv\Scripts\python.exe -m spot_mvp backtest prepare-hft-data --input data/binance/raw/BTCUSDT-feed.jsonl --output data/hft/BTCUSDT-feed.npz
+```
+
+Run the first replay probe and report it:
+
+```powershell
+.\.venv\Scripts\python.exe -m spot_mvp backtest run --data data/hft/BTCUSDT-feed.npz --output reports/BTCUSDT-bbo.npz --tick-size 0.01 --lot-size 0.00001 --maker-fee 0.001 --taker-fee 0.001
+.\.venv\Scripts\python.exe -m spot_mvp backtest report --kind bbo --input reports/BTCUSDT-bbo.npz
+```
+
+Run a minimal post-only maker strategy:
+
+```powershell
+.\.venv\Scripts\python.exe -m spot_mvp backtest run-tiny-maker --data data/hft/BTCUSDT-feed.npz --output reports/BTCUSDT-tiny-maker.npz --tick-size 0.01 --lot-size 0.00001 --maker-fee 0.001 --taker-fee 0.001 --order-qty 0.0001
+.\.venv\Scripts\python.exe -m spot_mvp backtest report --kind strategy --input reports/BTCUSDT-tiny-maker.npz
+```
+
+The tiny strategy cancels old quotes each step, then posts one buy at best bid
+and one sell at best ask using post-only limit orders. It is a plumbing smoke
+test for order simulation, fees, position, and mark-to-market reporting, not a
+profitability claim.
+
+Binance REST endpoints and `data.binance.vision` are not full historical Spot
+order-book replay sources. The HftBacktest path above uses locally collected
+depth/trade JSONL, with an initial REST depth snapshot followed by WebSocket
+updates.
+
+## Backtest Analysis Workbench
+
+The web workbench consumes normalized JSON reports under `reports/backtests/`
+and local datasets under `data/`. It supports two data paths:
+
+- Binance public kline zip files for UI-facing strategy analysis.
+- Local HftBacktest `.npz` feeds for replay analysis.
+
+Prepare Binance kline data explicitly:
+
+```powershell
+$env:HTTP_PROXY='http://127.0.0.1:7897'
+$env:HTTPS_PROXY='http://127.0.0.1:7897'
+.\.venv\Scripts\python.exe -m spot_mvp backtest analysis-data --symbol BTCUSDT --interval 1h --start-date 2026-07-01 --end-date 2026-07-03
+```
+
+Generate UI reports from the prepared Binance data:
+
+```powershell
+.\.venv\Scripts\python.exe -m spot_mvp backtest analysis-sample --symbol BTCUSDT --interval 1h --start-date 2026-07-01 --end-date 2026-07-03 --initial-capital 10000
+```
+
+The web API exposes the same workflow:
+
+- `GET /api/backtests/analysis/datasets`
+- `POST /api/backtests/analysis/prepare-data`
+- `GET /api/backtests/analysis/runs`
+- `GET /api/backtests/analysis/run?path=...`
+- `POST /api/backtests/analysis/generate-sample`
+- `POST /api/backtests/analysis/run-hft`
+- `GET /api/backtests/analysis/export?path=...&format=json|csv`
+
+HftBacktest replay reports are written to `reports/backtests/`; raw recorder
+outputs are written to `reports/hft-raw/`. Replay report filenames include
+the strategy and replay parameters, so different `maxSteps`, `orderQty`, and
+`intervalNs` settings do not overwrite each other.
+
+The frontend API client tries the current origin first and falls back to
+`http://127.0.0.1:8000`, which allows the workbench to keep working when it is
+served from a static or proxy port.
 
 Validate an order without sending it to the matching engine:
 

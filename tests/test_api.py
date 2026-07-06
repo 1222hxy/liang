@@ -1,0 +1,743 @@
+import zipfile
+from datetime import date
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+from spot_mvp.api import (
+    app,
+    build_market_stream_names,
+    normalize_depth_event,
+    normalize_exchange_symbol,
+    normalize_kline_event,
+    normalize_market_symbol_listing,
+    normalize_order_item,
+    normalize_trade_event,
+    normalize_trade_history_item,
+)
+from spot_mvp.network import ensure_binance_no_proxy
+
+
+def test_health_reports_demo_environment():
+    client = TestClient(app)
+
+    response = client.get("/api/health")
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["environment"] == "BINANCE_DEMO"
+    assert payload["baseUrl"] == "https://demo-api.binance.com"
+
+
+def test_cors_allows_local_vite_fallback_port():
+    client = TestClient(app)
+
+    response = client.get(
+        "/api/backtests/reports",
+        headers={"Origin": "http://127.0.0.1:7584"},
+    )
+
+    assert response.status_code == 200
+    assert response.headers["access-control-allow-origin"] == "http://127.0.0.1:7584"
+
+
+def test_place_order_requires_confirm():
+    client = TestClient(app)
+
+    response = client.post(
+        "/api/orders/place",
+        json={
+            "symbol": "BTCUSDT",
+            "side": "BUY",
+            "type": "MARKET",
+            "quoteOrderQty": 20,
+            "confirm": False,
+        },
+    )
+
+    assert response.status_code == 400
+    assert "confirm=true" in response.json()["detail"]
+
+
+def test_cancel_all_orders_requires_confirm():
+    client = TestClient(app)
+
+    response = client.post(
+        "/api/orders/cancel-all",
+        json={"symbol": "BTCUSDT", "confirm": False},
+    )
+
+    assert response.status_code == 400
+    assert "confirm=true" in response.json()["detail"]
+
+
+def test_backtest_report_path_rejects_escape():
+    client = TestClient(app)
+
+    response = client.get(
+        "/api/backtests/report",
+        params={"path": "../README.md", "kind": "strategy"},
+    )
+
+    assert response.status_code == 400
+
+
+def test_backtest_analysis_generate_and_export(monkeypatch):
+    root = Path(".tmp/test-api-backtest-analysis").resolve()
+    reports_root = root / "reports"
+    analysis_root = reports_root / "backtests"
+    data_root = root / "data"
+    analysis_root.mkdir(parents=True, exist_ok=True)
+    data_root.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr("spot_mvp.api.REPORTS_ROOT", reports_root)
+    monkeypatch.setattr("spot_mvp.api.ANALYSIS_REPORTS_ROOT", analysis_root)
+    monkeypatch.setattr("spot_mvp.api.DATA_ROOT", data_root)
+    client = TestClient(app)
+
+    response = client.post(
+        "/api/backtests/analysis/generate-sample",
+        json={
+            "symbol": "BTCUSDT",
+            "interval": "1h",
+            "startDate": "2026-06-20",
+            "endDate": "2026-06-21",
+            "initialCapital": 10000,
+            "useBinanceData": False,
+        },
+    )
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert len(payload["created"]) == 3
+    path = payload["created"][0]["path"]
+
+    runs_response = client.get("/api/backtests/analysis/runs")
+    assert runs_response.status_code == 200
+    assert "backtests/" in runs_response.json()["runs"][0]["path"]
+
+    detail_response = client.get("/api/backtests/analysis/run", params={"path": path})
+    assert detail_response.status_code == 200
+    assert detail_response.json()["summary"]["tradeCount"] >= 1
+
+    export_response = client.get(
+        "/api/backtests/analysis/export",
+        params={"path": path, "format": "csv"},
+    )
+    assert export_response.status_code == 200
+    assert "tradeId" in export_response.text
+
+    datasets_response = client.get("/api/backtests/analysis/datasets")
+    assert datasets_response.status_code == 200
+    datasets_payload = datasets_response.json()
+    assert "inventory" in datasets_payload
+    assert "hftDatasets" in datasets_payload["inventory"]
+
+
+def test_backtest_analysis_prepare_data(monkeypatch):
+    root = Path(".tmp/test-api-backtest-prepare").resolve()
+    data_root = root / "data"
+    data_root.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr("spot_mvp.api.DATA_ROOT", data_root)
+
+    def fake_download_public_zip(dataset, symbol, day, output_dir, interval=None):
+        assert dataset == "klines"
+        assert symbol == "BTCUSDT"
+        assert interval == "1h"
+        assert isinstance(day, date)
+        output_dir.mkdir(parents=True, exist_ok=True)
+        path = output_dir / f"{symbol}-{interval}-{day:%Y-%m-%d}.zip"
+        csv_name = path.name.replace(".zip", ".csv")
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr(
+                csv_name,
+                "1760918400000,100,110,95,105,12,1760921999999,0,1,0,0,0\n"
+                "1760922000000,105,111,101,108,14,1760925599999,0,1,0,0,0\n",
+            )
+        return path
+
+    monkeypatch.setattr("spot_mvp.backtest.analysis.download_public_zip", fake_download_public_zip)
+    client = TestClient(app)
+
+    response = client.post(
+        "/api/backtests/analysis/prepare-data",
+        json={
+            "symbol": "BTCUSDT",
+            "interval": "1h",
+            "startDate": "2025-10-20",
+            "endDate": "2025-10-20",
+        },
+    )
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["mode"] == "binance-download"
+    assert payload["fileCount"] == 1
+    assert payload["barCount"] == 2
+    assert payload["files"][0]["path"].endswith(
+        "data/binance/klines/BTCUSDT/1h/BTCUSDT-1h-2025-10-20.zip"
+    )
+    kline_item = payload["inventory"]["binanceKlines"][0]
+    assert kline_item["symbol"] == "BTCUSDT"
+    assert kline_item["interval"] == "1h"
+    assert kline_item["date"] == "2025-10-20"
+    assert kline_item["bars"] == 2
+
+
+def test_backtest_analysis_run_hft(monkeypatch):
+    source = Path("data/hft/BTCUSDT-quick-feed.npz").resolve()
+    root = Path(".tmp/test-api-backtest-hft").resolve()
+    reports_root = root / "reports"
+    analysis_root = reports_root / "backtests"
+    data_root = root / "data"
+    hft_root = data_root / "hft"
+    analysis_root.mkdir(parents=True, exist_ok=True)
+    hft_root.mkdir(parents=True, exist_ok=True)
+    (hft_root / source.name).write_bytes(source.read_bytes())
+    monkeypatch.setattr("spot_mvp.api.REPORTS_ROOT", reports_root)
+    monkeypatch.setattr("spot_mvp.api.ANALYSIS_REPORTS_ROOT", analysis_root)
+    monkeypatch.setattr("spot_mvp.api.DATA_ROOT", data_root)
+    client = TestClient(app)
+
+    response = client.post(
+        "/api/backtests/analysis/run-hft",
+        json={
+            "data": ".tmp/test-api-backtest-hft/data/hft/" + source.name,
+            "symbol": "BTCUSDT",
+            "interval": "1m",
+            "strategy": "aggressive-replay",
+            "initialCapital": 10000,
+            "maxSteps": 200,
+        },
+    )
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["run"]["strategyId"] == "aggressive-replay"
+    assert "backtests/" in payload["run"]["path"]
+
+    datasets_response = client.get("/api/backtests/analysis/datasets")
+    assert datasets_response.status_code == 200
+    hft_item = datasets_response.json()["inventory"]["hftDatasets"][0]
+    assert hft_item["rows"] > 0
+    assert hft_item["firstTime"] <= hft_item["lastTime"]
+
+
+def test_backtest_analysis_report_rejects_sibling_prefix_escape(monkeypatch):
+    root = Path(".tmp/test-api-analysis-paths").resolve()
+    reports_root = root / "reports"
+    analysis_root = reports_root / "backtests"
+    sibling_root = reports_root / "backtests2"
+    analysis_root.mkdir(parents=True, exist_ok=True)
+    sibling_root.mkdir(parents=True, exist_ok=True)
+    escape = sibling_root / "escape.json"
+    escape.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr("spot_mvp.api.REPORTS_ROOT", reports_root)
+    monkeypatch.setattr("spot_mvp.api.ANALYSIS_REPORTS_ROOT", analysis_root)
+    client = TestClient(app)
+
+    response = client.get(
+        "/api/backtests/analysis/run",
+        params={"path": escape.relative_to(Path.cwd()).as_posix()},
+    )
+
+    assert response.status_code == 400
+
+
+def test_backtest_hft_data_rejects_sibling_prefix_escape(monkeypatch):
+    root = Path(".tmp/test-api-data-paths").resolve()
+    reports_root = root / "reports"
+    analysis_root = reports_root / "backtests"
+    data_root = root / "data"
+    sibling_root = root / "data2"
+    data_root.mkdir(parents=True, exist_ok=True)
+    sibling_root.mkdir(parents=True, exist_ok=True)
+    escape = sibling_root / "escape.npz"
+    escape.write_bytes(b"not a real npz")
+    monkeypatch.setattr("spot_mvp.api.REPORTS_ROOT", reports_root)
+    monkeypatch.setattr("spot_mvp.api.ANALYSIS_REPORTS_ROOT", analysis_root)
+    monkeypatch.setattr("spot_mvp.api.DATA_ROOT", data_root)
+    client = TestClient(app)
+
+    response = client.post(
+        "/api/backtests/analysis/run-hft",
+        json={"data": escape.relative_to(Path.cwd()).as_posix()},
+    )
+
+    assert response.status_code == 400
+
+
+def test_fund_pool_saves_local_items(monkeypatch):
+    data_root = Path(".tmp/test-api-fund-pool").resolve()
+    data_root.mkdir(parents=True, exist_ok=True)
+    (data_root / "fund_pool.json").unlink(missing_ok=True)
+    monkeypatch.setattr("spot_mvp.api.DATA_ROOT", data_root)
+    client = TestClient(app)
+
+    response = client.put(
+        "/api/fund-pool",
+        json={
+            "items": [
+                {
+                    "id": "spot",
+                    "name": "Spot Pool",
+                    "asset": "usdt",
+                    "available": 100,
+                    "reserved": 20,
+                    "targetPercent": 75,
+                    "note": "demo only",
+                }
+            ]
+        },
+    )
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["items"][0]["asset"] == "USDT"
+    assert payload["totals"]["USDT"] == {
+        "available": 100.0,
+        "reserved": 20.0,
+        "total": 120.0,
+    }
+
+    response = client.get("/api/fund-pool")
+    assert response.status_code == 200
+    assert response.json()["items"][0]["name"] == "Spot Pool"
+
+
+def test_fund_pool_rejects_negative_amount(monkeypatch):
+    data_root = Path(".tmp/test-api-fund-pool").resolve()
+    data_root.mkdir(parents=True, exist_ok=True)
+    (data_root / "fund_pool.json").unlink(missing_ok=True)
+    monkeypatch.setattr("spot_mvp.api.DATA_ROOT", data_root)
+    client = TestClient(app)
+
+    response = client.put(
+        "/api/fund-pool",
+        json={
+            "items": [
+                {
+                    "id": "bad",
+                    "name": "Bad Pool",
+                    "asset": "USDT",
+                    "available": -1,
+                    "reserved": 0,
+                }
+            ]
+        },
+    )
+
+    assert response.status_code == 400
+
+
+def test_fund_pool_allows_short_asset_codes(monkeypatch):
+    data_root = Path(".tmp/test-api-fund-pool").resolve()
+    data_root.mkdir(parents=True, exist_ok=True)
+    (data_root / "fund_pool.json").unlink(missing_ok=True)
+    monkeypatch.setattr("spot_mvp.api.DATA_ROOT", data_root)
+    client = TestClient(app)
+
+    response = client.put(
+        "/api/fund-pool",
+        json={
+            "items": [
+                {
+                    "id": "a-token",
+                    "name": "A Token",
+                    "asset": "A",
+                    "available": 1,
+                    "reserved": 0,
+                }
+            ]
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json()["items"][0]["asset"] == "A"
+
+
+def test_market_klines_returns_normalized_rows(monkeypatch):
+    async def fake_fetch_public_klines(symbol: str, interval: str, limit: int):
+        assert symbol == "BTCUSDT"
+        assert interval == "1m"
+        assert limit == 2
+        return [
+            [
+                1700000000000,
+                "100.0",
+                "110.0",
+                "95.0",
+                "105.5",
+                "12.25",
+                1700000059999,
+                "0",
+                1,
+                "0",
+                "0",
+                "0",
+            ]
+        ]
+
+    monkeypatch.setattr("spot_mvp.api.fetch_public_klines", fake_fetch_public_klines)
+    client = TestClient(app)
+
+    response = client.get(
+        "/api/market/klines",
+        params={"symbol": "btcusdt", "interval": "1m", "limit": 2},
+    )
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["symbol"] == "BTCUSDT"
+    assert payload["interval"] == "1m"
+    assert payload["klines"] == [
+        {
+            "time": 1700000000,
+            "closeTime": 1700000059999,
+            "symbol": "BTCUSDT",
+            "interval": "1m",
+            "open": 100.0,
+            "high": 110.0,
+            "low": 95.0,
+            "close": 105.5,
+            "volume": 12.25,
+        }
+    ]
+
+
+def test_market_klines_rejects_illegal_interval():
+    client = TestClient(app)
+
+    response = client.get(
+        "/api/market/klines",
+        params={"symbol": "BTCUSDT", "interval": "2m", "limit": 10},
+    )
+
+    assert response.status_code == 400
+    assert "Interval" in response.json()["detail"]
+
+
+def test_market_symbol_info_returns_trading_rules(monkeypatch):
+    async def fake_fetch_public_symbol_info(symbol: str):
+        assert symbol == "BTCUSDT"
+        return {
+            "symbol": "BTCUSDT",
+            "baseAsset": "BTC",
+            "quoteAsset": "USDT",
+            "status": "TRADING",
+            "baseAssetPrecision": 8,
+            "quoteAssetPrecision": 8,
+            "priceFilter": {"tickSize": 0.01},
+            "lotSize": {"minQty": 0.00001, "stepSize": 0.00001},
+            "marketLotSize": {"minQty": 0.0, "stepSize": 0.0},
+            "notional": {"minNotional": 5.0},
+        }
+
+    monkeypatch.setattr("spot_mvp.api.fetch_public_symbol_info", fake_fetch_public_symbol_info)
+    client = TestClient(app)
+
+    response = client.get("/api/market/symbol-info", params={"symbol": "btcusdt"})
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["symbol"] == "BTCUSDT"
+    assert payload["priceFilter"]["tickSize"] == 0.01
+    assert payload["lotSize"]["stepSize"] == 0.00001
+    assert payload["notional"]["minNotional"] == 5.0
+
+
+def test_market_depth_snapshot_returns_real_book_shape(monkeypatch):
+    async def fake_fetch_public_depth(symbol: str, limit: int):
+        assert symbol == "BTCUSDT"
+        assert limit == 100
+        return {
+            "lastUpdateId": 123,
+            "bids": [["100.00", "0.50"]],
+            "asks": [["100.10", "0.25"]],
+        }
+
+    monkeypatch.setattr("spot_mvp.api.fetch_public_depth", fake_fetch_public_depth)
+    client = TestClient(app)
+
+    response = client.get("/api/market/depth", params={"symbol": "btcusdt", "limit": 100})
+
+    assert response.status_code == 200
+    assert response.json()["bids"] == [{"price": 100.0, "quantity": 0.5}]
+    assert response.json()["asks"] == [{"price": 100.1, "quantity": 0.25}]
+
+
+def test_market_recent_trades_returns_normalized_public_trades(monkeypatch):
+    async def fake_fetch_public_recent_trades(symbol: str, limit: int):
+        assert symbol == "BTCUSDT"
+        assert limit == 2
+        return [{"a": 10, "p": "100.00", "q": "0.25", "T": 1700000000000, "m": True}]
+
+    monkeypatch.setattr("spot_mvp.api.fetch_public_recent_trades", fake_fetch_public_recent_trades)
+    client = TestClient(app)
+
+    response = client.get("/api/market/recent-trades", params={"symbol": "btcusdt", "limit": 2})
+
+    assert response.status_code == 200
+    assert response.json()["trades"] == [
+        {
+            "type": "trade",
+            "symbol": "BTCUSDT",
+            "eventTime": 1700000000000,
+            "tradeId": 10,
+            "time": 1700000000000,
+            "price": 100.0,
+            "quantity": 0.25,
+            "isBuyerMaker": True,
+        }
+    ]
+
+
+def test_market_symbols_returns_filtered_pairs(monkeypatch):
+    async def fake_fetch_public_symbols(quote_asset: str, limit: int):
+        assert quote_asset == "USDT"
+        assert limit == 5
+        return [
+            {
+                "symbol": "BTCUSDT",
+                "baseAsset": "BTC",
+                "quoteAsset": "USDT",
+                "status": "TRADING",
+            }
+        ]
+
+    monkeypatch.setattr("spot_mvp.api.fetch_public_symbols", fake_fetch_public_symbols)
+    client = TestClient(app)
+
+    response = client.get(
+        "/api/market/symbols",
+        params={"quoteAsset": "usdt", "limit": 5},
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "quoteAsset": "USDT",
+        "symbols": [
+            {
+                "symbol": "BTCUSDT",
+                "baseAsset": "BTC",
+                "quoteAsset": "USDT",
+                "status": "TRADING",
+            }
+        ],
+    }
+
+
+def test_market_normalizes_exchange_symbol():
+    event = normalize_exchange_symbol(
+        {
+            "symbol": "ETHBTC",
+            "baseAsset": "ETH",
+            "quoteAsset": "BTC",
+            "status": "TRADING",
+            "ignored": True,
+        }
+    )
+
+    assert event == {
+        "symbol": "ETHBTC",
+        "baseAsset": "ETH",
+        "quoteAsset": "BTC",
+        "status": "TRADING",
+    }
+
+
+def test_market_normalizes_symbol_listing_with_ticker():
+    event = normalize_market_symbol_listing(
+        {
+            "symbol": "ETHUSDT",
+            "baseAsset": "ETH",
+            "quoteAsset": "USDT",
+            "status": "TRADING",
+        },
+        {
+            "lastPrice": 3000.5,
+            "priceChangePercent": -1.25,
+            "quoteVolume": 5000000.0,
+        },
+    )
+
+    assert event == {
+        "symbol": "ETHUSDT",
+        "baseAsset": "ETH",
+        "quoteAsset": "USDT",
+        "status": "TRADING",
+        "lastPrice": 3000.5,
+        "priceChangePercent": -1.25,
+        "quoteVolume": 5000000.0,
+    }
+
+
+def test_market_normalizes_order_item_for_tables():
+    event = normalize_order_item(
+        {
+            "orderId": 10,
+            "clientOrderId": "abc",
+            "time": 1700000000000,
+            "symbol": "BTCUSDT",
+            "type": "LIMIT",
+            "side": "BUY",
+            "status": "PARTIALLY_FILLED",
+            "price": "100.0",
+            "origQty": "2.0",
+            "executedQty": "0.5",
+            "cummulativeQuoteQty": "50.0",
+            "icebergQty": "0.1",
+            "stopPrice": "95.0",
+            "usedSor": True,
+        }
+    )
+
+    assert event["orderId"] == 10
+    assert event["date"] == 1700000000000
+    assert event["quantity"] == 2.0
+    assert event["executedQuantity"] == 0.5
+    assert event["filledPercent"] == 25.0
+    assert event["amount"] == 50.0
+    assert event["triggerCondition"] == "95.0"
+    assert event["sor"] is True
+    assert event["takeProfitStopLoss"] == "95.0"
+
+
+def test_market_normalizes_trade_history_item_for_tables():
+    event = normalize_trade_history_item(
+        {
+            "id": 20,
+            "orderId": 10,
+            "time": 1700000000000,
+            "price": "100.0",
+            "qty": "0.25",
+            "quoteQty": "25.0",
+            "commission": "0.001",
+            "commissionAsset": "BNB",
+            "isBuyer": False,
+            "isMaker": True,
+        },
+        symbol="BTCUSDT",
+    )
+
+    assert event["id"] == 20
+    assert event["symbol"] == "BTCUSDT"
+    assert event["side"] == "SELL"
+    assert event["quantity"] == 0.25
+    assert event["amount"] == 25.0
+    assert event["commission"] == 0.001
+
+
+def test_market_normalizes_depth_event():
+    event = normalize_depth_event(
+        {
+            "e": "depthUpdate",
+            "E": 1700000000123,
+            "s": "BTCUSDT",
+            "u": 123,
+            "b": [["100.10", "0.50"]],
+            "a": [["100.20", "0.25"]],
+        }
+    )
+
+    assert event == {
+        "type": "depth",
+        "symbol": "BTCUSDT",
+        "eventTime": 1700000000123,
+        "lastUpdateId": 123,
+        "bids": [{"price": 100.1, "quantity": 0.5}],
+        "asks": [{"price": 100.2, "quantity": 0.25}],
+    }
+
+
+def test_market_normalizes_kline_event():
+    event = normalize_kline_event(
+        {
+            "e": "kline",
+            "E": 1700000060000,
+            "s": "BTCUSDT",
+            "k": {
+                "t": 1700000000000,
+                "T": 1700000059999,
+                "s": "BTCUSDT",
+                "i": "1m",
+                "o": "100.0",
+                "h": "110.0",
+                "l": "95.0",
+                "c": "105.5",
+                "v": "12.25",
+                "x": False,
+            },
+        }
+    )
+
+    assert event["type"] == "kline"
+    assert event["time"] == 1700000000
+    assert event["close"] == 105.5
+    assert event["isFinal"] is False
+
+
+def test_market_normalizes_trade_event():
+    event = normalize_trade_event(
+        {
+            "e": "trade",
+            "E": 1700000000123,
+            "s": "BTCUSDT",
+            "t": 100,
+            "p": "105.5",
+            "q": "0.20",
+            "T": 1700000000111,
+            "m": True,
+        }
+    )
+
+    assert event == {
+        "type": "trade",
+        "symbol": "BTCUSDT",
+        "eventTime": 1700000000123,
+        "tradeId": 100,
+        "time": 1700000000111,
+        "price": 105.5,
+        "quantity": 0.2,
+        "isBuyerMaker": True,
+    }
+
+
+def test_market_builds_selective_stream_names():
+    assert (
+        build_market_stream_names(
+            "BTCUSDT",
+            "1m",
+            20,
+            include_depth=True,
+            include_kline=False,
+            include_trades=True,
+        )
+        == "btcusdt@depth20@100ms/btcusdt@trade"
+    )
+
+
+def test_market_stream_names_require_at_least_one_channel():
+    try:
+        build_market_stream_names(
+            "BTCUSDT",
+            "1m",
+            20,
+            include_depth=False,
+            include_kline=False,
+            include_trades=False,
+        )
+    except ValueError as exc:
+        assert "At least one market stream" in str(exc)
+    else:  # pragma: no cover - explicit failure branch
+        raise AssertionError("Expected ValueError when all market streams are disabled.")
+
+
+def test_dead_proxy_replaced_with_project_proxy(monkeypatch):
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
+
+    ensure_binance_no_proxy()
+
+    environ = __import__("os").environ
+    assert environ["HTTPS_PROXY"] == "http://127.0.0.1:7897"
+    assert environ["HTTP_PROXY"] == "http://127.0.0.1:7897"

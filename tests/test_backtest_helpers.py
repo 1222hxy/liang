@@ -1,0 +1,246 @@
+import json
+import uuid
+from decimal import Decimal
+from pathlib import Path
+
+import pytest
+
+from spot_mvp.backtest.fees import FeeSchedule
+from spot_mvp.backtest.filters import SymbolRules
+from spot_mvp.backtest.analysis import (
+    build_analysis_report_from_hft_records,
+    generate_analysis_bundle,
+    load_analysis_report,
+)
+from spot_mvp.backtest.hft_data import convert_binance_jsonl_to_hft_npz, summarize_hft_npz
+from spot_mvp.backtest.hft_runner import summarize_tiny_maker_output
+
+
+def test_symbol_rules_quantize_and_notional():
+    payload = {
+        "symbols": [
+            {
+                "symbol": "BTCUSDT",
+                "filters": [
+                    {"filterType": "PRICE_FILTER", "tickSize": "0.01000000"},
+                    {"filterType": "LOT_SIZE", "stepSize": "0.00001000"},
+                    {"filterType": "MIN_NOTIONAL", "minNotional": "5.00000000"},
+                ],
+            }
+        ]
+    }
+
+    rules = SymbolRules.from_exchange_info(payload)
+
+    assert rules.quantize_price("100.019") == Decimal("100.01000000")
+    assert rules.quantize_quantity("0.12345678") == Decimal("0.12345000")
+    assert rules.validate_notional("100", "0.05")
+    assert not rules.validate_notional("100", "0.01")
+
+
+def test_fee_schedule_maker_taker():
+    fees = FeeSchedule(maker=0.0002, taker=0.0007)
+
+    assert fees.maker_fee(100, 2) == 0.04
+    assert fees.taker_fee(100, 2) == 0.13999999999999999
+
+
+def test_convert_binance_jsonl_to_hft_npz():
+    pytest.importorskip("hftbacktest")
+    scratch = Path(".tmp") / "tests" / uuid.uuid4().hex
+    scratch.mkdir(parents=True, exist_ok=True)
+    source = scratch / "feed.jsonl"
+    output = scratch / "feed.npz"
+    lines = [
+        {
+            "local_ts": 1_700_000_000_001_000_000,
+            "message": {
+                "stream": "btcusdt@depth@100ms",
+                "data": {
+                    "e": "depthUpdate",
+                    "E": 1_700_000_000_000,
+                    "s": "BTCUSDT",
+                    "b": [["100.00", "1.0"]],
+                    "a": [["100.10", "2.0"]],
+                },
+            },
+        },
+        {
+            "local_ts": 1_700_000_000_002_000_000,
+            "message": {
+                "stream": "btcusdt@trade",
+                "data": {
+                    "e": "trade",
+                    "E": 1_700_000_000_001,
+                    "T": 1_700_000_000_001,
+                    "s": "BTCUSDT",
+                    "p": "100.05",
+                    "q": "0.5",
+                    "m": False,
+                },
+            },
+        },
+    ]
+    source.write_text("\n".join(json.dumps(line) for line in lines), encoding="utf-8")
+
+    counts = convert_binance_jsonl_to_hft_npz(source, output)
+    summary = summarize_hft_npz(output)
+
+    assert counts["depth"] == 1
+    assert counts["trade"] == 1
+    assert counts["rows"] == 3
+    assert summary["rows"] == 3
+    assert summary["min_price"] == 100.0
+
+
+def test_summarize_tiny_maker_output_reports_risk_and_trade_metrics():
+    np = pytest.importorskip("numpy")
+    scratch = Path(".tmp") / "tests" / uuid.uuid4().hex
+    scratch.mkdir(parents=True, exist_ok=True)
+    output = scratch / "strategy.npz"
+    records = np.array(
+        [
+            (1_000_000_000, 100.0, 0.00, 0.00, 0.0000, 0, 0.00),
+            (2_000_000_000, 101.0, 0.10, 0.04, 0.0005, 1, 0.08),
+            (3_000_000_000, 102.0, 0.05, 0.02, 0.0008, 2, -0.03),
+            (4_000_000_000, 103.0, 0.00, 0.09, 0.0010, 3, 0.09),
+        ],
+        dtype=[
+            ("timestamp", "<i8"),
+            ("mid", "<f8"),
+            ("position", "<f8"),
+            ("balance", "<f8"),
+            ("fee", "<f8"),
+            ("num_trades", "<i8"),
+            ("equity", "<f8"),
+        ],
+    )
+    np.savez_compressed(output, strategy=records)
+
+    summary = summarize_tiny_maker_output(output)
+
+    assert summary["records"] == 4
+    assert summary["span_seconds"] == 3.0
+    assert summary["net_pnl"] == 0.09
+    assert summary["num_trades"] == 3
+    assert summary["trade_steps"] == 3
+    assert summary["win_steps"] == 2
+    assert summary["win_rate"] == pytest.approx(2 / 3)
+    assert summary["pnl_per_trade"] == pytest.approx(0.03)
+    assert summary["max_drawdown"] == pytest.approx(0.11)
+    assert summary["max_abs_position"] == 0.1
+    assert len(summary["equity_curve"]) == 4
+
+
+def test_generate_analysis_bundle_creates_mock_reports():
+    scratch = Path(".tmp") / "tests" / uuid.uuid4().hex
+    reports_root = scratch / "reports" / "backtests"
+    data_root = scratch / "data"
+
+    result = generate_analysis_bundle(
+        symbol="BTCUSDT",
+        interval="1h",
+        start_date="2026-06-20",
+        end_date="2026-06-21",
+        initial_capital=10_000,
+        reports_root=reports_root,
+        data_root=data_root,
+        use_binance_data=False,
+    )
+
+    assert result["mode"] == "mock"
+    assert len(result["created"]) == 3
+    report_path = Path(result["created"][0]["path"])
+    report = load_analysis_report(report_path)
+
+    assert report["summary"]["initialCapital"] == 10_000
+    assert report["summary"]["tradeCount"] >= 1
+    assert report["summary"]["maxDrawdown"] >= 0
+    assert report["series"]["price"]
+    assert report["series"]["equity"]
+    assert report["trades"][0]["exitReason"]
+
+
+def test_build_analysis_report_from_hft_records_reconstructs_trades():
+    np = pytest.importorskip("numpy")
+    records = np.array(
+        [
+            (1_700_000_000, 100.0, 0.0, 1000.0, 0.0, 0, 0.0, 0.0, 1000.0),
+            (1_700_000_060, 100.2, 1.0, 899.8, 0.1, 1, 1.0, 100.1, 1000.0),
+            (1_700_000_120, 101.0, 0.0, 1001.0, 0.2, 2, 2.0, 201.1, 1000.8),
+        ],
+        dtype=[
+            ("timestamp", "<i8"),
+            ("mid", "<f8"),
+            ("position", "<f8"),
+            ("balance", "<f8"),
+            ("fee", "<f8"),
+            ("num_trades", "<i8"),
+            ("trading_volume", "<f8"),
+            ("trading_value", "<f8"),
+            ("equity", "<f8"),
+        ],
+    )
+
+    report = build_analysis_report_from_hft_records(
+        records=records,
+        symbol="BTCUSDT",
+        interval="1m",
+        data_path=Path("data/hft/sample.npz"),
+        strategy_id="aggressive-replay",
+        strategy_name="Aggressive Replay",
+        strategy_label="Replay+",
+        strategy_description="test",
+        initial_capital=1000.0,
+        parameters={"orderQty": 1.0},
+    )
+
+    assert report["source"]["mode"] == "hftbacktest-replay"
+    assert report["summary"]["tradeCount"] == 1
+    assert report["trades"][0]["direction"] == "LONG"
+    assert report["trades"][0]["exitReason"] == "position-flattened"
+    assert report["series"]["markers"][0]["side"] == "BUY"
+
+
+def test_hft_analysis_series_uses_unique_chart_timestamps():
+    np = pytest.importorskip("numpy")
+    records = np.array(
+        [
+            (1_700_000_000_000_000_000, 100.0, 0.0, 1000.0, 0.0, 0, 0.0, 0.0, 1000.0),
+            (1_700_000_000_100_000_000, 100.2, 1.0, 899.8, 0.1, 1, 1.0, 100.1, 1000.0),
+            (1_700_000_000_900_000_000, 100.8, 1.0, 899.8, 0.1, 1, 1.0, 100.1, 1000.6),
+            (1_700_000_001_100_000_000, 101.0, 0.0, 1001.0, 0.2, 2, 2.0, 201.1, 1000.8),
+        ],
+        dtype=[
+            ("timestamp", "<i8"),
+            ("mid", "<f8"),
+            ("position", "<f8"),
+            ("balance", "<f8"),
+            ("fee", "<f8"),
+            ("num_trades", "<i8"),
+            ("trading_volume", "<f8"),
+            ("trading_value", "<f8"),
+            ("equity", "<f8"),
+        ],
+    )
+
+    report = build_analysis_report_from_hft_records(
+        records=records,
+        symbol="BTCUSDT",
+        interval="1m",
+        data_path=Path("data/hft/sample.npz"),
+        strategy_id="aggressive-replay",
+        strategy_name="Aggressive Replay",
+        strategy_label="Replay+",
+        strategy_description="test",
+        initial_capital=1000.0,
+        parameters={"orderQty": 1.0},
+    )
+
+    for key in ["price", "equity", "drawdown"]:
+        times = [point["time"] for point in report["series"][key]]
+        assert times == sorted(set(times))
+    assert report["series"]["price"][0]["open"] == 100.0
+    assert report["series"]["price"][0]["close"] == 100.8
+    assert len(report["series"]["markers"]) == 2
+    assert {marker["label"] for marker in report["series"]["markers"]} == {"B", "S"}

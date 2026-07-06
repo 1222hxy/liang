@@ -1,0 +1,28 @@
+[workbench]
+name = 'Liang Trading Workbench'
+auto_start = false
+
+[backend]
+enabled = true
+host = '127.0.0.1'
+port = 8000
+kill_on_port_conflict = false
+start_timeout_seconds = 25
+stop_timeout_seconds = 10
+workdir = '.'
+command = '.\.venv\Scripts\python.exe'
+args = ['-m', 'uvicorn', 'spot_mvp.api:app', '--host', '{host}', '--port', '{port}']
+
+[frontend]
+enabled = true
+host = '127.0.0.1'
+port = 7584
+kill_on_port_conflict = false
+start_timeout_seconds = 25
+stop_timeout_seconds = 10
+workdir = 'frontend'
+command = 'npm.cmd'
+args = ['run', 'dev']
+
+[logs]
+max_lines = 500

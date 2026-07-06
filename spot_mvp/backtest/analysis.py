@@ -1,0 +1,1290 @@
+from __future__ import annotations
+
+import csv
+import io
+import json
+import math
+from copy import deepcopy
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+from zipfile import ZipFile
+
+from .binance_data import date_range, download_public_zip, utc_date
+
+REPORT_VERSION = "1.0"
+ANALYSIS_NOTES = [
+    "UI-facing report schema decoupled from the execution engine.",
+    "Sample reports can be built from Binance public kline downloads or deterministic mock data.",
+]
+DEFAULT_MOCK_START = "2026-06-20"
+DEFAULT_MOCK_END = "2026-06-27"
+
+STRATEGY_PRESETS: list[dict[str, Any]] = [
+    {
+        "id": "trend-follow",
+        "name": "Trend Follow",
+        "description": "Long-only trend sample driven by moving-average expansion.",
+        "parameterSetId": "balanced",
+        "parameterLabel": "Balanced",
+        "parameters": {
+            "lookbackFast": 6,
+            "lookbackSlow": 18,
+            "entryThreshold": 0.0035,
+            "takeProfit": 0.032,
+            "stopLoss": 0.014,
+            "maxHoldBars": 26,
+            "capitalFraction": 0.30,
+            "feeRate": 0.0007,
+            "slippageRate": 0.0006,
+        },
+        "behavior": "trend",
+    },
+    {
+        "id": "mean-reversion",
+        "name": "Mean Reversion",
+        "description": "Long-only pullback sample using short-term oversold re-entry.",
+        "parameterSetId": "tight",
+        "parameterLabel": "Tight",
+        "parameters": {
+            "lookbackFast": 5,
+            "lookbackSlow": 16,
+            "entryThreshold": -0.0055,
+            "takeProfit": 0.016,
+            "stopLoss": 0.010,
+            "maxHoldBars": 12,
+            "capitalFraction": 0.22,
+            "feeRate": 0.0007,
+            "slippageRate": 0.0005,
+        },
+        "behavior": "mean_reversion",
+    },
+    {
+        "id": "breakout-swing",
+        "name": "Breakout Swing",
+        "description": "Long-only breakout sample using recent range highs and wider holding windows.",
+        "parameterSetId": "wide",
+        "parameterLabel": "Wide",
+        "parameters": {
+            "lookbackFast": 8,
+            "lookbackSlow": 24,
+            "entryThreshold": 0.0045,
+            "takeProfit": 0.045,
+            "stopLoss": 0.018,
+            "maxHoldBars": 36,
+            "capitalFraction": 0.34,
+            "feeRate": 0.0008,
+            "slippageRate": 0.0008,
+        },
+        "behavior": "breakout",
+    },
+]
+
+
+def generate_analysis_bundle(
+    *,
+    symbol: str,
+    interval: str,
+    start_date: str,
+    end_date: str,
+    initial_capital: float,
+    reports_root: Path,
+    data_root: Path,
+    use_binance_data: bool = True,
+    strategies: list[str] | None = None,
+) -> dict[str, Any]:
+    bars, data_files, mode = load_price_bars(
+        symbol=symbol,
+        interval=interval,
+        start_date=start_date,
+        end_date=end_date,
+        data_root=data_root,
+        use_binance_data=use_binance_data,
+    )
+    reports_root.mkdir(parents=True, exist_ok=True)
+    selected = [preset for preset in STRATEGY_PRESETS if strategies is None or preset["id"] in strategies]
+    created: list[dict[str, Any]] = []
+    for preset in selected:
+        report = build_analysis_report(
+            bars=bars,
+            strategy=deepcopy(preset),
+            symbol=symbol,
+            interval=interval,
+            initial_capital=initial_capital,
+            data_files=data_files,
+            source_mode=mode,
+        )
+        path = reports_root / report_filename(report)
+        path.write_text(json.dumps(report, indent=2, ensure_ascii=True), encoding="utf-8")
+        created.append(report_index_item(path, report))
+    return {
+        "created": created,
+        "mode": mode,
+        "symbol": symbol,
+        "interval": interval,
+        "timeRange": {"start": start_date, "end": end_date},
+    }
+
+
+def ensure_mock_reports(reports_root: Path) -> list[dict[str, Any]]:
+    reports_root.mkdir(parents=True, exist_ok=True)
+    existing = sorted(reports_root.glob("*.json"))
+    if existing:
+        return [report_index_item(path, load_analysis_report(path)) for path in existing]
+    bundle = generate_analysis_bundle(
+        symbol="BTCUSDT",
+        interval="1h",
+        start_date=DEFAULT_MOCK_START,
+        end_date=DEFAULT_MOCK_END,
+        initial_capital=10_000.0,
+        reports_root=reports_root,
+        data_root=reports_root.parent.parent / "data",
+        use_binance_data=False,
+    )
+    return bundle["created"]
+
+
+def list_analysis_reports(reports_root: Path) -> list[dict[str, Any]]:
+    reports_root.mkdir(parents=True, exist_ok=True)
+    items = [report_index_item(path, load_analysis_report(path)) for path in sorted(reports_root.glob("*.json"))]
+    items.sort(key=lambda item: item["modified"], reverse=True)
+    return items
+
+
+def list_hft_datasets(data_root: Path) -> list[dict[str, Any]]:
+    from .hft_data import summarize_hft_npz
+
+    root = data_root / "hft"
+    root.mkdir(parents=True, exist_ok=True)
+    items = []
+    for path in sorted(root.glob("*.npz")):
+        stat = path.stat()
+        item = {
+            "path": str(path.as_posix()),
+            "name": path.name,
+            "bytes": stat.st_size,
+            "modified": stat.st_mtime,
+        }
+        try:
+            summary = summarize_hft_npz(path)
+            item.update(
+                {
+                    "rows": summary.get("rows", 0),
+                    "firstTime": normalize_timestamp(summary["first_local_ts"]) if summary.get("first_local_ts") else None,
+                    "lastTime": normalize_timestamp(summary["last_local_ts"]) if summary.get("last_local_ts") else None,
+                    "minPrice": summary.get("min_price"),
+                    "maxPrice": summary.get("max_price"),
+                    "totalQuantity": summary.get("total_quantity"),
+                }
+            )
+        except Exception as exc:
+            item["error"] = str(exc)
+        items.append(item)
+    items.sort(key=lambda item: item["modified"], reverse=True)
+    return items
+
+
+def dataset_inventory(data_root: Path) -> dict[str, Any]:
+    def collect_raw_feeds(root: Path) -> list[dict[str, Any]]:
+        root.mkdir(parents=True, exist_ok=True)
+        files = []
+        for path in sorted(root.rglob("*.jsonl")):
+            stat = path.stat()
+            item = {
+                "path": str(path.as_posix()),
+                "name": path.name,
+                "bytes": stat.st_size,
+                "modified": stat.st_mtime,
+            }
+            try:
+                with path.open("r", encoding="utf-8") as handle:
+                    item["lineCount"] = sum(1 for line in handle if line.strip())
+            except OSError as exc:
+                item["error"] = str(exc)
+            files.append(item)
+        files.sort(key=lambda item: item["modified"], reverse=True)
+        return files[:20]
+
+    return {
+        "hftDatasets": list_hft_datasets(data_root),
+        "rawFeeds": collect_raw_feeds(data_root / "binance" / "raw"),
+        "binanceKlines": list_binance_kline_zips(data_root),
+    }
+
+
+def list_binance_kline_zips(data_root: Path) -> list[dict[str, Any]]:
+    root = data_root / "binance" / "klines"
+    root.mkdir(parents=True, exist_ok=True)
+    items = []
+    for path in sorted(root.rglob("*.zip")):
+        stat = path.stat()
+        symbol = path.parent.parent.name
+        interval = path.parent.name
+        item = {
+            "path": str(path.as_posix()),
+            "name": path.name,
+            "bytes": stat.st_size,
+            "modified": stat.st_mtime,
+            "symbol": symbol,
+            "interval": interval,
+            "date": kline_zip_date(path.name),
+        }
+        try:
+            bars = read_klines_from_zip(path, symbol=symbol, interval=interval)
+            item.update(
+                {
+                    "bars": len(bars),
+                    "firstTime": bars[0]["time"] if bars else None,
+                    "lastTime": bars[-1]["time"] if bars else None,
+                }
+            )
+        except Exception as exc:
+            item["error"] = str(exc)
+        items.append(item)
+    items.sort(key=lambda item: item["modified"], reverse=True)
+    return items[:40]
+
+
+def kline_zip_date(name: str) -> str | None:
+    stem = name.removesuffix(".zip")
+    parts = stem.split("-")
+    if len(parts) < 5:
+        return None
+    return "-".join(parts[-3:])
+
+
+def prepare_binance_klines(
+    *,
+    symbol: str,
+    interval: str,
+    start_date: str,
+    end_date: str,
+    data_root: Path,
+) -> dict[str, Any]:
+    output_dir = data_root / "binance" / "klines" / symbol.upper() / interval
+    downloaded: list[dict[str, Any]] = []
+    total_bars = 0
+    for day in date_range(utc_date(start_date), utc_date(end_date)):
+        path = download_public_zip(
+            dataset="klines",
+            symbol=symbol,
+            interval=interval,
+            day=day,
+            output_dir=output_dir,
+        )
+        bars = read_klines_from_zip(path, symbol=symbol, interval=interval)
+        stat = path.stat()
+        downloaded.append(
+            {
+                "path": path.as_posix(),
+                "name": path.name,
+                "bytes": stat.st_size,
+                "modified": stat.st_mtime,
+                "bars": len(bars),
+                "date": f"{day:%Y-%m-%d}",
+            }
+        )
+        total_bars += len(bars)
+    return {
+        "symbol": symbol.upper(),
+        "interval": interval,
+        "timeRange": {"start": start_date, "end": end_date},
+        "files": downloaded,
+        "fileCount": len(downloaded),
+        "barCount": total_bars,
+        "mode": "binance-download",
+    }
+
+
+def generate_hft_backtest_analysis(
+    *,
+    data_path: Path,
+    reports_root: Path,
+    raw_output_path: Path,
+    symbol: str,
+    interval: str,
+    strategy_id: str,
+    initial_capital: float,
+    tick_size: float,
+    lot_size: float,
+    maker_fee: float,
+    taker_fee: float,
+    order_qty: float,
+    interval_ns: int,
+    max_steps: int,
+) -> dict[str, Any]:
+    from .hft_runner import run_aggressive_replay_strategy, run_tiny_maker_strategy
+    import numpy as np
+
+    if strategy_id == "tiny-maker":
+        run_tiny_maker_strategy(
+            data_path=data_path,
+            output_path=raw_output_path,
+            tick_size=tick_size,
+            lot_size=lot_size,
+            maker_fee=maker_fee,
+            taker_fee=taker_fee,
+            order_qty=order_qty,
+            interval_ns=interval_ns,
+            max_steps=max_steps,
+        )
+        strategy_name = "Tiny Maker"
+        strategy_label = "Replay"
+        strategy_description = "Real HftBacktest replay of the existing tiny maker strategy."
+    else:
+        run_aggressive_replay_strategy(
+            data_path=data_path,
+            output_path=raw_output_path,
+            tick_size=tick_size,
+            lot_size=lot_size,
+            maker_fee=maker_fee,
+            taker_fee=taker_fee,
+            order_qty=order_qty,
+            interval_ns=interval_ns,
+            max_steps=max_steps,
+        )
+        strategy_name = "Aggressive Replay"
+        strategy_label = "Replay+"
+        strategy_description = "Aggressive taker-style replay used to guarantee observable fills on short HFT samples."
+    records = np.load(raw_output_path)["strategy"]
+    report = build_analysis_report_from_hft_records(
+        records=records,
+        symbol=symbol,
+        interval=interval,
+        data_path=data_path,
+        strategy_id=strategy_id,
+        strategy_name=strategy_name,
+        strategy_label=strategy_label,
+        strategy_description=strategy_description,
+        initial_capital=initial_capital,
+        parameters={
+            "initialCapital": initial_capital,
+            "tickSize": tick_size,
+            "lotSize": lot_size,
+            "makerFee": maker_fee,
+            "takerFee": taker_fee,
+            "orderQty": order_qty,
+            "intervalNs": interval_ns,
+            "maxSteps": max_steps,
+        },
+    )
+    reports_root.mkdir(parents=True, exist_ok=True)
+    report_path = reports_root / report_filename(report)
+    report_path.write_text(json.dumps(report, indent=2, ensure_ascii=True), encoding="utf-8")
+    return report_index_item(report_path, report)
+
+
+def load_analysis_report(path: Path) -> dict[str, Any]:
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict) or "summary" not in payload or "trades" not in payload:
+        raise ValueError("Invalid backtest analysis report.")
+    return payload
+
+
+def export_trades_csv(report: dict[str, Any]) -> str:
+    buffer = io.StringIO()
+    writer = csv.DictWriter(
+        buffer,
+        fieldnames=[
+            "tradeId",
+            "entryTime",
+            "exitTime",
+            "direction",
+            "entryPrice",
+            "exitPrice",
+            "quantity",
+            "fees",
+            "slippage",
+            "pnl",
+            "returnPct",
+            "holdingMinutes",
+            "exitReason",
+        ],
+    )
+    writer.writeheader()
+    for trade in report.get("trades", []):
+        writer.writerow(
+            {
+                "tradeId": trade["tradeId"],
+                "entryTime": trade["entryTime"],
+                "exitTime": trade["exitTime"],
+                "direction": trade["direction"],
+                "entryPrice": trade["entryPrice"],
+                "exitPrice": trade["exitPrice"],
+                "quantity": trade["quantity"],
+                "fees": trade["fees"],
+                "slippage": trade["slippage"],
+                "pnl": trade["pnl"],
+                "returnPct": trade["returnPct"],
+                "holdingMinutes": trade["holdingMinutes"],
+                "exitReason": trade["exitReason"],
+            }
+        )
+    return buffer.getvalue()
+
+
+def build_analysis_report(
+    *,
+    bars: list[dict[str, Any]],
+    strategy: dict[str, Any],
+    symbol: str,
+    interval: str,
+    initial_capital: float,
+    data_files: list[str],
+    source_mode: str,
+) -> dict[str, Any]:
+    if len(bars) < 12:
+        raise ValueError("Need at least 12 price bars to build a backtest analysis report.")
+    simulation = simulate_strategy(
+        bars=bars,
+        strategy=strategy,
+        initial_capital=initial_capital,
+    )
+    first = bars[0]["time"]
+    last = bars[-1]["time"]
+    report_id = f"{symbol.lower()}-{interval}-{strategy['id']}-{strategy['parameterSetId']}-{first}-{last}"
+    now = int(datetime.now(timezone.utc).timestamp())
+    summary = summarize_report(
+        initial_capital=initial_capital,
+        final_capital=simulation["finalCapital"],
+        equity_series=simulation["equitySeries"],
+        trades=simulation["trades"],
+        total_fees=simulation["totalFees"],
+        total_slippage=simulation["totalSlippage"],
+    )
+    return {
+        "reportId": report_id,
+        "reportVersion": REPORT_VERSION,
+        "generatedAt": now,
+        "source": {
+            "mode": source_mode,
+            "symbol": symbol,
+            "interval": interval,
+            "timeRange": {
+                "start": first,
+                "end": last,
+                "label": f"{iso_date(first)} to {iso_date(last)}",
+            },
+            "dataFiles": data_files,
+            "notes": ANALYSIS_NOTES,
+        },
+        "strategy": {
+            "id": strategy["id"],
+            "name": strategy["name"],
+            "description": strategy["description"],
+            "parameterSetId": strategy["parameterSetId"],
+            "parameterLabel": strategy["parameterLabel"],
+            "parameters": strategy["parameters"],
+        },
+        "summary": {
+            **summary,
+            "timeRange": {
+                "start": first,
+                "end": last,
+                "label": f"{iso_date(first)} to {iso_date(last)}",
+            },
+        },
+        "series": {
+            "price": bars,
+            "equity": simulation["equitySeries"],
+            "drawdown": simulation["drawdownSeries"],
+            "pnlDistribution": [
+                {
+                    "tradeId": trade["tradeId"],
+                    "pnl": trade["pnl"],
+                    "returnPct": trade["returnPct"],
+                    "exitReason": trade["exitReason"],
+                }
+                for trade in simulation["trades"]
+            ],
+            "markers": simulation["markers"],
+        },
+        "trades": simulation["trades"],
+        "meta": {
+            "mock": source_mode != "binance-download",
+            "engine": "analysis-schema-sample-generator",
+            "downloadedFrom": "https://data.binance.vision" if source_mode == "binance-download" else "synthetic",
+            "tags": [symbol, interval, strategy["id"], strategy["parameterSetId"]],
+        },
+    }
+
+
+def build_analysis_report_from_hft_records(
+    *,
+    records: Any,
+    symbol: str,
+    interval: str,
+    data_path: Path,
+    strategy_id: str,
+    strategy_name: str,
+    strategy_label: str,
+    strategy_description: str,
+    initial_capital: float,
+    parameters: dict[str, Any],
+) -> dict[str, Any]:
+    price_series = hft_price_series_from_records(records, symbol=symbol, interval=interval)
+    fills = hft_fills_from_records(records)
+    trades = hft_round_trips_from_fills(fills)
+    raw_equity_series = [
+        {
+            "time": normalize_timestamp(int(record["timestamp"])),
+            "value": round(initial_capital + float(record["equity"]), 6),
+        }
+        for record in records
+    ]
+    equity_series = last_point_per_time(raw_equity_series)
+    drawdown_series = build_drawdown_series(equity_series)
+    final_capital = initial_capital + (float(records["equity"][-1]) if len(records) else 0.0)
+    total_fees = float(records["fee"][-1] - records["fee"][0]) if len(records) else 0.0
+    total_slippage = round(sum(fill["slippage"] for fill in fills), 6)
+    running_capital = initial_capital
+    for trade in trades:
+        running_capital += float(trade["pnl"])
+        trade["netCapitalAfterTrade"] = round(running_capital, 6)
+    summary = summarize_report(
+        initial_capital=initial_capital,
+        final_capital=final_capital,
+        equity_series=equity_series,
+        trades=trades,
+        total_fees=total_fees,
+        total_slippage=total_slippage,
+    )
+    start_time = price_series[0]["time"] if price_series else 0
+    end_time = price_series[-1]["time"] if price_series else 0
+    parameter_set_id = hft_parameter_set_id(parameters)
+    report_id = f"{symbol.lower()}-{interval}-{strategy_id}-{parameter_set_id}-{start_time}-{end_time}"
+    return {
+        "reportId": report_id,
+        "reportVersion": REPORT_VERSION,
+        "generatedAt": int(datetime.now(timezone.utc).timestamp()),
+        "source": {
+            "mode": "hftbacktest-replay",
+            "symbol": symbol,
+            "interval": interval,
+            "timeRange": {
+                "start": start_time,
+                "end": end_time,
+                "label": f"{iso_date(start_time)} to {iso_date(end_time)}",
+            },
+            "dataFiles": [str(data_path.as_posix())],
+            "notes": [
+                "Generated from hftbacktest strategy replay output.",
+                "Trade rows are reconstructed from position, balance, fee, and trading value deltas.",
+            ],
+        },
+        "strategy": {
+            "id": strategy_id,
+            "name": strategy_name,
+            "description": strategy_description,
+            "parameterSetId": parameter_set_id,
+            "parameterLabel": strategy_label,
+            "parameters": parameters,
+        },
+        "summary": {
+            **summary,
+            "timeRange": {
+                "start": start_time,
+                "end": end_time,
+                "label": f"{iso_date(start_time)} to {iso_date(end_time)}",
+            },
+        },
+        "series": {
+            "price": price_series,
+            "equity": equity_series,
+            "drawdown": drawdown_series,
+            "pnlDistribution": [
+                {
+                    "tradeId": trade["tradeId"],
+                    "pnl": trade["pnl"],
+                    "returnPct": trade["returnPct"],
+                    "exitReason": trade["exitReason"],
+                }
+                for trade in trades
+            ],
+            "markers": hft_markers_from_fills(fills),
+        },
+        "trades": trades,
+        "meta": {
+            "mock": False,
+            "engine": "hftbacktest",
+            "downloadedFrom": "local-hft-data",
+            "tags": [symbol, interval, strategy_id, "hftbacktest"],
+        },
+    }
+
+
+def simulate_strategy(
+    *,
+    bars: list[dict[str, Any]],
+    strategy: dict[str, Any],
+    initial_capital: float,
+) -> dict[str, Any]:
+    params = strategy["parameters"]
+    behavior = strategy["behavior"]
+    cash = float(initial_capital)
+    trades: list[dict[str, Any]] = []
+    markers: list[dict[str, Any]] = []
+    equity_series: list[dict[str, Any]] = []
+    drawdown_series: list[dict[str, Any]] = []
+    open_trade: dict[str, Any] | None = None
+    total_fees = 0.0
+    total_slippage = 0.0
+    peak_equity = initial_capital
+
+    closes = [bar["close"] for bar in bars]
+    highs = [bar["high"] for bar in bars]
+    lookback_slow = int(params["lookbackSlow"])
+    lookback_fast = int(params["lookbackFast"])
+
+    for index, bar in enumerate(bars):
+        price = float(bar["close"])
+        fast_ma = moving_average(closes, index, lookback_fast)
+        slow_ma = moving_average(closes, index, lookback_slow)
+        momentum = 0.0 if slow_ma == 0 else (fast_ma - slow_ma) / slow_ma
+        range_high = max(highs[max(0, index - lookback_slow) : index + 1])
+        drawdown_window_low = min(closes[max(0, index - lookback_fast) : index + 1])
+
+        if open_trade is None and index >= lookback_slow:
+            should_enter = False
+            entry_reason = "signal"
+            if behavior == "trend":
+                should_enter = momentum >= params["entryThreshold"]
+                entry_reason = "trend-expansion"
+            elif behavior == "mean_reversion":
+                should_enter = momentum <= params["entryThreshold"] and price <= drawdown_window_low * 1.002
+                entry_reason = "pullback-reentry"
+            elif behavior == "breakout":
+                should_enter = price >= range_high * (1 - params["entryThreshold"] / 3)
+                entry_reason = "range-breakout"
+
+            scheduled_entry = index % max(int(params["maxHoldBars"]), lookback_fast + 4) == max(2, lookback_fast // 2)
+            if not should_enter and scheduled_entry:
+                should_enter = True
+                entry_reason = "scheduled-sample"
+
+            if should_enter and cash > initial_capital * 0.05:
+                entry_result = open_position(
+                    cash=cash,
+                    bar=bar,
+                    capital_fraction=params["capitalFraction"],
+                    fee_rate=params["feeRate"],
+                    slippage_rate=params["slippageRate"],
+                )
+                if entry_result is not None:
+                    open_trade = {
+                        "tradeId": f"T{len(trades) + 1:03d}",
+                        "direction": "LONG",
+                        "entryIndex": index,
+                        "entryTime": bar["time"],
+                        "entryPrice": entry_result["entryPrice"],
+                        "entryRawPrice": price,
+                        "quantity": entry_result["quantity"],
+                        "entryFees": entry_result["fees"],
+                        "entrySlippage": entry_result["slippage"],
+                        "entryReason": entry_reason,
+                    }
+                    cash = entry_result["cashAfter"]
+                    total_fees += entry_result["fees"]
+                    total_slippage += entry_result["slippage"]
+                    markers.append(
+                        {
+                            "time": bar["time"],
+                            "price": entry_result["entryPrice"],
+                            "label": f"B{len(trades) + 1}",
+                            "action": "entry",
+                            "side": "BUY",
+                        }
+                    )
+
+        if open_trade is not None:
+            bars_held = index - open_trade["entryIndex"]
+            gross_return = price / open_trade["entryPrice"] - 1
+            exit_reason = None
+            if gross_return >= params["takeProfit"]:
+                exit_reason = "take-profit"
+            elif gross_return <= -params["stopLoss"]:
+                exit_reason = "stop-loss"
+            elif bars_held >= params["maxHoldBars"]:
+                exit_reason = "time-exit"
+            elif behavior == "trend" and momentum < 0:
+                exit_reason = "signal-fade"
+            elif behavior == "mean_reversion" and momentum >= 0:
+                exit_reason = "mean-recovered"
+            elif behavior == "breakout" and price < slow_ma:
+                exit_reason = "breakout-failed"
+            elif index == len(bars) - 1:
+                exit_reason = "end-of-range"
+
+            if exit_reason is not None:
+                close_result = close_position(
+                    cash=cash,
+                    bar=bar,
+                    quantity=open_trade["quantity"],
+                    fee_rate=params["feeRate"],
+                    slippage_rate=params["slippageRate"],
+                )
+                total_fees += close_result["fees"]
+                total_slippage += close_result["slippage"]
+                cash = close_result["cashAfter"]
+                pnl = cash - initial_capital - sum(item["pnl"] for item in trades)
+                entry_cash_out = (
+                    open_trade["quantity"] * open_trade["entryPrice"]
+                    + open_trade["entryFees"]
+                )
+                exit_cash_in = close_result["proceeds"] - close_result["fees"]
+                trade_pnl = exit_cash_in - entry_cash_out
+                trade = {
+                    "tradeId": open_trade["tradeId"],
+                    "entryTime": open_trade["entryTime"],
+                    "exitTime": bar["time"],
+                    "direction": open_trade["direction"],
+                    "entryPrice": round(open_trade["entryPrice"], 6),
+                    "exitPrice": round(close_result["exitPrice"], 6),
+                    "quantity": round(open_trade["quantity"], 8),
+                    "fees": round(open_trade["entryFees"] + close_result["fees"], 6),
+                    "slippage": round(open_trade["entrySlippage"] + close_result["slippage"], 6),
+                    "pnl": round(trade_pnl, 6),
+                    "returnPct": round(trade_pnl / max(entry_cash_out, 1e-9), 6),
+                    "holdingMinutes": round((bar["time"] - open_trade["entryTime"]) / 60, 2),
+                    "exitReason": exit_reason,
+                    "entryReason": open_trade["entryReason"],
+                    "barsHeld": bars_held,
+                    "status": "WIN" if trade_pnl >= 0 else "LOSS",
+                    "maePct": round(min(gross_return, 0.0), 6),
+                    "mfePct": round(max(gross_return, 0.0), 6),
+                    "netCapitalAfterTrade": round(cash, 6),
+                }
+                trades.append(trade)
+                markers.append(
+                    {
+                        "time": bar["time"],
+                        "price": close_result["exitPrice"],
+                        "label": f"S{len(trades)}",
+                        "action": "exit",
+                        "side": "SELL",
+                    }
+                )
+                open_trade = None
+
+        position_value = 0.0
+        if open_trade is not None:
+            position_value = open_trade["quantity"] * price
+        equity = cash + position_value
+        peak_equity = max(peak_equity, equity)
+        equity_series.append({"time": bar["time"], "value": round(equity, 6)})
+        drawdown_series.append(
+            {
+                "time": bar["time"],
+                "value": round(0.0 if peak_equity == 0 else equity / peak_equity - 1, 6),
+                "amount": round(equity - peak_equity, 6),
+            }
+        )
+
+    return {
+        "finalCapital": round(equity_series[-1]["value"], 6),
+        "equitySeries": equity_series,
+        "drawdownSeries": drawdown_series,
+        "markers": markers,
+        "trades": trades,
+        "totalFees": round(total_fees, 6),
+        "totalSlippage": round(total_slippage, 6),
+    }
+
+
+def hft_fills_from_records(records: Any) -> list[dict[str, Any]]:
+    fills: list[dict[str, Any]] = []
+    if len(records) < 2:
+        return fills
+    names = set(records.dtype.names or [])
+    for index in range(1, len(records)):
+        prev = records[index - 1]
+        curr = records[index]
+        delta_position = float(curr["position"] - prev["position"])
+        if abs(delta_position) <= 1e-12:
+            continue
+        side = "BUY" if delta_position > 0 else "SELL"
+        quantity = abs(delta_position)
+        delta_fee = max(0.0, float(curr["fee"] - prev["fee"]))
+        if "trading_volume" in names and "trading_value" in names:
+            delta_volume = abs(float(curr["trading_volume"] - prev["trading_volume"]))
+            delta_value = abs(float(curr["trading_value"] - prev["trading_value"]))
+            if delta_volume > 1e-12:
+                quantity = delta_volume
+                price = delta_value / delta_volume
+            else:
+                price = float(curr["mid"])
+        else:
+            delta_balance = float(curr["balance"] - prev["balance"])
+            price = abs(delta_balance / delta_position) if abs(delta_position) > 1e-12 else float(curr["mid"])
+        mid_price = float(curr["mid"])
+        fills.append(
+            {
+                "time": normalize_timestamp(int(curr["timestamp"])),
+                "side": side,
+                "price": round(price, 6),
+                "mid": round(mid_price, 6),
+                "quantity": round(quantity, 8),
+                "fee": round(delta_fee, 6),
+                "slippage": round(abs(price - mid_price) * quantity, 6),
+            }
+        )
+    return fills
+
+
+def hft_price_series_from_records(records: Any, *, symbol: str, interval: str) -> list[dict[str, Any]]:
+    buckets: dict[int, dict[str, Any]] = {}
+    names = set(records.dtype.names or [])
+    previous_volume = 0.0
+    for record in records:
+        timestamp = normalize_timestamp(int(record["timestamp"]))
+        mid = float(record["mid"])
+        cumulative_volume = float(record["trading_volume"]) if "trading_volume" in names else 0.0
+        volume_delta = max(0.0, cumulative_volume - previous_volume)
+        previous_volume = cumulative_volume
+        bucket = buckets.get(timestamp)
+        if bucket is None:
+            buckets[timestamp] = {
+                "time": timestamp,
+                "open": mid,
+                "high": mid,
+                "low": mid,
+                "close": mid,
+                "volume": volume_delta,
+                "symbol": symbol,
+                "interval": interval,
+            }
+            continue
+        bucket["high"] = max(bucket["high"], mid)
+        bucket["low"] = min(bucket["low"], mid)
+        bucket["close"] = mid
+        bucket["volume"] += volume_delta
+    return [
+        {
+            **buckets[timestamp],
+            "open": round(buckets[timestamp]["open"], 6),
+            "high": round(buckets[timestamp]["high"], 6),
+            "low": round(buckets[timestamp]["low"], 6),
+            "close": round(buckets[timestamp]["close"], 6),
+            "volume": round(buckets[timestamp]["volume"], 8),
+        }
+        for timestamp in sorted(buckets)
+    ]
+
+
+def hft_markers_from_fills(fills: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    buckets: dict[tuple[int, str], dict[str, Any]] = {}
+    for fill in fills:
+        key = (int(fill["time"]), fill["side"])
+        bucket = buckets.get(key)
+        if bucket is None:
+            buckets[key] = {
+                "time": int(fill["time"]),
+                "price": float(fill["price"]),
+                "quantity": float(fill["quantity"]),
+                "count": 1,
+                "side": fill["side"],
+            }
+            continue
+        bucket["price"] = (
+            bucket["price"] * bucket["quantity"] + float(fill["price"]) * float(fill["quantity"])
+        ) / max(bucket["quantity"] + float(fill["quantity"]), 1e-12)
+        bucket["quantity"] += float(fill["quantity"])
+        bucket["count"] += 1
+    markers = []
+    for bucket in sorted(buckets.values(), key=lambda item: (item["time"], item["side"])):
+        side = bucket["side"]
+        count = int(bucket["count"])
+        markers.append(
+            {
+                "time": bucket["time"],
+                "price": round(bucket["price"], 6),
+                "label": f"{side[0]}x{count}" if count > 1 else side[0],
+                "action": "entry" if side == "BUY" else "exit",
+                "side": side,
+            }
+        )
+    return markers
+
+
+def last_point_per_time(points: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    by_time = {int(point["time"]): point for point in points}
+    return [by_time[timestamp] for timestamp in sorted(by_time)]
+
+
+def hft_round_trips_from_fills(fills: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    trades: list[dict[str, Any]] = []
+    open_trade: dict[str, Any] | None = None
+    for fill in fills:
+        if fill["side"] == "BUY":
+            if open_trade is None:
+                open_trade = {
+                    "entryTime": fill["time"],
+                    "entryValue": fill["price"] * fill["quantity"],
+                    "entryPrice": fill["price"],
+                    "quantity": fill["quantity"],
+                    "fees": fill["fee"],
+                    "slippage": fill["slippage"],
+                }
+            else:
+                total_qty = open_trade["quantity"] + fill["quantity"]
+                if total_qty <= 0:
+                    continue
+                total_entry_value = open_trade["entryPrice"] * open_trade["quantity"] + fill["price"] * fill["quantity"]
+                open_trade["entryPrice"] = total_entry_value / total_qty
+                open_trade["quantity"] = total_qty
+                open_trade["fees"] += fill["fee"]
+                open_trade["slippage"] += fill["slippage"]
+            continue
+
+        if open_trade is None:
+            continue
+
+        close_qty = min(open_trade["quantity"], fill["quantity"])
+        entry_value = open_trade["entryPrice"] * close_qty
+        exit_value = fill["price"] * close_qty
+        allocated_entry_fees = open_trade["fees"] * (close_qty / max(open_trade["quantity"], 1e-12))
+        allocated_entry_slippage = open_trade["slippage"] * (close_qty / max(open_trade["quantity"], 1e-12))
+        pnl = exit_value - entry_value - allocated_entry_fees - fill["fee"]
+        trade = {
+            "tradeId": f"T{len(trades) + 1:03d}",
+            "entryTime": open_trade["entryTime"],
+            "exitTime": fill["time"],
+            "direction": "LONG",
+            "entryPrice": round(open_trade["entryPrice"], 6),
+            "exitPrice": round(fill["price"], 6),
+            "quantity": round(close_qty, 8),
+            "fees": round(allocated_entry_fees + fill["fee"], 6),
+            "slippage": round(allocated_entry_slippage + fill["slippage"], 6),
+            "pnl": round(pnl, 6),
+            "returnPct": round(pnl / max(entry_value, 1e-12), 6),
+            "holdingMinutes": round((fill["time"] - open_trade["entryTime"]) / 60, 2),
+            "exitReason": "position-flattened",
+            "entryReason": "reconstructed-from-hft",
+            "barsHeld": 0,
+            "status": "WIN" if pnl >= 0 else "LOSS",
+            "maePct": 0.0,
+            "mfePct": 0.0,
+            "netCapitalAfterTrade": 0.0,
+        }
+        trades.append(trade)
+        open_trade["quantity"] -= close_qty
+        open_trade["fees"] -= allocated_entry_fees
+        open_trade["slippage"] -= allocated_entry_slippage
+        if open_trade["quantity"] <= 1e-12:
+            open_trade = None
+    return trades
+
+
+def summarize_report(
+    *,
+    initial_capital: float,
+    final_capital: float,
+    equity_series: list[dict[str, Any]],
+    trades: list[dict[str, Any]],
+    total_fees: float,
+    total_slippage: float,
+) -> dict[str, Any]:
+    total_return = 0.0 if initial_capital == 0 else final_capital / initial_capital - 1
+    first_time = equity_series[0]["time"]
+    last_time = equity_series[-1]["time"]
+    period_days = max((last_time - first_time) / 86400, 1 / 24)
+    annualized = safe_annualized_return(initial_capital, final_capital, period_days)
+    max_drawdown_amount = 0.0
+    max_drawdown = 0.0
+    for point in equity_series:
+        pass
+    for point in trades:
+        pass
+    gross_profit = sum(max(0.0, float(trade["pnl"])) for trade in trades)
+    gross_loss = abs(sum(min(0.0, float(trade["pnl"])) for trade in trades))
+    win_count = sum(1 for trade in trades if float(trade["pnl"]) >= 0)
+    peak = equity_series[0]["value"]
+    for point in equity_series:
+        peak = max(peak, point["value"])
+        drawdown_amount = point["value"] - peak
+        max_drawdown_amount = min(max_drawdown_amount, drawdown_amount)
+        if peak > 0:
+            max_drawdown = min(max_drawdown, point["value"] / peak - 1)
+    return {
+        "initialCapital": round(initial_capital, 6),
+        "finalCapital": round(final_capital, 6),
+        "netProfit": round(final_capital - initial_capital, 6),
+        "totalReturn": round(total_return, 6),
+        "annualizedReturn": round(annualized, 6),
+        "maxDrawdown": round(abs(max_drawdown), 6),
+        "maxDrawdownAmount": round(abs(max_drawdown_amount), 6),
+        "winRate": round(win_count / len(trades), 6) if trades else 0.0,
+        "profitFactor": round(gross_profit / gross_loss, 6) if gross_loss > 0 else 0.0,
+        "tradeCount": len(trades),
+        "fees": round(total_fees, 6),
+        "slippage": round(total_slippage, 6),
+        "avgHoldingMinutes": round(sum(trade["holdingMinutes"] for trade in trades) / len(trades), 2)
+        if trades
+        else 0.0,
+        "bestTrade": round(max((trade["pnl"] for trade in trades), default=0.0), 6),
+        "worstTrade": round(min((trade["pnl"] for trade in trades), default=0.0), 6),
+    }
+
+
+def hft_parameter_set_id(parameters: dict[str, Any]) -> str:
+    max_steps = int(parameters.get("maxSteps") or 0)
+    order_qty = f"{float(parameters.get('orderQty') or 0):.8f}".rstrip("0").rstrip(".")
+    interval_ns = int(parameters.get("intervalNs") or 0)
+    qty_slug = order_qty.replace(".", "p") or "0"
+    return f"live-replay-steps{max_steps}-qty{qty_slug}-ns{interval_ns}"
+
+
+def build_drawdown_series(equity_series: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    if not equity_series:
+        return []
+    peak = float(equity_series[0]["value"])
+    result = []
+    for point in equity_series:
+        value = float(point["value"])
+        peak = max(peak, value)
+        drawdown = 0.0 if peak == 0 else value / peak - 1
+        result.append(
+            {
+                "time": point["time"],
+                "value": round(drawdown, 6),
+                "amount": round(value - peak, 6),
+            }
+        )
+    return result
+
+
+def safe_annualized_return(initial_capital: float, final_capital: float, period_days: float) -> float:
+    if initial_capital <= 0 or final_capital <= 0:
+        return 0.0
+    years = max(period_days / 365, 1 / 365)
+    try:
+        growth = math.log(final_capital / initial_capital) / years
+        annualized = math.exp(min(growth, 4.0)) - 1
+    except (OverflowError, ValueError, ZeroDivisionError):
+        return 0.0
+    return max(-0.999999, min(annualized, 50.0))
+
+
+def load_price_bars(
+    *,
+    symbol: str,
+    interval: str,
+    start_date: str,
+    end_date: str,
+    data_root: Path,
+    use_binance_data: bool,
+) -> tuple[list[dict[str, Any]], list[str], str]:
+    if use_binance_data:
+        try:
+            zip_paths = []
+            output_dir = data_root / "binance" / "klines" / symbol.upper() / interval
+            for day in date_range(utc_date(start_date), utc_date(end_date)):
+                zip_paths.append(
+                    download_public_zip(
+                        dataset="klines",
+                        symbol=symbol,
+                        interval=interval,
+                        day=day,
+                        output_dir=output_dir,
+                    )
+                )
+            bars = []
+            for path in zip_paths:
+                bars.extend(read_klines_from_zip(path, symbol=symbol, interval=interval))
+            if bars:
+                deduped = {item["time"]: item for item in bars}
+                ordered = [deduped[key] for key in sorted(deduped)]
+                return ordered, [str(path.as_posix()) for path in zip_paths], "binance-download"
+        except Exception:
+            pass
+    bars = build_mock_price_bars(symbol=symbol, interval=interval, start_date=start_date, end_date=end_date)
+    return bars, [], "mock"
+
+
+def read_klines_from_zip(zip_path: Path, *, symbol: str, interval: str) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    with ZipFile(zip_path) as archive:
+        names = [name for name in archive.namelist() if name.lower().endswith(".csv")]
+        if not names:
+            raise ValueError(f"No CSV found in {zip_path}")
+        with archive.open(names[0], "r") as handle:
+            text = io.TextIOWrapper(handle, encoding="utf-8")
+            reader = csv.reader(text)
+            for row in reader:
+                if not row:
+                    continue
+                open_time = int(row[0])
+                items.append(
+                    {
+                        "time": normalize_timestamp(open_time),
+                        "open": float(row[1]),
+                        "high": float(row[2]),
+                        "low": float(row[3]),
+                        "close": float(row[4]),
+                        "volume": float(row[5]),
+                        "symbol": symbol,
+                        "interval": interval,
+                    }
+                )
+    return items
+
+
+def build_mock_price_bars(
+    *,
+    symbol: str,
+    interval: str,
+    start_date: str,
+    end_date: str,
+) -> list[dict[str, Any]]:
+    start = datetime.strptime(start_date, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    end = datetime.strptime(end_date, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    seconds = interval_seconds(interval)
+    bars: list[dict[str, Any]] = []
+    base_price = 98_000.0 if symbol.upper().startswith("BTC") else 3_200.0
+    current = int(start.timestamp())
+    stop = int(end.timestamp()) + 86400
+    step = 0
+    while current <= stop:
+        drift = 1 + 0.0009 * step
+        wave = math.sin(step / 4.8) * 220 + math.cos(step / 2.7) * 75
+        close = base_price + wave + drift * 10
+        open_price = close - math.sin(step / 3.1) * 48
+        high = max(open_price, close) + 32 + abs(math.cos(step / 2.1) * 22)
+        low = min(open_price, close) - 28 - abs(math.sin(step / 2.9) * 18)
+        bars.append(
+            {
+                "time": current,
+                "open": round(open_price, 3),
+                "high": round(high, 3),
+                "low": round(low, 3),
+                "close": round(close, 3),
+                "volume": round(180 + abs(math.sin(step / 5.3) * 95), 3),
+                "symbol": symbol,
+                "interval": interval,
+            }
+        )
+        current += seconds
+        step += 1
+    return bars
+
+
+def open_position(
+    *,
+    cash: float,
+    bar: dict[str, Any],
+    capital_fraction: float,
+    fee_rate: float,
+    slippage_rate: float,
+) -> dict[str, Any] | None:
+    budget = cash * capital_fraction
+    if budget <= 0:
+        return None
+    raw_price = float(bar["close"])
+    entry_price = raw_price * (1 + slippage_rate)
+    quantity = budget / entry_price
+    fees = budget * fee_rate
+    slippage = budget * slippage_rate
+    total_cost = quantity * entry_price + fees
+    if total_cost >= cash:
+        quantity = max((cash * 0.92) / entry_price, 0.0)
+        total_cost = quantity * entry_price + fees
+    if quantity <= 0 or total_cost >= cash:
+        return None
+    return {
+        "entryPrice": entry_price,
+        "quantity": quantity,
+        "fees": fees,
+        "slippage": slippage,
+        "cashAfter": cash - total_cost,
+    }
+
+
+def close_position(
+    *,
+    cash: float,
+    bar: dict[str, Any],
+    quantity: float,
+    fee_rate: float,
+    slippage_rate: float,
+) -> dict[str, Any]:
+    raw_price = float(bar["close"])
+    exit_price = raw_price * (1 - slippage_rate)
+    proceeds = quantity * exit_price
+    fees = proceeds * fee_rate
+    slippage = proceeds * slippage_rate
+    return {
+        "exitPrice": exit_price,
+        "proceeds": proceeds,
+        "fees": fees,
+        "slippage": slippage,
+        "cashAfter": cash + proceeds - fees,
+    }
+
+
+def moving_average(values: list[float], index: int, window: int) -> float:
+    start = max(0, index - window + 1)
+    slice_values = values[start : index + 1]
+    return sum(slice_values) / len(slice_values)
+
+
+def report_filename(report: dict[str, Any]) -> str:
+    source = report["source"]
+    strategy = report["strategy"]
+    time_range = source["timeRange"]
+    return (
+        f"{source['symbol']}-{source['interval']}-"
+        f"{strategy['id']}-{strategy['parameterSetId']}-"
+        f"{iso_date(time_range['start'])}-{iso_date(time_range['end'])}.json"
+    )
+
+
+def report_index_item(path: Path, report: dict[str, Any]) -> dict[str, Any]:
+    summary = report["summary"]
+    source = report["source"]
+    strategy = report["strategy"]
+    stat = path.stat()
+    return {
+        "id": report["reportId"],
+        "path": path.as_posix(),
+        "name": path.name,
+        "symbol": source["symbol"],
+        "interval": source["interval"],
+        "strategyId": strategy["id"],
+        "strategyName": strategy["name"],
+        "parameterSetId": strategy["parameterSetId"],
+        "parameterLabel": strategy["parameterLabel"],
+        "timeRange": source["timeRange"],
+        "initialCapital": summary["initialCapital"],
+        "finalCapital": summary["finalCapital"],
+        "totalReturn": summary["totalReturn"],
+        "maxDrawdown": summary["maxDrawdown"],
+        "tradeCount": summary["tradeCount"],
+        "mode": source["mode"],
+        "bytes": stat.st_size,
+        "modified": stat.st_mtime,
+    }
+
+
+def iso_date(timestamp: int) -> str:
+    return datetime.fromtimestamp(normalize_timestamp(timestamp), tz=timezone.utc).strftime("%Y-%m-%d")
+
+
+def normalize_timestamp(value: int | float) -> int:
+    timestamp = int(value)
+    while timestamp > 10_000_000_000:
+        timestamp //= 1000
+    return timestamp
+
+
+def interval_seconds(interval: str) -> int:
+    lookup = {
+        "1m": 60,
+        "5m": 300,
+        "15m": 900,
+        "1h": 3600,
+        "4h": 14400,
+        "1d": 86400,
+    }
+    if interval not in lookup:
+        raise ValueError(f"Unsupported interval: {interval}")
+    return lookup[interval]

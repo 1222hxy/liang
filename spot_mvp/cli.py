@@ -2,6 +2,7 @@ import argparse
 import json
 import os
 import sys
+from pathlib import Path
 from enum import Enum
 from typing import Any, Callable
 
@@ -19,6 +20,8 @@ from binance_sdk_spot.rest_api.models import (
 from dotenv import load_dotenv
 from pydantic import BaseModel
 
+from .network import ensure_binance_no_proxy
+
 DEMO_REST_BASE_URL = "https://demo-api.binance.com"
 API_KEY_ENV = "BINANCE_DEMO_API_KEY"
 API_SECRET_ENV = "BINANCE_DEMO_API_SECRET"
@@ -30,6 +33,7 @@ class ConfigError(RuntimeError):
 
 def build_client(require_credentials: bool) -> Spot:
     load_dotenv()
+    ensure_binance_no_proxy()
 
     api_key = os.getenv(API_KEY_ENV)
     api_secret = os.getenv(API_SECRET_ENV)
@@ -182,6 +186,138 @@ def cmd_place_order(args: argparse.Namespace) -> None:
     )
 
 
+def cmd_backtest_fetch_spot_data(args: argparse.Namespace) -> None:
+    from .backtest.binance_data import (
+        date_range,
+        download_public_zip,
+        extract_zip,
+        fetch_exchange_info,
+        utc_date,
+    )
+
+    output_dir = Path(args.output_dir)
+    paths: list[str] = []
+
+    if args.exchange_info:
+        paths.append(str(fetch_exchange_info(args.symbol, output_dir / "rules")))
+
+    for day in date_range(utc_date(args.start_date), utc_date(args.end_date)):
+        zip_path = download_public_zip(
+            dataset=args.dataset,
+            symbol=args.symbol,
+            day=day,
+            output_dir=output_dir / args.dataset / args.symbol.upper(),
+            interval=args.interval,
+        )
+        paths.append(str(zip_path))
+        if args.extract:
+            paths.extend(
+                str(path)
+                for path in extract_zip(
+                    zip_path,
+                    output_dir / args.dataset / args.symbol.upper() / "csv",
+                )
+            )
+
+    print_json({"downloaded": paths})
+
+
+def cmd_backtest_collect_spot_feed(args: argparse.Namespace) -> None:
+    from .backtest.binance_data import collect_spot_feed_sync
+
+    path = collect_spot_feed_sync(
+        symbol=args.symbol,
+        duration_seconds=args.duration_seconds,
+        output_path=Path(args.output),
+        depth_limit=args.depth_limit,
+        depth_speed_ms=args.depth_speed_ms,
+    )
+    print_json({"rawFeed": str(path)})
+
+
+def cmd_backtest_prepare_hft_data(args: argparse.Namespace) -> None:
+    from .backtest.hft_data import convert_binance_jsonl_to_hft_npz
+
+    counts = convert_binance_jsonl_to_hft_npz(Path(args.input), Path(args.output))
+    print_json({"output": args.output, "counts": counts})
+
+
+def cmd_backtest_run(args: argparse.Namespace) -> None:
+    from .backtest.hft_runner import run_bbo_probe
+
+    result = run_bbo_probe(
+        data_path=Path(args.data),
+        output_path=Path(args.output),
+        tick_size=args.tick_size,
+        lot_size=args.lot_size,
+        maker_fee=args.maker_fee,
+        taker_fee=args.taker_fee,
+        interval_ns=args.interval_ns,
+        max_records=args.max_records,
+    )
+    print_json(result)
+
+
+def cmd_backtest_run_tiny_maker(args: argparse.Namespace) -> None:
+    from .backtest.hft_runner import run_tiny_maker_strategy
+
+    result = run_tiny_maker_strategy(
+        data_path=Path(args.data),
+        output_path=Path(args.output),
+        tick_size=args.tick_size,
+        lot_size=args.lot_size,
+        maker_fee=args.maker_fee,
+        taker_fee=args.taker_fee,
+        order_qty=args.order_qty,
+        interval_ns=args.interval_ns,
+        max_steps=args.max_steps,
+    )
+    print_json(result)
+
+
+def cmd_backtest_report(args: argparse.Namespace) -> None:
+    from .backtest.hft_data import summarize_hft_npz
+    from .backtest.hft_runner import report_bbo_probe, summarize_tiny_maker_output
+
+    path = Path(args.input)
+    if args.kind == "hft-data":
+        print_json(summarize_hft_npz(path))
+    elif args.kind == "strategy":
+        print_json(summarize_tiny_maker_output(path))
+    else:
+        print_json(report_bbo_probe(path))
+
+
+def cmd_backtest_generate_analysis_sample(args: argparse.Namespace) -> None:
+    from .backtest.analysis import generate_analysis_bundle
+
+    result = generate_analysis_bundle(
+        symbol=args.symbol,
+        interval=args.interval,
+        start_date=args.start_date,
+        end_date=args.end_date,
+        initial_capital=args.initial_capital,
+        reports_root=Path(args.reports_dir),
+        data_root=Path(args.data_dir),
+        use_binance_data=not args.mock_only,
+        strategies=args.strategies or None,
+    )
+    print_json(result)
+
+
+def cmd_backtest_prepare_analysis_data(args: argparse.Namespace) -> None:
+    from .backtest.analysis import prepare_binance_klines
+
+    result = prepare_binance_klines(
+        symbol=args.symbol,
+        interval=args.interval,
+        start_date=args.start_date,
+        end_date=args.end_date,
+        data_root=Path(args.data_dir),
+    )
+    print_json(result)
+
+
 def add_order_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--symbol", default="BTCUSDT", help="Spot symbol, e.g. BTCUSDT")
     parser.add_argument("--side", choices=["BUY", "SELL"], required=True)
@@ -251,6 +387,107 @@ def build_parser() -> argparse.ArgumentParser:
     )
     set_handler(place_order, cmd_place_order)
 
+    backtest = subparsers.add_parser(
+        "backtest", help="Prepare and run Binance Spot HftBacktest workflows"
+    )
+    backtest_subparsers = backtest.add_subparsers(dest="backtest_command", required=True)
+
+    fetch_data = backtest_subparsers.add_parser(
+        "fetch-spot-data",
+        help="Download Binance public Spot data and exchange rules",
+    )
+    fetch_data.add_argument("--symbol", default="BTCUSDT")
+    fetch_data.add_argument("--dataset", choices=["klines", "aggTrades", "trades"], default="aggTrades")
+    fetch_data.add_argument("--interval", default="1m", help="Required for klines")
+    fetch_data.add_argument("--start-date", required=True, help="UTC date, YYYY-MM-DD")
+    fetch_data.add_argument("--end-date", required=True, help="UTC date, YYYY-MM-DD")
+    fetch_data.add_argument("--output-dir", default="data/binance")
+    fetch_data.add_argument("--extract", action="store_true")
+    fetch_data.add_argument("--exchange-info", action="store_true")
+    set_handler(fetch_data, cmd_backtest_fetch_spot_data)
+
+    collect_feed = backtest_subparsers.add_parser(
+        "collect-spot-feed",
+        help="Collect current Binance Spot depth/trade JSONL for HftBacktest replay",
+    )
+    collect_feed.add_argument("--symbol", default="BTCUSDT")
+    collect_feed.add_argument("--duration-seconds", type=int, required=True)
+    collect_feed.add_argument("--output", required=True)
+    collect_feed.add_argument("--depth-limit", type=int, default=1000)
+    collect_feed.add_argument("--depth-speed-ms", type=int, choices=[100, 1000], default=100)
+    set_handler(collect_feed, cmd_backtest_collect_spot_feed)
+
+    prepare_hft = backtest_subparsers.add_parser(
+        "prepare-hft-data",
+        help="Convert collected Binance Spot JSONL depth/trade feed to HftBacktest npz",
+    )
+    prepare_hft.add_argument("--input", required=True)
+    prepare_hft.add_argument("--output", required=True)
+    set_handler(prepare_hft, cmd_backtest_prepare_hft_data)
+
+    run_backtest = backtest_subparsers.add_parser(
+        "run",
+        help="Run an HftBacktest best-bid/ask replay probe",
+    )
+    run_backtest.add_argument("--data", required=True)
+    run_backtest.add_argument("--output", required=True)
+    run_backtest.add_argument("--tick-size", type=float, default=0.01)
+    run_backtest.add_argument("--lot-size", type=float, default=0.00001)
+    run_backtest.add_argument("--maker-fee", type=float, default=0.001)
+    run_backtest.add_argument("--taker-fee", type=float, default=0.001)
+    run_backtest.add_argument("--interval-ns", type=int, default=1_000_000_000)
+    run_backtest.add_argument("--max-records", type=int, default=1000)
+    set_handler(run_backtest, cmd_backtest_run)
+
+    tiny_maker = backtest_subparsers.add_parser(
+        "run-tiny-maker",
+        help="Run a tiny post-only maker strategy on HftBacktest data",
+    )
+    tiny_maker.add_argument("--data", required=True)
+    tiny_maker.add_argument("--output", required=True)
+    tiny_maker.add_argument("--tick-size", type=float, default=0.01)
+    tiny_maker.add_argument("--lot-size", type=float, default=0.00001)
+    tiny_maker.add_argument("--maker-fee", type=float, default=0.001)
+    tiny_maker.add_argument("--taker-fee", type=float, default=0.001)
+    tiny_maker.add_argument("--order-qty", type=float, default=0.0001)
+    tiny_maker.add_argument("--interval-ns", type=int, default=1_000_000_000)
+    tiny_maker.add_argument("--max-steps", type=int, default=1000)
+    set_handler(tiny_maker, cmd_backtest_run_tiny_maker)
+
+    report = backtest_subparsers.add_parser(
+        "report",
+        help="Summarize prepared HftBacktest data or BBO probe output",
+    )
+    report.add_argument("--input", required=True)
+    report.add_argument("--kind", choices=["hft-data", "bbo", "strategy"], default="bbo")
+    set_handler(report, cmd_backtest_report)
+
+    analysis_data = backtest_subparsers.add_parser(
+        "analysis-data",
+        help="Download and validate Binance kline data for UI-facing analysis reports",
+    )
+    analysis_data.add_argument("--symbol", default="BTCUSDT")
+    analysis_data.add_argument("--interval", choices=["1m", "5m", "15m", "1h", "4h", "1d"], default="1h")
+    analysis_data.add_argument("--start-date", required=True, help="UTC date, YYYY-MM-DD")
+    analysis_data.add_argument("--end-date", required=True, help="UTC date, YYYY-MM-DD")
+    analysis_data.add_argument("--data-dir", default="data")
+    set_handler(analysis_data, cmd_backtest_prepare_analysis_data)
+
+    analysis_sample = backtest_subparsers.add_parser(
+        "analysis-sample",
+        help="Generate UI-facing backtest analysis reports from Binance klines or mock data",
+    )
+    analysis_sample.add_argument("--symbol", default="BTCUSDT")
+    analysis_sample.add_argument("--interval", choices=["1m", "5m", "15m", "1h", "4h", "1d"], default="1h")
+    analysis_sample.add_argument("--start-date", required=True, help="UTC date, YYYY-MM-DD")
+    analysis_sample.add_argument("--end-date", required=True, help="UTC date, YYYY-MM-DD")
+    analysis_sample.add_argument("--initial-capital", type=float, default=10000)
+    analysis_sample.add_argument("--data-dir", default="data")
+    analysis_sample.add_argument("--reports-dir", default="reports/backtests")
+    analysis_sample.add_argument("--mock-only", action="store_true")
+    analysis_sample.add_argument("--strategies", nargs="*", default=[])
+    set_handler(analysis_sample, cmd_backtest_generate_analysis_sample)
+
     return parser
 
 
@@ -260,7 +497,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         args.handler(args)
-    except (ConfigError, BinanceSDKError, ValueError) as exc:
+    except (ConfigError, BinanceSDKError, OSError, RuntimeError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 
