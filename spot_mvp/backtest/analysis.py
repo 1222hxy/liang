@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import math
+import re
 from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
@@ -165,21 +166,37 @@ def list_hft_datasets(data_root: Path) -> list[dict[str, Any]]:
             "name": path.name,
             "bytes": stat.st_size,
             "modified": stat.st_mtime,
+            "exchange": "Binance",
+            "marketType": "Spot",
+            "source": "Local HFT",
+            "datasetVersion": dataset_version(path),
         }
         try:
             summary = summarize_hft_npz(path)
+            first_time = normalize_timestamp(summary["first_local_ts"]) if summary.get("first_local_ts") else None
+            last_time = normalize_timestamp(summary["last_local_ts"]) if summary.get("last_local_ts") else None
             item.update(
                 {
                     "rows": summary.get("rows", 0),
-                    "firstTime": normalize_timestamp(summary["first_local_ts"]) if summary.get("first_local_ts") else None,
-                    "lastTime": normalize_timestamp(summary["last_local_ts"]) if summary.get("last_local_ts") else None,
+                    "firstTime": first_time,
+                    "lastTime": last_time,
                     "minPrice": summary.get("min_price"),
                     "maxPrice": summary.get("max_price"),
                     "totalQuantity": summary.get("total_quantity"),
+                    "symbol": symbol_from_dataset_name(path.name),
+                    "interval": "tick",
+                    "completeness": 1.0,
+                    "missingBars": 0,
+                    "duplicateBars": 0,
+                    "ohlcAnomalies": 0,
+                    "volumeAnomalies": 0,
+                    "qualityScore": 100.0,
+                    "status": "Ready",
                 }
             )
         except Exception as exc:
             item["error"] = str(exc)
+            item.update(default_quality_fields(status="Error", score=0.0))
         items.append(item)
     items.sort(key=lambda item: item["modified"], reverse=True)
     return items
@@ -196,12 +213,31 @@ def dataset_inventory(data_root: Path) -> dict[str, Any]:
                 "name": path.name,
                 "bytes": stat.st_size,
                 "modified": stat.st_mtime,
+                "exchange": "Binance",
+                "marketType": "Spot",
+                "source": "Raw WebSocket",
+                "datasetVersion": dataset_version(path),
+                "symbol": symbol_from_dataset_name(path.name),
+                "interval": "tick",
             }
             try:
                 with path.open("r", encoding="utf-8") as handle:
                     item["lineCount"] = sum(1 for line in handle if line.strip())
+                item.update(
+                    {
+                        "rows": item["lineCount"],
+                        "completeness": 1.0 if item["lineCount"] else 0.0,
+                        "missingBars": 0,
+                        "duplicateBars": 0,
+                        "ohlcAnomalies": 0,
+                        "volumeAnomalies": 0,
+                        "qualityScore": 100.0 if item["lineCount"] else 80.0,
+                        "status": "Ready" if item["lineCount"] else "Incomplete",
+                    }
+                )
             except OSError as exc:
                 item["error"] = str(exc)
+                item.update(default_quality_fields(status="Error", score=0.0))
             files.append(item)
         files.sort(key=lambda item: item["modified"], reverse=True)
         return files[:20]
@@ -210,6 +246,7 @@ def dataset_inventory(data_root: Path) -> dict[str, Any]:
         "hftDatasets": list_hft_datasets(data_root),
         "rawFeeds": collect_raw_feeds(data_root / "binance" / "raw"),
         "binanceKlines": list_binance_kline_zips(data_root),
+        "csvKlines": list_csv_kline_files(data_root),
     }
 
 
@@ -229,21 +266,236 @@ def list_binance_kline_zips(data_root: Path) -> list[dict[str, Any]]:
             "symbol": symbol,
             "interval": interval,
             "date": kline_zip_date(path.name),
+            "exchange": "Binance",
+            "marketType": "Spot",
+            "source": "Exchange API",
+            "datasetVersion": dataset_version(path),
         }
         try:
             bars = read_klines_from_zip(path, symbol=symbol, interval=interval)
+            quality = kline_quality_summary(bars, interval=interval)
             item.update(
                 {
                     "bars": len(bars),
+                    "rows": len(bars),
                     "firstTime": bars[0]["time"] if bars else None,
                     "lastTime": bars[-1]["time"] if bars else None,
+                    **quality,
                 }
             )
         except Exception as exc:
             item["error"] = str(exc)
+            item.update(default_quality_fields(status="Error", score=0.0))
         items.append(item)
     items.sort(key=lambda item: item["modified"], reverse=True)
     return items[:40]
+
+
+def list_csv_kline_files(data_root: Path) -> list[dict[str, Any]]:
+    root = data_root / "csv" / "klines"
+    root.mkdir(parents=True, exist_ok=True)
+    items = []
+    for path in sorted(root.rglob("*.csv")):
+        stat = path.stat()
+        symbol = path.parent.parent.name
+        interval = path.parent.name
+        item = {
+            "path": str(path.as_posix()),
+            "name": path.name,
+            "bytes": stat.st_size,
+            "modified": stat.st_mtime,
+            "exchange": "Custom",
+            "marketType": "Spot",
+            "source": "CSV",
+            "datasetVersion": dataset_version(path),
+            "symbol": symbol,
+            "interval": interval,
+        }
+        try:
+            bars = read_standard_kline_csv(path, symbol=symbol, interval=interval)
+            item.update(
+                {
+                    "rows": len(bars),
+                    "firstTime": bars[0]["time"] if bars else None,
+                    "lastTime": bars[-1]["time"] if bars else None,
+                    **kline_quality_summary(bars, interval=interval),
+                }
+            )
+        except Exception as exc:
+            item["error"] = str(exc)
+            item.update(default_quality_fields(status="Error", score=0.0))
+        items.append(item)
+    items.sort(key=lambda item: item["modified"], reverse=True)
+    return items[:40]
+
+
+def import_csv_klines(
+    *,
+    file_name: str,
+    content: str,
+    symbol: str,
+    interval: str,
+    data_root: Path,
+    exchange: str = "Custom",
+    market_type: str = "Spot",
+) -> dict[str, Any]:
+    rows, field_mapping, preview = parse_uploaded_kline_csv(content)
+    if not rows:
+        raise ValueError("CSV file does not contain any K-line rows.")
+    rows = sorted(rows, key=lambda item: item["time"])
+    output_dir = data_root / "csv" / "klines" / symbol.upper() / interval
+    output_dir.mkdir(parents=True, exist_ok=True)
+    safe_name = safe_dataset_file_name(file_name, default=f"{symbol.upper()}-{interval}-upload.csv")
+    if not safe_name.lower().endswith(".csv"):
+        safe_name = f"{safe_name}.csv"
+    output_path = output_dir / safe_name
+    write_standard_kline_csv(output_path, rows, symbol=symbol.upper(), interval=interval)
+    bars = read_standard_kline_csv(output_path, symbol=symbol.upper(), interval=interval)
+    stat = output_path.stat()
+    item = {
+        "path": output_path.as_posix(),
+        "name": output_path.name,
+        "bytes": stat.st_size,
+        "modified": stat.st_mtime,
+        "exchange": exchange or "Custom",
+        "marketType": market_type or "Spot",
+        "source": "CSV",
+        "datasetVersion": dataset_version(output_path),
+        "symbol": symbol.upper(),
+        "interval": interval,
+        "rows": len(bars),
+        "firstTime": bars[0]["time"] if bars else None,
+        "lastTime": bars[-1]["time"] if bars else None,
+        **kline_quality_summary(bars, interval=interval),
+    }
+    return {
+        "dataset": item,
+        "fieldMapping": field_mapping,
+        "preview": preview,
+        "rowCount": len(rows),
+    }
+
+
+def parse_uploaded_kline_csv(content: str) -> tuple[list[dict[str, Any]], dict[str, str], list[dict[str, Any]]]:
+    sample = content.lstrip("\ufeff")
+    reader = csv.DictReader(io.StringIO(sample))
+    if not reader.fieldnames:
+        raise ValueError("CSV file must include a header row.")
+    field_mapping = infer_kline_field_mapping(reader.fieldnames)
+    missing = [field for field in ("timestamp", "open", "high", "low", "close", "volume") if field not in field_mapping]
+    if missing:
+        raise ValueError(f"CSV missing required K-line fields: {', '.join(missing)}")
+    rows = []
+    preview = []
+    for index, raw in enumerate(reader, start=2):
+        if not any(str(value or "").strip() for value in raw.values()):
+            continue
+        try:
+            item = {
+                "time": parse_csv_timestamp(raw[field_mapping["timestamp"]]),
+                "open": float(raw[field_mapping["open"]]),
+                "high": float(raw[field_mapping["high"]]),
+                "low": float(raw[field_mapping["low"]]),
+                "close": float(raw[field_mapping["close"]]),
+                "volume": float(raw[field_mapping["volume"]]),
+            }
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid CSV value at row {index}: {exc}") from exc
+        rows.append(item)
+        if len(preview) < 20:
+            preview.append(
+                {
+                    "time": iso_timestamp(item["time"]),
+                    "open": item["open"],
+                    "high": item["high"],
+                    "low": item["low"],
+                    "close": item["close"],
+                    "volume": item["volume"],
+                }
+            )
+    return rows, field_mapping, preview
+
+
+def infer_kline_field_mapping(fieldnames: list[str]) -> dict[str, str]:
+    aliases = {
+        "timestamp": {"timestamp", "time", "date", "datetime", "open_time", "opentime", "open time"},
+        "open": {"open", "o"},
+        "high": {"high", "h"},
+        "low": {"low", "l"},
+        "close": {"close", "c"},
+        "volume": {"volume", "vol", "v", "base_volume", "base volume"},
+    }
+    normalized = {normalize_csv_field_name(name): name for name in fieldnames}
+    mapping: dict[str, str] = {}
+    for standard, choices in aliases.items():
+        for choice in choices:
+            key = normalize_csv_field_name(choice)
+            if key in normalized:
+                mapping[standard] = normalized[key]
+                break
+    return mapping
+
+
+def normalize_csv_field_name(value: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", str(value).strip().lower()).strip("_")
+
+
+def parse_csv_timestamp(value: Any) -> int:
+    text = str(value).strip()
+    if not text:
+        raise ValueError("timestamp is empty")
+    try:
+        return normalize_timestamp(float(text))
+    except ValueError:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return int(parsed.timestamp())
+
+
+def safe_dataset_file_name(value: str, *, default: str) -> str:
+    name = Path(value or default).name
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip(".-")
+    return safe or default
+
+
+def write_standard_kline_csv(path: Path, rows: list[dict[str, Any]], *, symbol: str, interval: str) -> None:
+    with path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=["timestamp", "open", "high", "low", "close", "volume", "symbol", "interval"])
+        writer.writeheader()
+        for item in rows:
+            writer.writerow(
+                {
+                    "timestamp": int(item["time"]),
+                    "open": item["open"],
+                    "high": item["high"],
+                    "low": item["low"],
+                    "close": item["close"],
+                    "volume": item["volume"],
+                    "symbol": symbol,
+                    "interval": interval,
+                }
+            )
+
+
+def read_standard_kline_csv(path: Path, *, symbol: str, interval: str) -> list[dict[str, Any]]:
+    rows = []
+    with path.open("r", encoding="utf-8", newline="") as handle:
+        reader = csv.DictReader(handle)
+        for raw in reader:
+            rows.append(
+                {
+                    "time": normalize_timestamp(float(raw["timestamp"])),
+                    "open": float(raw["open"]),
+                    "high": float(raw["high"]),
+                    "low": float(raw["low"]),
+                    "close": float(raw["close"]),
+                    "volume": float(raw["volume"]),
+                    "symbol": raw.get("symbol") or symbol,
+                    "interval": raw.get("interval") or interval,
+                }
+            )
+    return rows
 
 
 def kline_zip_date(name: str) -> str | None:
@@ -252,6 +504,89 @@ def kline_zip_date(name: str) -> str | None:
     if len(parts) < 5:
         return None
     return "-".join(parts[-3:])
+
+
+def dataset_version(path: Path) -> str:
+    stat = path.stat()
+    return f"v{int(stat.st_mtime)}-{stat.st_size}"
+
+
+def symbol_from_dataset_name(name: str) -> str:
+    match = re.match(r"([A-Z0-9]{3,20})", name.upper())
+    return match.group(1) if match else "--"
+
+
+def default_quality_fields(*, status: str, score: float) -> dict[str, Any]:
+    return {
+        "completeness": 0.0,
+        "missingBars": 0,
+        "duplicateBars": 0,
+        "ohlcAnomalies": 0,
+        "priceAnomalies": 0,
+        "volumeAnomalies": 0,
+        "qualityScore": score,
+        "status": status,
+    }
+
+
+def kline_quality_summary(bars: list[dict[str, Any]], *, interval: str) -> dict[str, Any]:
+    if not bars:
+        return default_quality_fields(status="Error", score=0.0)
+    seconds = interval_seconds(interval)
+    times = [int(item["time"]) for item in bars]
+    unique_times = set(times)
+    expected = int((max(unique_times) - min(unique_times)) / seconds) + 1 if seconds > 0 else len(unique_times)
+    duplicate_bars = len(times) - len(unique_times)
+    missing_bars = max(0, expected - len(unique_times))
+    ohlc_anomalies = 0
+    price_anomalies = 0
+    volume_anomalies = 0
+    closes = []
+    volumes = []
+    for bar in bars:
+        open_price = float(bar["open"])
+        high = float(bar["high"])
+        low = float(bar["low"])
+        close = float(bar["close"])
+        volume = float(bar.get("volume") or 0.0)
+        closes.append(close)
+        volumes.append(volume)
+        if high < max(open_price, close, low) or low > min(open_price, close, high):
+            ohlc_anomalies += 1
+        if min(open_price, high, low, close) <= 0:
+            price_anomalies += 1
+        if volume < 0:
+            volume_anomalies += 1
+    median_close = sorted(closes)[len(closes) // 2]
+    median_volume = sorted(volumes)[len(volumes) // 2]
+    for close, volume in zip(closes, volumes):
+        if median_close > 0 and (close > median_close * 20 or close < median_close / 20):
+            price_anomalies += 1
+        if median_volume > 0 and volume > median_volume * 50:
+            volume_anomalies += 1
+    completeness = len(unique_times) / expected if expected else 0.0
+    continuity_score = 30.0 * completeness
+    missing_score = 25.0 * max(0.0, 1.0 - missing_bars / max(expected, 1))
+    duplicate_score = 15.0 * max(0.0, 1.0 - duplicate_bars / max(len(bars), 1))
+    ohlc_score = 15.0 * max(0.0, 1.0 - ohlc_anomalies / max(len(bars), 1))
+    price_score = 10.0 * max(0.0, 1.0 - price_anomalies / max(len(bars), 1))
+    volume_score = 5.0 * max(0.0, 1.0 - volume_anomalies / max(len(bars), 1))
+    score = round(continuity_score + missing_score + duplicate_score + ohlc_score + price_score + volume_score, 2)
+    status = "Ready"
+    if score < 70 or ohlc_anomalies or price_anomalies:
+        status = "Error"
+    elif score < 90 or missing_bars:
+        status = "Incomplete"
+    return {
+        "completeness": round(completeness, 6),
+        "missingBars": missing_bars,
+        "duplicateBars": duplicate_bars,
+        "ohlcAnomalies": ohlc_anomalies,
+        "priceAnomalies": price_anomalies,
+        "volumeAnomalies": volume_anomalies,
+        "qualityScore": score,
+        "status": status,
+    }
 
 
 def prepare_binance_klines(
@@ -379,7 +714,94 @@ def load_analysis_report(path: Path) -> dict[str, Any]:
     payload = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(payload, dict) or "summary" not in payload or "trades" not in payload:
         raise ValueError("Invalid backtest analysis report.")
-    return payload
+    return enrich_analysis_report(payload)
+
+
+def enrich_analysis_report(report: dict[str, Any]) -> dict[str, Any]:
+    summary = report.get("summary") or {}
+    fees = float(summary.get("fees") or 0.0)
+    slippage = float(summary.get("slippage") or 0.0)
+    net_profit = float(summary.get("netProfit") or 0.0)
+    initial_capital = float(summary.get("initialCapital") or 0.0)
+    final_capital = float(summary.get("finalCapital") or initial_capital + net_profit)
+    total_cost = fees + slippage
+    summary.setdefault("grossReturn", percent_return(initial_capital, final_capital + total_cost))
+    summary.setdefault("afterFeesReturn", percent_return(initial_capital, final_capital + slippage))
+    summary.setdefault("netReturn", summary.get("totalReturn", percent_return(initial_capital, final_capital)))
+    summary.setdefault("totalTradingCost", round(total_cost, 6))
+    summary.setdefault("costToProfitRatio", round(total_cost / net_profit, 6) if abs(net_profit) > 1e-12 else 0.0)
+    summary.setdefault("sharpeRatio", approximate_sharpe((report.get("series") or {}).get("equity") or []))
+    summary.setdefault(
+        "reliabilityScore",
+        reliability_score_from_costs(
+            fees=fees,
+            slippage=slippage,
+            uses_snapshot=bool(report.get("configSnapshot")),
+            uses_delayed_execution=True,
+        ),
+    )
+    report["summary"] = summary
+
+    source = report.get("source") or {}
+    strategy = report.get("strategy") or {}
+    series = report.setdefault("series", {})
+    price_series = series.get("price") or []
+    equity_series = series.get("equity") or []
+    trades = enrich_trade_records(report.get("trades") or [], symbol=source.get("symbol", "UNKNOWN"))
+    report["trades"] = trades
+    series.setdefault(
+        "equityComparison",
+        build_equity_comparison_series(
+            price_series=price_series,
+            equity_series=equity_series,
+            trades=trades,
+            initial_capital=initial_capital,
+        ),
+    )
+    series.setdefault("monthlyReturns", build_monthly_return_series(equity_series))
+    time_range = source.get("timeRange") or summary.get("timeRange") or {}
+    generated_at = int(report.get("generatedAt") or datetime.now(timezone.utc).timestamp())
+    if "configSnapshot" not in report:
+        params = strategy.get("parameters") or {}
+        report["configSnapshot"] = build_config_snapshot(
+            report_id=report.get("reportId", "report"),
+            created_at=generated_at,
+            strategy_id=strategy.get("id", "unknown"),
+            strategy_name=strategy.get("name", "Unknown"),
+            strategy_params=params,
+            source_mode=source.get("mode", "unknown"),
+            symbol=source.get("symbol", "UNKNOWN"),
+            interval=source.get("interval", "unknown"),
+            data_files=source.get("dataFiles") or [],
+            start_time=int(time_range.get("start") or 0),
+            end_time=int(time_range.get("end") or 0),
+            initial_capital=initial_capital,
+            maker_fee_rate=params.get("makerFee", params.get("feeRate", 0.0)),
+            taker_fee_rate=params.get("takerFee", params.get("feeRate", 0.0)),
+            buy_slippage_rate=params.get("slippageRate", 0.0),
+            sell_slippage_rate=params.get("slippageRate", 0.0),
+            risk_params=params,
+            execution_params=params,
+        )
+    report.setdefault("costAudit", build_cost_audit(summary))
+    report.setdefault("orders", build_order_records(trades, symbol=source.get("symbol", "UNKNOWN")))
+    report.setdefault(
+        "positions",
+        build_position_snapshots(equity_series, trades, initial_capital),
+    )
+    report.setdefault(
+        "logs",
+        build_report_logs(
+            report_id=report.get("reportId", "report"),
+            generated_at=generated_at,
+            source_mode=source.get("mode", "unknown"),
+            symbol=source.get("symbol", "UNKNOWN"),
+            interval=source.get("interval", "unknown"),
+            summary=summary,
+            snapshot=report["configSnapshot"],
+        ),
+    )
+    return report
 
 
 def export_trades_csv(report: dict[str, Any]) -> str:
@@ -388,16 +810,32 @@ def export_trades_csv(report: dict[str, Any]) -> str:
         buffer,
         fieldnames=[
             "tradeId",
+            "time",
+            "symbol",
+            "side",
+            "orderType",
             "entryTime",
             "exitTime",
             "direction",
+            "signalPrice",
+            "expectedFillPrice",
+            "actualFillPrice",
             "entryPrice",
             "exitPrice",
             "quantity",
+            "rawNotional",
+            "netNotional",
+            "fee",
             "fees",
+            "slippageCost",
             "slippage",
+            "precisionLoss",
+            "grossPnl",
+            "netPnl",
             "pnl",
             "returnPct",
+            "balanceAfter",
+            "positionAfter",
             "holdingMinutes",
             "exitReason",
         ],
@@ -407,16 +845,32 @@ def export_trades_csv(report: dict[str, Any]) -> str:
         writer.writerow(
             {
                 "tradeId": trade["tradeId"],
+                "time": trade.get("time"),
+                "symbol": trade.get("symbol"),
+                "side": trade.get("side"),
+                "orderType": trade.get("orderType"),
                 "entryTime": trade["entryTime"],
                 "exitTime": trade["exitTime"],
                 "direction": trade["direction"],
+                "signalPrice": trade.get("signalPrice"),
+                "expectedFillPrice": trade.get("expectedFillPrice"),
+                "actualFillPrice": trade.get("actualFillPrice"),
                 "entryPrice": trade["entryPrice"],
                 "exitPrice": trade["exitPrice"],
                 "quantity": trade["quantity"],
+                "rawNotional": trade.get("rawNotional"),
+                "netNotional": trade.get("netNotional"),
+                "fee": trade.get("fee"),
                 "fees": trade["fees"],
+                "slippageCost": trade.get("slippageCost"),
                 "slippage": trade["slippage"],
+                "precisionLoss": trade.get("precisionLoss"),
+                "grossPnl": trade.get("grossPnl"),
+                "netPnl": trade.get("netPnl"),
                 "pnl": trade["pnl"],
                 "returnPct": trade["returnPct"],
+                "balanceAfter": trade.get("balanceAfter"),
+                "positionAfter": trade.get("positionAfter"),
                 "holdingMinutes": trade["holdingMinutes"],
                 "exitReason": trade["exitReason"],
             }
@@ -474,6 +928,7 @@ def build_analysis_report(
         execution_params={},
     )
     cost_audit = build_cost_audit(summary)
+    trades = enrich_trade_records(simulation["trades"], symbol=symbol)
     logs = build_report_logs(
         report_id=report_id,
         generated_at=now,
@@ -518,7 +973,14 @@ def build_analysis_report(
         "series": {
             "price": bars,
             "equity": simulation["equitySeries"],
+            "equityComparison": build_equity_comparison_series(
+                price_series=bars,
+                equity_series=simulation["equitySeries"],
+                trades=simulation["trades"],
+                initial_capital=initial_capital,
+            ),
             "drawdown": simulation["drawdownSeries"],
+            "monthlyReturns": build_monthly_return_series(simulation["equitySeries"]),
             "pnlDistribution": [
                 {
                     "tradeId": trade["tradeId"],
@@ -526,13 +988,13 @@ def build_analysis_report(
                     "returnPct": trade["returnPct"],
                     "exitReason": trade["exitReason"],
                 }
-                for trade in simulation["trades"]
+                for trade in trades
             ],
             "markers": simulation["markers"],
         },
-        "trades": simulation["trades"],
-        "orders": build_order_records(simulation["trades"], symbol=symbol),
-        "positions": build_position_snapshots(simulation["equitySeries"], simulation["trades"], initial_capital),
+        "trades": trades,
+        "orders": build_order_records(trades, symbol=symbol),
+        "positions": build_position_snapshots(simulation["equitySeries"], trades, initial_capital),
         "costAudit": cost_audit,
         "configSnapshot": snapshot,
         "logs": logs,
@@ -611,6 +1073,7 @@ def build_analysis_report_from_hft_records(
         execution_params=parameters,
     )
     cost_audit = build_cost_audit(summary)
+    trades = enrich_trade_records(trades, symbol=symbol)
     logs = build_report_logs(
         report_id=report_id,
         generated_at=generated_at,
@@ -658,7 +1121,14 @@ def build_analysis_report_from_hft_records(
         "series": {
             "price": price_series,
             "equity": equity_series,
+            "equityComparison": build_equity_comparison_series(
+                price_series=price_series,
+                equity_series=equity_series,
+                trades=trades,
+                initial_capital=initial_capital,
+            ),
             "drawdown": drawdown_series,
+            "monthlyReturns": build_monthly_return_series(equity_series),
             "pnlDistribution": [
                 {
                     "tradeId": trade["tradeId"],
@@ -845,6 +1315,39 @@ def build_report_logs(
             "context": {"tradeCount": summary.get("tradeCount"), "netProfit": summary.get("netProfit")},
         },
     ]
+
+
+def enrich_trade_records(trades: list[dict[str, Any]], *, symbol: str) -> list[dict[str, Any]]:
+    enriched = []
+    for trade in trades:
+        item = dict(trade)
+        quantity = float(item.get("quantity") or 0.0)
+        entry_price = float(item.get("entryPrice") or 0.0)
+        exit_price = float(item.get("exitPrice") or entry_price)
+        fees = float(item.get("fees") or item.get("fee") or 0.0)
+        slippage = float(item.get("slippage") or item.get("slippageCost") or 0.0)
+        net_pnl = float(item.get("netPnl") if item.get("netPnl") is not None else item.get("pnl") or 0.0)
+        gross_pnl = float(item.get("grossPnl") if item.get("grossPnl") is not None else net_pnl + fees + slippage)
+        raw_notional = float(item.get("rawNotional") or exit_price * quantity)
+        net_notional = float(item.get("netNotional") or raw_notional - fees - slippage)
+        item.setdefault("time", item.get("exitTime") or item.get("entryTime"))
+        item.setdefault("symbol", symbol)
+        item.setdefault("side", "SELL" if item.get("direction") == "LONG" else "BUY")
+        item.setdefault("orderType", "market")
+        item.setdefault("signalPrice", item.get("entryRawPrice", entry_price))
+        item.setdefault("expectedFillPrice", entry_price)
+        item.setdefault("actualFillPrice", exit_price)
+        item.setdefault("rawNotional", round(raw_notional, 6))
+        item.setdefault("fee", round(fees, 6))
+        item.setdefault("slippageCost", round(slippage, 6))
+        item.setdefault("precisionLoss", 0.0)
+        item.setdefault("netNotional", round(net_notional, 6))
+        item.setdefault("grossPnl", round(gross_pnl, 6))
+        item.setdefault("netPnl", round(net_pnl, 6))
+        item.setdefault("balanceAfter", item.get("netCapitalAfterTrade", 0.0))
+        item.setdefault("positionAfter", 0.0)
+        enriched.append(item)
+    return enriched
 
 
 def build_order_records(trades: list[dict[str, Any]], *, symbol: str) -> list[dict[str, Any]]:
@@ -1471,6 +1974,98 @@ def build_drawdown_series(equity_series: list[dict[str, Any]]) -> list[dict[str,
     return result
 
 
+def build_equity_comparison_series(
+    *,
+    price_series: list[dict[str, Any]],
+    equity_series: list[dict[str, Any]],
+    trades: list[dict[str, Any]],
+    initial_capital: float,
+) -> list[dict[str, Any]]:
+    if not equity_series:
+        return []
+    price_points = sorted(
+        [
+            {"time": int(point["time"]), "close": float(point.get("close", point.get("value", 0.0)) or 0.0)}
+            for point in price_series
+            if point.get("time") is not None
+        ],
+        key=lambda item: item["time"],
+    )
+    base_price = next((point["close"] for point in price_points if point["close"] > 0), 0.0)
+    trade_costs = sorted(
+        [
+            {
+                "time": int(trade.get("exitTime") or trade.get("entryTime") or 0),
+                "cost": float(trade.get("fees") or 0.0) + float(trade.get("slippage") or 0.0),
+            }
+            for trade in trades
+        ],
+        key=lambda item: item["time"],
+    )
+    cost_index = 0
+    cumulative_cost = 0.0
+    price_index = 0
+    peak = float(equity_series[0]["value"])
+    result = []
+    for point in sorted(equity_series, key=lambda item: int(item["time"])):
+        timestamp = int(point["time"])
+        net_equity = float(point["value"])
+        while cost_index < len(trade_costs) and trade_costs[cost_index]["time"] <= timestamp:
+            cumulative_cost += trade_costs[cost_index]["cost"]
+            cost_index += 1
+        while price_index + 1 < len(price_points) and price_points[price_index + 1]["time"] <= timestamp:
+            price_index += 1
+        current_price = price_points[price_index]["close"] if price_points else 0.0
+        benchmark = initial_capital
+        if base_price > 0 and current_price > 0:
+            benchmark = initial_capital * current_price / base_price
+        peak = max(peak, net_equity)
+        result.append(
+            {
+                "time": timestamp,
+                "netEquity": round(net_equity, 6),
+                "grossEquity": round(net_equity + cumulative_cost, 6),
+                "benchmarkEquity": round(benchmark, 6),
+                "initialCapital": round(initial_capital, 6),
+                "drawdownPercent": round(0.0 if peak == 0 else net_equity / peak - 1, 6),
+            }
+        )
+    return result
+
+
+def build_monthly_return_series(equity_series: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    if not equity_series:
+        return []
+    buckets: dict[str, dict[str, Any]] = {}
+    for point in sorted(equity_series, key=lambda item: int(item["time"])):
+        timestamp = normalize_timestamp(point["time"])
+        month = datetime.fromtimestamp(timestamp, tz=timezone.utc).strftime("%Y-%m")
+        value = float(point["value"])
+        bucket = buckets.setdefault(
+            month,
+            {
+                "month": month,
+                "startTime": timestamp,
+                "endTime": timestamp,
+                "startEquity": value,
+                "endEquity": value,
+            },
+        )
+        bucket["endTime"] = timestamp
+        bucket["endEquity"] = value
+    rows = []
+    for bucket in sorted(buckets.values(), key=lambda item: item["month"]):
+        start = float(bucket["startEquity"])
+        end = float(bucket["endEquity"])
+        rows.append(
+            {
+                **bucket,
+                "returnPct": round(0.0 if start == 0 else end / start - 1, 6),
+            }
+        )
+    return rows
+
+
 def safe_annualized_return(initial_capital: float, final_capital: float, period_days: float) -> float:
     if initial_capital <= 0 or final_capital <= 0:
         return 0.0
@@ -1676,8 +2271,15 @@ def report_index_item(path: Path, report: dict[str, Any]) -> dict[str, Any]:
         "finalCapital": summary["finalCapital"],
         "totalReturn": summary["totalReturn"],
         "maxDrawdown": summary["maxDrawdown"],
+        "sharpeRatio": summary.get("sharpeRatio"),
+        "winRate": summary.get("winRate"),
         "tradeCount": summary["tradeCount"],
+        "totalFees": summary.get("fees", 0.0),
+        "totalSlippage": summary.get("slippage", 0.0),
+        "totalTradingCost": summary.get("totalTradingCost", summary.get("fees", 0.0) + summary.get("slippage", 0.0)),
+        "reliabilityScore": summary.get("reliabilityScore"),
         "mode": source["mode"],
+        "createdAt": report.get("createdAt"),
         "bytes": stat.st_size,
         "modified": stat.st_mtime,
     }

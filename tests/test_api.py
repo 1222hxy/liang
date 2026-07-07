@@ -5,6 +5,7 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from spot_mvp.api import (
+    BACKTEST_TASKS,
     app,
     build_market_stream_names,
     normalize_depth_event,
@@ -27,6 +28,21 @@ def test_health_reports_demo_environment():
     payload = response.json()
     assert payload["environment"] == "BINANCE_DEMO"
     assert payload["baseUrl"] == "https://demo-api.binance.com"
+
+
+def test_binance_coverage_lists_backend_data_sources():
+    client = TestClient(app)
+
+    response = client.get("/api/binance/coverage")
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert "demo API" in payload["policy"]
+    groups = {item["group"]: item for item in payload["groups"]}
+    assert "public-market-rest" in groups
+    assert "GET /api/v3/klines" in groups["public-market-rest"]["implemented"]
+    assert "demo-account-rest" in groups
+    assert "POST /api/v3/order" in groups["demo-account-rest"]["implemented"]
 
 
 def test_cors_allows_local_vite_fallback_port():
@@ -125,12 +141,115 @@ def test_backtest_analysis_generate_and_export(monkeypatch):
     )
     assert export_response.status_code == 200
     assert "tradeId" in export_response.text
+    assert "grossPnl" in export_response.text
+    assert "actualFillPrice" in export_response.text
 
     datasets_response = client.get("/api/backtests/analysis/datasets")
     assert datasets_response.status_code == 200
     datasets_payload = datasets_response.json()
     assert "inventory" in datasets_payload
     assert "hftDatasets" in datasets_payload["inventory"]
+
+
+def test_create_backtest_task_status_stream_and_result(monkeypatch):
+    root = Path(".tmp/test-api-backtest-task").resolve()
+    reports_root = root / "reports"
+    analysis_root = reports_root / "backtests"
+    data_root = root / "data"
+    analysis_root.mkdir(parents=True, exist_ok=True)
+    data_root.mkdir(parents=True, exist_ok=True)
+    BACKTEST_TASKS.clear()
+    monkeypatch.setattr("spot_mvp.api.REPORTS_ROOT", reports_root)
+    monkeypatch.setattr("spot_mvp.api.ANALYSIS_REPORTS_ROOT", analysis_root)
+    monkeypatch.setattr("spot_mvp.api.DATA_ROOT", data_root)
+    client = TestClient(app)
+
+    response = client.post(
+        "/api/backtests",
+        json={
+            "name": "PRD smoke backtest",
+            "configSnapshot": {
+                "strategy": {"strategyId": "trend-follow"},
+                "dataset": {
+                    "symbol": "BTCUSDT",
+                    "timeframe": "1h",
+                    "startTime": "2026-06-20",
+                    "endTime": "2026-06-21",
+                    "dataSource": "mock",
+                },
+                "capital": {"initialBalance": 10000},
+            },
+        },
+    )
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["status"] == "completed"
+    assert payload["configSnapshotId"].startswith("snap_")
+    backtest_id = payload["backtestId"]
+
+    status_response = client.get(f"/api/backtests/{backtest_id}/status")
+    assert status_response.status_code == 200
+    assert status_response.json()["progress"] == 100
+
+    with client.stream("GET", f"/api/backtests/{backtest_id}/stream") as stream_response:
+        body = "".join(stream_response.iter_text())
+    assert "event: progress" in body
+    assert "event: completed" in body
+    assert "Strategy snapshot locked" in body
+
+    result_response = client.get(f"/api/backtests/{backtest_id}/result")
+    assert result_response.status_code == 200
+    result = result_response.json()
+    assert result["configSnapshot"]["locked"] is True
+    assert result["costAudit"]["totalTradingCost"] == result["summary"]["totalTradingCost"]
+
+
+def test_delete_backtest_analysis_run(monkeypatch):
+    root = Path(".tmp/test-api-backtest-delete").resolve()
+    reports_root = root / "reports"
+    analysis_root = reports_root / "backtests"
+    data_root = root / "data"
+    analysis_root.mkdir(parents=True, exist_ok=True)
+    data_root.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr("spot_mvp.api.REPORTS_ROOT", reports_root)
+    monkeypatch.setattr("spot_mvp.api.ANALYSIS_REPORTS_ROOT", analysis_root)
+    monkeypatch.setattr("spot_mvp.api.DATA_ROOT", data_root)
+    client = TestClient(app)
+
+    create_response = client.post(
+        "/api/backtests/analysis/generate-sample",
+        json={"symbol": "BTCUSDT", "useBinanceData": False},
+    )
+    path = create_response.json()["created"][0]["path"]
+
+    delete_response = client.delete("/api/backtests/analysis/run", params={"path": path})
+
+    assert delete_response.status_code == 200
+    assert delete_response.json()["deleted"] is True
+    assert client.get("/api/backtests/analysis/run", params={"path": path}).status_code == 404
+
+
+def test_delete_backtest_analysis_run_rejects_escape(monkeypatch):
+    root = Path(".tmp/test-api-backtest-delete-paths").resolve()
+    reports_root = root / "reports"
+    analysis_root = reports_root / "backtests"
+    sibling_root = reports_root / "backtests2"
+    analysis_root.mkdir(parents=True, exist_ok=True)
+    sibling_root.mkdir(parents=True, exist_ok=True)
+    escape = sibling_root / "escape.json"
+    escape.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr("spot_mvp.api.REPORTS_ROOT", reports_root)
+    monkeypatch.setattr("spot_mvp.api.ANALYSIS_REPORTS_ROOT", analysis_root)
+    client = TestClient(app)
+
+    response = client.delete(
+        "/api/backtests/analysis/run",
+        params={"path": escape.relative_to(Path.cwd()).as_posix()},
+    )
+
+    assert response.status_code == 400
+    assert escape.exists()
 
 
 def test_backtest_analysis_prepare_data(monkeypatch):
@@ -181,6 +300,73 @@ def test_backtest_analysis_prepare_data(monkeypatch):
     assert kline_item["interval"] == "1h"
     assert kline_item["date"] == "2025-10-20"
     assert kline_item["bars"] == 2
+    assert kline_item["qualityScore"] == 100.0
+    assert kline_item["status"] == "Ready"
+    assert kline_item["missingBars"] == 0
+    assert kline_item["duplicateBars"] == 0
+    assert kline_item["ohlcAnomalies"] == 0
+
+
+def test_backtest_analysis_upload_csv_dataset(monkeypatch):
+    root = Path(".tmp/test-api-backtest-csv-upload").resolve()
+    data_root = root / "data"
+    data_root.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr("spot_mvp.api.DATA_ROOT", data_root)
+    client = TestClient(app)
+
+    response = client.post(
+        "/api/backtests/analysis/upload-csv",
+        json={
+            "fileName": "custom-btc.csv",
+            "symbol": "BTCUSDT",
+            "interval": "1h",
+            "exchange": "Custom",
+            "marketType": "Spot",
+            "content": (
+                "open_time,open,high,low,close,volume\n"
+                "2026-07-01T00:00:00Z,100,110,95,105,12\n"
+                "2026-07-01T01:00:00Z,105,111,101,108,14\n"
+            ),
+        },
+    )
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["fieldMapping"]["timestamp"] == "open_time"
+    assert payload["rowCount"] == 2
+    assert len(payload["preview"]) == 2
+    assert payload["dataset"]["source"] == "CSV"
+    assert payload["dataset"]["qualityScore"] == 100.0
+    assert payload["dataset"]["status"] == "Ready"
+    assert payload["dataset"]["path"].endswith("data/csv/klines/BTCUSDT/1h/custom-btc.csv")
+    assert payload["inventory"]["csvKlines"][0]["name"] == "custom-btc.csv"
+
+    datasets_response = client.get("/api/backtests/analysis/datasets")
+    assert datasets_response.status_code == 200
+    datasets_payload = datasets_response.json()
+    assert datasets_payload["inventory"]["csvKlines"][0]["rows"] == 2
+    assert datasets_payload["datasets"][0]["source"] == "CSV"
+
+
+def test_backtest_analysis_upload_csv_rejects_missing_fields(monkeypatch):
+    root = Path(".tmp/test-api-backtest-csv-upload-invalid").resolve()
+    data_root = root / "data"
+    data_root.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr("spot_mvp.api.DATA_ROOT", data_root)
+    client = TestClient(app)
+
+    response = client.post(
+        "/api/backtests/analysis/upload-csv",
+        json={
+            "fileName": "bad.csv",
+            "symbol": "BTCUSDT",
+            "interval": "1h",
+            "content": "time,open,high,low,close\n2026-07-01T00:00:00Z,100,110,95,105\n",
+        },
+    )
+
+    assert response.status_code == 400
+    assert "volume" in response.json()["detail"]
 
 
 def test_backtest_analysis_run_hft(monkeypatch):

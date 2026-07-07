@@ -166,7 +166,65 @@ def test_generate_analysis_bundle_creates_mock_reports():
     assert report["positions"]
     assert report["series"]["price"]
     assert report["series"]["equity"]
+    assert report["series"]["equityComparison"]
+    assert {"netEquity", "grossEquity", "benchmarkEquity", "initialCapital", "drawdownPercent"}.issubset(
+        report["series"]["equityComparison"][0]
+    )
+    assert report["series"]["monthlyReturns"]
+    assert {
+        "time",
+        "symbol",
+        "side",
+        "orderType",
+        "signalPrice",
+        "expectedFillPrice",
+        "actualFillPrice",
+        "rawNotional",
+        "fee",
+        "slippageCost",
+        "precisionLoss",
+        "grossPnl",
+        "netPnl",
+        "balanceAfter",
+        "positionAfter",
+    }.issubset(report["trades"][0])
     assert report["trades"][0]["exitReason"]
+
+
+def test_load_analysis_report_enriches_legacy_report():
+    scratch = Path(".tmp") / "tests" / uuid.uuid4().hex
+    reports_root = scratch / "reports" / "backtests"
+    data_root = scratch / "data"
+
+    result = generate_analysis_bundle(
+        symbol="BTCUSDT",
+        interval="1h",
+        start_date="2026-06-20",
+        end_date="2026-06-21",
+        initial_capital=10_000,
+        reports_root=reports_root,
+        data_root=data_root,
+        use_binance_data=False,
+        strategies=["trend-follow"],
+    )
+    report_path = Path(result["created"][0]["path"])
+    legacy = load_analysis_report(report_path)
+    for key in ["configSnapshot", "costAudit", "orders", "positions", "logs"]:
+        legacy.pop(key, None)
+    legacy["summary"].pop("totalTradingCost", None)
+    report_path.write_text(json.dumps(legacy, ensure_ascii=True), encoding="utf-8")
+
+    loaded = load_analysis_report(report_path)
+
+    assert loaded["configSnapshot"]["locked"] is True
+    assert loaded["costAudit"]["totalTradingCost"] == loaded["summary"]["totalTradingCost"]
+    assert loaded["orders"]
+    assert loaded["positions"]
+    assert loaded["logs"]
+    assert loaded["series"]["equityComparison"]
+    assert loaded["series"]["monthlyReturns"]
+    assert "grossPnl" in loaded["trades"][0]
+    assert "balanceAfter" in loaded["trades"][0]
 
 
 def test_build_analysis_report_from_hft_records_reconstructs_trades():
@@ -213,6 +271,12 @@ def test_build_analysis_report_from_hft_records_reconstructs_trades():
     assert report["trades"][0]["direction"] == "LONG"
     assert report["trades"][0]["exitReason"] == "position-flattened"
     assert report["series"]["markers"][0]["side"] == "BUY"
+    assert {"netEquity", "grossEquity", "benchmarkEquity", "initialCapital", "drawdownPercent"}.issubset(
+        report["series"]["equityComparison"][0]
+    )
+    assert report["series"]["monthlyReturns"]
+    assert "actualFillPrice" in report["trades"][0]
+    assert "netPnl" in report["trades"][0]
 
 
 def test_hft_analysis_series_uses_unique_chart_timestamps():

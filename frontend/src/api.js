@@ -24,6 +24,11 @@ export async function apiPut(path, body) {
   return readResponse(response)
 }
 
+export async function apiDelete(path) {
+  const response = await request(path, { method: 'DELETE' })
+  return readResponse(response)
+}
+
 export async function apiDownload(path, filename) {
   const response = await request(path)
   if (!response.ok) {
@@ -39,6 +44,28 @@ export async function apiDownload(path, filename) {
   link.click()
   link.remove()
   URL.revokeObjectURL(url)
+}
+
+export async function apiStreamEvents(path, onEvent) {
+  const candidates = requestCandidates(path)
+  let lastError = null
+  for (const url of candidates) {
+    try {
+      const response = await fetch(url, { headers: { Accept: 'text/event-stream' } })
+      if (!response.ok || !response.body) {
+        if (shouldTryFallback(response, url, candidates)) {
+          lastError = new Error(`HTTP ${response.status}`)
+          continue
+        }
+        throw new Error(`HTTP ${response.status}`)
+      }
+      await readEventStream(response.body, onEvent)
+      return
+    } catch (exc) {
+      lastError = exc
+    }
+  }
+  throw lastError || new Error('API stream failed')
 }
 
 async function request(path, options = {}) {
@@ -59,6 +86,38 @@ async function request(path, options = {}) {
     return response
   }
   throw lastError || new Error('API request failed')
+}
+
+async function readEventStream(body, onEvent) {
+  const reader = body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  while (true) {
+    const { done, value } = await reader.read()
+    if (done) break
+    buffer += decoder.decode(value, { stream: true })
+    const chunks = buffer.split('\n\n')
+    buffer = chunks.pop() || ''
+    for (const chunk of chunks) {
+      const event = parseSseChunk(chunk)
+      if (event) onEvent(event)
+    }
+  }
+  if (buffer.trim()) {
+    const event = parseSseChunk(buffer)
+    if (event) onEvent(event)
+  }
+}
+
+function parseSseChunk(chunk) {
+  const lines = chunk.split(/\r?\n/)
+  const type = lines.find((line) => line.startsWith('event:'))?.slice(6).trim() || 'message'
+  const data = lines
+    .filter((line) => line.startsWith('data:'))
+    .map((line) => line.slice(5).trim())
+    .join('\n')
+  if (!data) return null
+  return { type, data: JSON.parse(data) }
 }
 
 function requestCandidates(path) {

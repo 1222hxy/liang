@@ -1,6 +1,6 @@
 <script setup>
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
-import { CandlestickSeries, createChart } from 'lightweight-charts'
+import { CandlestickSeries, HistogramSeries, LineSeries, createChart } from 'lightweight-charts'
 import {
   Activity,
   AlertTriangle,
@@ -39,6 +39,8 @@ import BacktestWorkbench from './components/backtest/BacktestWorkbench.vue'
 const intervals = ['1m', '5m', '15m', '1h', '4h', '1d']
 const quoteAssets = ['USDT', 'USDC', 'FDUSD', 'BTC', 'ETH', 'BNB']
 const popularSymbols = ['BTCUSDT', 'ETHUSDT', 'BNBUSDT', 'SOLUSDT', 'XRPUSDT', 'DOGEUSDT']
+const MARKET_LIST_ROW_COUNT = 18
+const MARKET_TRADE_ROW_COUNT = 24
 const FAVORITES_STORAGE_KEY = 'liang.market.favorites'
 const marketCategoryTabs = [
   { id: 'all', label: '全部', enabled: true },
@@ -128,7 +130,13 @@ const orderBook = reactive({ bids: [], asks: [] })
 const chartEl = ref(null)
 let chart = null
 let candleSeries = null
+let volumeSeries = null
+let ma7Series = null
+let ma25Series = null
+let ma99Series = null
 let resizeObserver = null
+let chartResizeFrame = 0
+let chartSize = { width: 0, height: 0 }
 const marketStreamState = {
   book: {
     socket: null,
@@ -344,6 +352,8 @@ const visibleBookMaxAmount = computed(() =>
 )
 const askRows = computed(() => attachDepthBars(groupedAskRows.value, visibleBookMaxAmount.value))
 const bidRows = computed(() => attachDepthBars(groupedBidRows.value, visibleBookMaxAmount.value))
+const visibleAskRows = computed(() => padDepthRows(askRows.value, maxVisibleDepthRows.value, 'ask'))
+const visibleBidRows = computed(() => padDepthRows(bidRows.value, maxVisibleDepthRows.value, 'bid'))
 const spread = computed(() => {
   const ask = orderBook.asks[0]?.price
   const bid = orderBook.bids[0]?.price
@@ -374,8 +384,8 @@ const filteredMarketSymbols = computed(() => {
   }
   return marketSymbols.value
 })
-const marketListRows = computed(() =>
-  filteredMarketSymbols.value.slice(0, 18).map((item) => ({
+const rawMarketListRows = computed(() =>
+  filteredMarketSymbols.value.slice(0, MARKET_LIST_ROW_COUNT).map((item) => ({
     ...item,
     display: formatSymbolPair(item.symbol, item.quoteAsset || marketQuoteAsset.value),
     price: item.symbol === symbol.value ? marketPrice.value : item.lastPrice,
@@ -386,6 +396,8 @@ const marketListRows = computed(() =>
     favorite: isFavoriteSymbol(item.symbol),
   })),
 )
+const marketListRows = computed(() => padMarketRows(rawMarketListRows.value, MARKET_LIST_ROW_COUNT))
+const marketListHasRows = computed(() => rawMarketListRows.value.length > 0)
 const marketTopActions = [
   { id: 'account', icon: CircleUserRound, label: '账户' },
   { id: 'wallet', icon: WalletCards, label: '钱包' },
@@ -394,9 +406,9 @@ const marketTopActions = [
   { id: 'shield', icon: ShieldCheck, label: '安全' },
   { id: 'theme', icon: SunMedium, label: '主题' },
 ]
-const marketTradeRows = computed(() => {
+const rawMarketTradeRows = computed(() => {
   if (marketTradeTab.value === 'mine') {
-    return tradeHistory.value.slice(0, 24).map((trade) => ({
+    return tradeHistory.value.slice(0, MARKET_TRADE_ROW_COUNT).map((trade) => ({
       key: `mine-${trade.id}`,
       price: trade.price,
       quantity: trade.quantity,
@@ -404,7 +416,7 @@ const marketTradeRows = computed(() => {
       isBuyerMaker: tradeSide(trade) !== 'BUY',
     }))
   }
-  return recentTrades.value.slice(0, 24).map((trade) => ({
+  return recentTrades.value.slice(0, MARKET_TRADE_ROW_COUNT).map((trade) => ({
     key: `latest-${trade.tradeId}`,
     price: trade.price,
     quantity: trade.quantity,
@@ -412,6 +424,8 @@ const marketTradeRows = computed(() => {
     isBuyerMaker: trade.isBuyerMaker,
   }))
 })
+const marketTradeRows = computed(() => padTradeRows(rawMarketTradeRows.value, MARKET_TRADE_ROW_COUNT))
+const marketTradeHasRows = computed(() => rawMarketTradeRows.value.length > 0)
 const marketTradeEmptyText = computed(() => {
   if (marketTradeTab.value === 'mine') {
     return credentialsReady.value ? '暂无我的成交' : '缺少 Demo API，无法读取我的成交'
@@ -419,7 +433,7 @@ const marketTradeEmptyText = computed(() => {
   return '等待成交流'
 })
 const chartHeightClass = computed(() =>
-  chartExpanded.value ? 'h-[420px] sm:h-[560px] xl:h-full' : 'h-[300px] sm:h-[380px] xl:h-full',
+  chartExpanded.value ? 'h-[420px] sm:h-[560px] xl:h-[640px]' : 'h-[300px] sm:h-[380px] xl:h-[520px]',
 )
 const depthChart = computed(() => {
   const bids = orderBook.bids.slice(0, 42).reverse()
@@ -575,7 +589,7 @@ async function loadMarketKlines() {
   )
   const candles = (payload.klines || []).map(toChartCandle)
   marketCandles.value = candles
-  candleSeries?.setData(candles)
+  syncMarketChartSeries(candles)
   chart?.timeScale().fitContent()
 }
 
@@ -598,7 +612,7 @@ async function setChartMode(mode) {
     await nextTick()
     initChart()
     if (marketCandles.value.length) {
-      candleSeries?.setData(marketCandles.value)
+      syncMarketChartSeries(marketCandles.value)
       chart?.timeScale().fitContent()
     }
     chart?.resize?.(chartEl.value.clientWidth, chartEl.value.clientHeight)
@@ -614,7 +628,7 @@ function toggleChartExpanded() {
     if (!chartEl.value) return
     chart?.resize(chartEl.value.clientWidth, chartEl.value.clientHeight)
     if (marketCandles.value.length) {
-      candleSeries?.setData(marketCandles.value)
+      syncMarketChartSeries(marketCandles.value)
       chart?.timeScale().fitContent()
     }
   })
@@ -693,50 +707,138 @@ function setMarketInterval(interval) {
 function initChart() {
   if (chart || !chartEl.value) return
   chart = createChart(chartEl.value, {
-    autoSize: true,
+    autoSize: false,
     height: 520,
     layout: {
       background: { color: '#ffffff' },
-      textColor: '#334155',
-      fontFamily: 'Inter, Segoe UI, Arial, sans-serif',
+      textColor: '#707a8a',
+      fontFamily: 'BinanceNova, Arial, Helvetica Neue, sans-serif',
       attributionLogo: false,
     },
     grid: {
-      vertLines: { color: '#edf2f0' },
-      horzLines: { color: '#edf2f0' },
+      vertLines: { color: '#f1f3f5' },
+      horzLines: { color: '#f1f3f5' },
     },
-    rightPriceScale: { borderColor: '#d7e3dc' },
-    timeScale: { borderColor: '#d7e3dc', timeVisible: true, secondsVisible: false },
+    rightPriceScale: {
+      borderColor: '#eaecef',
+      scaleMargins: { top: 0.08, bottom: 0.30 },
+    },
+    timeScale: {
+      borderColor: '#eaecef',
+      timeVisible: true,
+      secondsVisible: false,
+    },
     crosshair: { mode: 1 },
   })
   candleSeries = chart.addSeries(CandlestickSeries, {
-    upColor: '#059669',
-    downColor: '#e11d48',
-    borderUpColor: '#059669',
-    borderDownColor: '#e11d48',
-    wickUpColor: '#047857',
-    wickDownColor: '#be123c',
+    upColor: '#0ecb81',
+    downColor: '#f6465d',
+    borderUpColor: '#0ecb81',
+    borderDownColor: '#f6465d',
+    wickUpColor: '#0ecb81',
+    wickDownColor: '#f6465d',
+  })
+  ma7Series = chart.addSeries(LineSeries, {
+    color: '#f0b90b',
+    lineWidth: 1,
+    priceLineVisible: false,
+    lastValueVisible: false,
+  })
+  ma25Series = chart.addSeries(LineSeries, {
+    color: '#e052b5',
+    lineWidth: 1,
+    priceLineVisible: false,
+    lastValueVisible: false,
+  })
+  ma99Series = chart.addSeries(LineSeries, {
+    color: '#7d3ac1',
+    lineWidth: 1,
+    priceLineVisible: false,
+    lastValueVisible: false,
+  })
+  volumeSeries = chart.addSeries(HistogramSeries, {
+    priceFormat: { type: 'volume' },
+    priceScaleId: 'volume',
+    lastValueVisible: false,
+    priceLineVisible: false,
+  })
+  chart.priceScale('volume').applyOptions({
+    scaleMargins: { top: 0.78, bottom: 0 },
+    borderVisible: false,
   })
   if (marketCandles.value.length) {
-    candleSeries.setData(marketCandles.value)
+    syncMarketChartSeries(marketCandles.value)
   }
   resizeObserver = new ResizeObserver(() => {
-    if (!chartEl.value) return
-    chart?.resize(chartEl.value.clientWidth, chartEl.value.clientHeight)
-    if (marketCandles.value.length) {
-      candleSeries?.setData(marketCandles.value)
-      chart?.timeScale().fitContent()
-    }
+    scheduleChartResize()
   })
   resizeObserver.observe(chartEl.value)
+  scheduleChartResize()
 }
 
 function destroyChart() {
+  if (chartResizeFrame) {
+    cancelAnimationFrame(chartResizeFrame)
+    chartResizeFrame = 0
+  }
+  chartSize = { width: 0, height: 0 }
   resizeObserver?.disconnect()
   resizeObserver = null
   chart?.remove()
   chart = null
   candleSeries = null
+  volumeSeries = null
+  ma7Series = null
+  ma25Series = null
+  ma99Series = null
+}
+
+function scheduleChartResize() {
+  if (chartResizeFrame) return
+  chartResizeFrame = requestAnimationFrame(() => {
+    chartResizeFrame = 0
+    if (!chart || !chartEl.value) return
+    const width = Math.round(chartEl.value.clientWidth)
+    const height = Math.round(chartEl.value.clientHeight)
+    if (width <= 0 || height <= 0) return
+    if (width === chartSize.width && height === chartSize.height) return
+    chartSize = { width, height }
+    chart.resize(width, height)
+  })
+}
+
+function syncMarketChartSeries(candles) {
+  candleSeries?.setData(candles)
+  volumeSeries?.setData(toVolumeBars(candles))
+  ma7Series?.setData(toMovingAverage(candles, 7))
+  ma25Series?.setData(toMovingAverage(candles, 25))
+  ma99Series?.setData(toMovingAverage(candles, 99))
+}
+
+function toVolumeBars(candles) {
+  return candles.map((item) => ({
+    time: item.time,
+    value: Number(item.volume || 0),
+    color: item.close >= item.open ? 'rgba(14, 203, 129, 0.70)' : 'rgba(246, 70, 93, 0.70)',
+  }))
+}
+
+function toMovingAverage(candles, period) {
+  const values = []
+  let sum = 0
+  for (let index = 0; index < candles.length; index += 1) {
+    sum += Number(candles[index].close || 0)
+    if (index >= period) {
+      sum -= Number(candles[index - period].close || 0)
+    }
+    if (index >= period - 1) {
+      values.push({
+        time: candles[index].time,
+        value: sum / period,
+      })
+    }
+  }
+  return values
 }
 
 function connectMarketStream(kind) {
@@ -788,7 +890,7 @@ function connectMarketStream(kind) {
         nextCandles.push(candle)
       }
       marketCandles.value = nextCandles.slice(-600)
-      candleSeries?.update(candle)
+      syncMarketChartSeries(marketCandles.value)
       return
     }
     if (payload.type === 'trade' && kind === 'book') {
@@ -926,6 +1028,7 @@ function toChartCandle(item) {
     high: Number(item.high),
     low: Number(item.low),
     close: Number(item.close),
+    volume: Number(item.volume || 0),
   }
 }
 
@@ -1046,6 +1149,54 @@ function formatSymbolPair(value, quote) {
   }
   const pair = splitSymbol(normalized)
   return pair.quote ? `${pair.base}/${pair.quote}` : normalized
+}
+
+function padDepthRows(rows, count, side) {
+  const visibleRows = rows.slice(0, count)
+  if (visibleRows.length >= count) return visibleRows
+  return [
+    ...visibleRows,
+    ...Array.from({ length: count - visibleRows.length }, (_, index) => ({
+      key: `${side}-placeholder-${index}`,
+      placeholder: true,
+      price: null,
+      quantity: null,
+      amount: null,
+      barPercent: 0,
+    })),
+  ]
+}
+
+function padMarketRows(rows, count) {
+  const visibleRows = rows.slice(0, count)
+  if (visibleRows.length >= count) return visibleRows
+  return [
+    ...visibleRows,
+    ...Array.from({ length: count - visibleRows.length }, (_, index) => ({
+      symbol: `placeholder-${index}`,
+      display: '',
+      price: null,
+      change: null,
+      favorite: false,
+      placeholder: true,
+    })),
+  ]
+}
+
+function padTradeRows(rows, count) {
+  const visibleRows = rows.slice(0, count)
+  if (visibleRows.length >= count) return visibleRows
+  return [
+    ...visibleRows,
+    ...Array.from({ length: count - visibleRows.length }, (_, index) => ({
+      key: `trade-placeholder-${index}`,
+      price: null,
+      quantity: null,
+      time: null,
+      isBuyerMaker: false,
+      placeholder: true,
+    })),
+  ]
 }
 
 function depthPriceLabels(bids, asks) {
@@ -1286,12 +1437,19 @@ function formatNumber(value, digits = 6) {
   const number = Number(value)
   if (!Number.isFinite(number)) return '--'
   return number.toLocaleString('en-US', {
+    minimumFractionDigits: digits === 2 ? 2 : 0,
     maximumFractionDigits: digits,
   })
 }
 
 function formatPrice(value) {
-  return formatNumber(value, 2)
+  if (isBlankValue(value)) return '--'
+  const number = Number(value)
+  if (!Number.isFinite(number)) return '--'
+  return number.toLocaleString('en-US', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  })
 }
 
 function formatCompact(value, digits = 2) {
@@ -1473,11 +1631,11 @@ function applyInitialViewFromUrl() {
     </header>
 
     <div
-      class="grid min-h-[calc(100vh-65px)] grid-cols-1"
-      :class="activeView === 'market' ? 'xl:min-h-[calc(100vh-57px)] xl:grid-cols-[390px_minmax(0,1fr)_352px] 2xl:grid-cols-[420px_minmax(0,1fr)_380px]' : 'lg:grid-cols-[220px_1fr_320px]'"
+      class="grid min-h-[calc(100vh-65px)] min-w-0 grid-cols-1 overflow-x-hidden"
+      :class="activeView === 'market' ? 'xl:min-h-[calc(100vh-57px)] xl:grid-cols-[380px_minmax(0,1fr)_332px] 2xl:grid-cols-[410px_minmax(0,1fr)_368px]' : 'lg:grid-cols-[220px_1fr_320px]'"
     >
       <aside
-        class="border-b border-line bg-ink-950 lg:border-b-0 lg:border-r"
+        class="min-w-0 border-b border-line bg-ink-950 lg:border-b-0 lg:border-r"
         :class="activeView === 'market' ? 'order-2 xl:order-none xl:min-h-0' : ''"
       >
         <nav v-if="activeView !== 'market'" class="flex gap-2 overflow-x-auto p-3 lg:block lg:space-y-2">
@@ -1561,17 +1719,26 @@ function applyInitialViewFromUrl() {
               <ChevronDown class="h-3.5 w-3.5 text-slate-400" />
             </label>
           </div>
-          <div class="grid grid-cols-[1fr_88px_92px] border-b border-line px-5 py-3 text-right text-xs font-semibold text-slate-400">
+          <div class="orderbook-header">
             <span class="text-left">价格 ({{ marketQuote }})</span>
             <span>数量 ({{ marketBaseAsset }})</span>
             <span>成交额</span>
           </div>
-          <div v-if="orderBookDisplay !== 'bids'" class="orderbook-side">
-            <div v-for="row in askRows" :key="`ask-${row.price}`" class="orderbook-row ask">
+          <div
+            v-if="orderBookDisplay !== 'bids'"
+            class="orderbook-side"
+            :class="orderBookDisplay === 'split' ? 'orderbook-side--split' : 'orderbook-side--full'"
+          >
+            <div
+              v-for="row in visibleAskRows"
+              :key="row.key || `ask-${row.price}`"
+              class="orderbook-row ask"
+              :class="{ 'orderbook-row--placeholder': row.placeholder }"
+            >
               <span class="depth-fill ask-fill" :style="{ width: `${row.barPercent}%` }" />
-              <span class="price">{{ formatPrice(row.price) }}</span>
-              <span>{{ formatNumber(row.quantity, 5) }}</span>
-              <span>{{ formatCompact(depthAmount(row), 2) }}</span>
+              <span class="price">{{ row.placeholder ? '' : formatPrice(row.price) }}</span>
+              <span>{{ row.placeholder ? '' : formatNumber(row.quantity, 5) }}</span>
+              <span>{{ row.placeholder ? '' : formatCompact(depthAmount(row), 2) }}</span>
             </div>
           </div>
           <div class="market-mid-price">
@@ -1590,19 +1757,28 @@ function applyInitialViewFromUrl() {
               <ChevronRight class="h-4 w-4 text-slate-400" />
             </div>
           </div>
-          <div v-if="orderBookDisplay !== 'asks'" class="orderbook-side">
-            <div v-for="row in bidRows" :key="`bid-${row.price}`" class="orderbook-row bid">
+          <div
+            v-if="orderBookDisplay !== 'asks'"
+            class="orderbook-side"
+            :class="orderBookDisplay === 'split' ? 'orderbook-side--split' : 'orderbook-side--full'"
+          >
+            <div
+              v-for="row in visibleBidRows"
+              :key="row.key || `bid-${row.price}`"
+              class="orderbook-row bid"
+              :class="{ 'orderbook-row--placeholder': row.placeholder }"
+            >
               <span class="depth-fill bid-fill" :style="{ width: `${row.barPercent}%` }" />
-              <span class="price">{{ formatPrice(row.price) }}</span>
-              <span>{{ formatNumber(row.quantity, 5) }}</span>
-              <span>{{ formatCompact(depthAmount(row), 2) }}</span>
+              <span class="price">{{ row.placeholder ? '' : formatPrice(row.price) }}</span>
+              <span>{{ row.placeholder ? '' : formatNumber(row.quantity, 5) }}</span>
+              <span>{{ row.placeholder ? '' : formatCompact(depthAmount(row), 2) }}</span>
             </div>
           </div>
           <div class="border-t border-line px-5 py-2 text-xs text-emerald-600">系统连接稳定</div>
         </section>
       </aside>
 
-      <main class="space-y-4 p-4 sm:p-6" :class="activeView === 'market' ? 'order-1 xl:order-none xl:min-h-0 xl:p-0' : ''">
+      <main class="min-w-0 space-y-4 p-4 sm:p-6" :class="activeView === 'market' ? 'order-1 xl:order-none xl:min-h-0 xl:p-0' : ''">
         <div v-if="error" class="flex items-start gap-3 border border-rose-200 bg-rose-50 p-3 text-sm text-rose-700">
           <AlertTriangle class="mt-0.5 h-4 w-4 shrink-0" />
           <span>{{ error }}</span>
@@ -1710,7 +1886,7 @@ function applyInitialViewFromUrl() {
 
         <section v-if="activeView === 'market'" class="market-center">
           <div class="market-ticker-strip">
-            <div class="flex min-w-0 items-center gap-3">
+            <div class="market-ticker-primary">
               <button
                 class="flex h-8 w-8 items-center justify-center border border-line transition"
                 :class="isFavoriteSymbol(symbol) ? 'bg-amber-50 text-amber-soft' : 'text-slate-400 hover:text-amber-soft'"
@@ -1721,28 +1897,28 @@ function applyInitialViewFromUrl() {
               </button>
               <div class="flex h-8 w-8 items-center justify-center rounded-full bg-amber-100 text-amber-600">₿</div>
               <div class="min-w-0">
-                <div class="flex flex-wrap items-baseline gap-2 sm:gap-3">
+                <div class="flex items-baseline gap-2 sm:gap-3">
                   <h1 class="text-xl font-semibold leading-none sm:text-2xl">{{ marketDisplaySymbol }}</h1>
-                  <span class="font-mono text-xl font-semibold text-emerald-600 sm:text-2xl">{{ formatPrice(marketPrice) }}</span>
+                  <span class="market-ticker-price text-emerald-600">{{ formatPrice(marketPrice) }}</span>
                 </div>
                 <div class="mt-1 text-xs text-slate-400">{{ marketBaseAsset }}价格 ↗</div>
               </div>
             </div>
-            <div class="flex min-w-0 flex-1 flex-wrap gap-x-5 gap-y-2 overflow-x-auto">
-              <div v-for="item in marketTickerStats" :key="item.label" class="min-w-fit">
+            <div class="market-ticker-stats">
+              <div v-for="item in marketTickerStats" :key="item.label" class="market-ticker-stat">
                 <div class="text-xs font-semibold text-slate-400">{{ item.label }}</div>
-                <div class="mt-1 font-mono text-sm font-semibold text-slate-700" :class="item.class">{{ item.value }}</div>
+                <div class="market-ticker-stat-value" :class="item.class">{{ item.value }}</div>
               </div>
             </div>
           </div>
 
           <section class="market-chart-panel">
-            <div class="flex flex-col gap-3 border-b border-line px-4 py-3 sm:flex-row sm:items-center sm:justify-between sm:px-5 sm:py-0">
-              <div class="flex items-center gap-6">
+            <div class="market-chart-toolbar">
+              <div class="market-chart-section-tabs">
                 <button class="h-full border-b-2 border-amber-300 px-1 text-sm font-semibold">图表</button>
                 <button class="h-full px-1 text-sm font-semibold text-slate-400">币种信息</button>
               </div>
-              <div class="flex flex-wrap items-center gap-x-4 gap-y-2">
+              <div class="market-chart-controls">
                 <button
                   v-for="item in intervals"
                   :key="item"
@@ -1780,10 +1956,12 @@ function applyInitialViewFromUrl() {
                 <button class="market-inline-icon" title="显示或隐藏下方交易面板" @click="toggleOrderTicketVisibility">
                   <LayoutGrid class="h-4 w-4" />
                 </button>
-                <div class="flex items-center gap-2 text-xs" :class="marketStatus === 'live' ? 'text-emerald-600' : 'text-slate-400'">
-                  <Wifi v-if="marketStatus === 'live'" class="h-4 w-4" />
-                  <WifiOff v-else class="h-4 w-4" />
-                  {{ marketStatus }}
+                <div class="market-stream-status" :class="marketStatus === 'live' ? 'text-emerald-600' : 'text-slate-400'">
+                  <span class="inline-flex h-4 w-4 items-center justify-center">
+                    <Wifi v-show="marketStatus === 'live'" class="h-4 w-4" />
+                    <WifiOff v-show="marketStatus !== 'live'" class="h-4 w-4" />
+                  </span>
+                  <span class="inline-block w-16">{{ marketStatus }}</span>
                 </div>
               </div>
             </div>
@@ -2222,7 +2400,7 @@ function applyInitialViewFromUrl() {
       </main>
 
       <aside
-        class="border-t border-line bg-ink-950 lg:border-l lg:border-t-0"
+        class="min-w-0 border-t border-line bg-ink-950 lg:border-l lg:border-t-0"
         :class="activeView === 'market' ? 'order-3 p-0 xl:order-none xl:min-h-0' : 'p-4'"
       >
         <div v-if="activeView === 'market'" class="market-right">
@@ -2236,7 +2414,7 @@ function applyInitialViewFromUrl() {
                 <option v-for="item in marketSymbolOptions" :key="item" :value="item" />
               </datalist>
             </form>
-            <div class="flex items-center gap-4 border-b border-line px-5 text-sm font-semibold text-slate-400">
+            <div class="market-category-tabs">
               <Star class="h-4 w-4 text-slate-400" />
               <button
                 v-for="tab in marketCategoryTabs"
@@ -2250,7 +2428,7 @@ function applyInitialViewFromUrl() {
               </button>
               <ChevronRight class="ml-auto h-4 w-4 text-slate-400" />
             </div>
-            <div class="flex gap-2 border-b border-line px-5 py-3">
+            <div class="market-quote-tabs">
               <button
                 v-for="asset in marketQuoteTabs"
                 :key="asset.id"
@@ -2261,23 +2439,28 @@ function applyInitialViewFromUrl() {
                 {{ asset.id }}
               </button>
             </div>
-            <div class="grid grid-cols-[1fr_92px_76px] px-5 py-2 text-xs font-semibold text-slate-400">
+            <div class="market-symbol-header">
               <span class="flex items-center gap-1">名称 <ArrowUpDown class="h-3.5 w-3.5" /></span>
               <span class="text-right">最新价格</span>
               <span class="flex items-center justify-end gap-1">24h涨跌 <SlidersHorizontal class="h-3.5 w-3.5" /></span>
             </div>
             <div class="market-symbol-list">
-              <button
+              <div
                 v-for="item in marketListRows"
                 :key="item.symbol"
-                class="grid w-full grid-cols-[1fr_92px_76px] items-center py-2 text-left text-sm hover:bg-slate-50"
-                @click="selectMarketSymbol(item.symbol)"
+                class="market-symbol-row"
+                :class="{ 'market-placeholder-row': item.placeholder, 'hover:bg-slate-50': !item.placeholder }"
+                role="button"
+                :tabindex="item.placeholder ? -1 : 0"
+                @click="!item.placeholder && selectMarketSymbol(item.symbol)"
+                @keydown.enter="!item.placeholder && selectMarketSymbol(item.symbol)"
               >
                 <span class="flex min-w-0 items-center gap-2 font-semibold text-slate-700">
                   <button
                     class="shrink-0 text-slate-400 transition hover:text-amber-soft"
                     :class="item.favorite ? 'text-amber-soft' : ''"
                     title="收藏交易对"
+                    :disabled="item.placeholder"
                     @click.stop="toggleFavoriteSymbol(item.symbol)"
                   >
                     <Star class="h-4 w-4" :fill="item.favorite ? 'currentColor' : 'none'" />
@@ -2288,8 +2471,8 @@ function applyInitialViewFromUrl() {
                 <span class="text-right font-mono" :class="Number(item.change) >= 0 ? 'text-emerald-500' : 'text-rose-500'">
                   {{ item.change == null ? '--' : `${formatNumber(item.change, 2)}%` }}
                 </span>
-              </button>
-              <div v-if="!marketListRows.length" class="py-8 text-center text-sm text-slate-400">
+              </div>
+              <div v-if="!marketListHasRows" class="market-empty-overlay">
                 {{ activeMarketCategory === 'favorites' ? '暂无收藏交易对' : '暂无真实市场数据' }}
               </div>
             </div>
@@ -2321,12 +2504,17 @@ function applyInitialViewFromUrl() {
               <span class="text-right">时间</span>
             </div>
             <div class="market-trades-list">
-              <div v-for="trade in marketTradeRows" :key="trade.key" class="grid grid-cols-[1fr_1fr_62px] py-1.5 text-xs">
-                <span class="font-mono" :class="trade.isBuyerMaker ? 'text-rose-500' : 'text-emerald-500'">{{ formatPrice(trade.price) }}</span>
-                <span class="text-right font-mono text-slate-700">{{ formatNumber(trade.quantity, 5) }}</span>
-                <span class="text-right text-slate-500">{{ formatClock(trade.time) }}</span>
+              <div
+                v-for="trade in marketTradeRows"
+                :key="trade.key"
+                class="market-trade-row"
+                :class="{ 'market-placeholder-row': trade.placeholder }"
+              >
+                <span class="font-mono" :class="trade.isBuyerMaker ? 'text-rose-500' : 'text-emerald-500'">{{ trade.placeholder ? '' : formatPrice(trade.price) }}</span>
+                <span class="text-right font-mono text-slate-700">{{ trade.placeholder ? '' : formatNumber(trade.quantity, 5) }}</span>
+                <span class="text-right text-slate-500">{{ trade.placeholder ? '' : formatClock(trade.time) }}</span>
               </div>
-              <div v-if="!marketTradeRows.length" class="py-8 text-center text-sm text-slate-400">{{ marketTradeEmptyText }}</div>
+              <div v-if="!marketTradeHasRows" class="market-empty-overlay">{{ marketTradeEmptyText }}</div>
             </div>
           </section>
         </div>

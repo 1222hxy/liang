@@ -1,14 +1,17 @@
 <script setup>
 import { computed, onMounted, reactive, ref } from 'vue'
 import { AlertTriangle, BarChart3, CandlestickChart, Database, Download, RefreshCw } from '@lucide/vue'
-import { apiDownload, apiGet, apiPost } from '../../api'
-import BacktestControlBar from './BacktestControlBar.vue'
+import { apiDelete, apiDownload, apiGet, apiPost, apiStreamEvents } from '../../api'
 import BacktestDatasetPanel from './BacktestDatasetPanel.vue'
+import BacktestEquityComparisonChart from './BacktestEquityComparisonChart.vue'
+import BacktestHistoryPanel from './BacktestHistoryPanel.vue'
 import BacktestKpiGrid from './BacktestKpiGrid.vue'
+import BacktestMonthlyHeatmap from './BacktestMonthlyHeatmap.vue'
 import BacktestPnlHistogram from './BacktestPnlHistogram.vue'
-import BacktestRunList from './BacktestRunList.vue'
+import BacktestReportTabs from './BacktestReportTabs.vue'
+import BacktestRunnerPanel from './BacktestRunnerPanel.vue'
 import BacktestTimeSeriesChart from './BacktestTimeSeriesChart.vue'
-import BacktestTradeTable from './BacktestTradeTable.vue'
+import BacktestWizard from './BacktestWizard.vue'
 import {
   displayParameterLabel,
   displaySourceMode,
@@ -42,14 +45,20 @@ const loading = reactive({
   prepare: false,
   generate: false,
   hft: false,
+  runner: false,
+  csv: false,
 })
 const error = ref('')
 const dataStatus = ref('')
 const runs = ref([])
 const datasets = ref([])
-const datasetInventory = ref({ hftDatasets: [], rawFeeds: [], binanceKlines: [] })
+const datasetInventory = ref({ hftDatasets: [], rawFeeds: [], binanceKlines: [], csvKlines: [] })
 const report = ref(null)
 const selectedRunPath = ref('')
+const runnerTask = ref(null)
+const runnerEvents = ref([])
+const activeSection = ref(initialBacktestSection())
+const csvImportResult = ref(null)
 
 onMounted(async () => {
   await Promise.all([loadRuns(), loadDatasets()])
@@ -92,6 +101,39 @@ const sourceFacts = computed(() => {
   ]
 })
 
+const workflowTabs = computed(() => [
+  {
+    id: 'new',
+    label: '配置',
+    meta: '策略 · 数据 · 风控',
+  },
+  {
+    id: 'runner',
+    label: '执行',
+    meta: runnerTask.value ? `${runnerTask.value.status} · ${runnerTask.value.progress || 0}%` : '等待任务',
+  },
+  {
+    id: 'report',
+    label: '报告',
+    meta: report.value ? displayStrategyName(report.value.strategy) : '未选择报告',
+  },
+  {
+    id: 'data',
+    label: '数据',
+    meta: `${datasetInventory.value.hftDatasets?.length || 0} HFT · ${datasetInventory.value.csvKlines?.length || 0} CSV · ${datasetInventory.value.binanceKlines?.length || 0} K线包`,
+  },
+  {
+    id: 'history',
+    label: '历史',
+    meta: `${filteredRuns.value.length} 条报告`,
+  },
+])
+
+function initialBacktestSection() {
+  const requested = new URLSearchParams(window.location.search).get('backtestSection')
+  return ['new', 'runner', 'report', 'data', 'history'].includes(requested) ? requested : 'new'
+}
+
 async function loadRuns(preferredPath = '') {
   loading.runs = true
   error.value = ''
@@ -104,7 +146,7 @@ async function loadRuns(preferredPath = '') {
       filteredRuns.value[0] ||
       runs.value[0]
     if (target) {
-      await selectRun(target)
+      await selectRun(target, { activate: false })
     }
   } catch (exc) {
     error.value = friendlyError(exc)
@@ -117,7 +159,7 @@ async function loadDatasets() {
   try {
     const payload = await apiGet('/api/backtests/analysis/datasets')
     datasets.value = payload.datasets || []
-    datasetInventory.value = payload.inventory || { hftDatasets: [], rawFeeds: [], binanceKlines: [] }
+    datasetInventory.value = payload.inventory || { hftDatasets: [], rawFeeds: [], binanceKlines: [], csvKlines: [] }
     if (!form.dataPath && datasets.value.length) {
       form.dataPath = datasets.value[0].path
     }
@@ -126,12 +168,13 @@ async function loadDatasets() {
   }
 }
 
-async function selectRun(run) {
+async function selectRun(run, { activate = true } = {}) {
   selectedRunPath.value = run.path
   loading.report = true
   error.value = ''
   try {
     report.value = await apiGet(`/api/backtests/analysis/run?path=${encodeURIComponent(run.path)}`)
+    if (activate) activeSection.value = 'report'
   } catch (exc) {
     error.value = friendlyError(exc)
   } finally {
@@ -161,6 +204,84 @@ async function generateRuns() {
   }
 }
 
+async function runWizardBacktest(configSnapshot) {
+  loading.runner = true
+  activeSection.value = 'runner'
+  error.value = ''
+  dataStatus.value = ''
+  runnerEvents.value = []
+  runnerTask.value = {
+    status: 'queued',
+    progress: 0,
+    message: '回测任务已创建，等待流式输出。',
+    processedBars: 0,
+    totalBars: 0,
+    metric: {},
+  }
+  try {
+    const task = await apiPost('/api/backtests', {
+      name: `${configSnapshot.strategy.strategyName} ${configSnapshot.dataset.symbol} ${configSnapshot.dataset.timeframe}`,
+      configSnapshot,
+    })
+    runnerTask.value = { ...runnerTask.value, ...task, message: '正在订阅回测运行事件。' }
+    await apiStreamEvents(`/api/backtests/${encodeURIComponent(task.backtestId)}/stream`, ({ data }) => {
+      appendRunnerEvent(data)
+    })
+    const result = await apiGet(`/api/backtests/${encodeURIComponent(task.backtestId)}/result`)
+    report.value = result
+    selectedRunPath.value = task.reportPath || selectedRunPath.value
+    await loadRuns(task.reportPath || '')
+    activeSection.value = 'runner'
+  } catch (exc) {
+    error.value = friendlyError(exc)
+    runnerTask.value = {
+      ...(runnerTask.value || {}),
+      status: 'failed',
+      message: error.value,
+    }
+  } finally {
+    loading.runner = false
+  }
+}
+
+function openReportSection() {
+  activeSection.value = 'report'
+}
+
+function appendRunnerEvent(event) {
+  runnerEvents.value = [...runnerEvents.value, event]
+  if (event.type === 'progress') {
+    runnerTask.value = {
+      ...(runnerTask.value || {}),
+      status: event.progress >= 100 ? 'completed' : 'running',
+      progress: event.progress,
+      processedBars: event.processedBars,
+      totalBars: event.totalBars,
+      message: event.message,
+    }
+  } else if (event.type === 'metric') {
+    runnerTask.value = {
+      ...(runnerTask.value || {}),
+      metric: event,
+      message: '实时指标已更新。',
+    }
+  } else if (event.type === 'completed') {
+    runnerTask.value = {
+      ...(runnerTask.value || {}),
+      status: 'completed',
+      progress: 100,
+      reportPath: event.reportPath,
+      message: '回测完成，报告已生成。',
+    }
+  } else if (event.type === 'error') {
+    runnerTask.value = {
+      ...(runnerTask.value || {}),
+      status: 'failed',
+      message: event.message,
+    }
+  }
+}
+
 async function prepareData() {
   loading.prepare = true
   error.value = ''
@@ -178,6 +299,30 @@ async function prepareData() {
     error.value = friendlyError(exc)
   } finally {
     loading.prepare = false
+  }
+}
+
+async function uploadCsvDataset(payload) {
+  loading.csv = true
+  error.value = ''
+  dataStatus.value = ''
+  try {
+    const result = await apiPost('/api/backtests/analysis/upload-csv', payload)
+    csvImportResult.value = result
+    datasetInventory.value = result.inventory || datasetInventory.value
+    datasets.value = [
+      ...(datasetInventory.value.hftDatasets || []),
+      ...(datasetInventory.value.csvKlines || []),
+      ...(datasetInventory.value.binanceKlines || []),
+    ]
+    if (result.dataset?.path) {
+      form.dataPath = result.dataset.path
+    }
+    dataStatus.value = `CSV 已导入：${result.dataset?.name || payload.fileName}，识别 ${result.rowCount || 0} 行，质量分 ${result.dataset?.qualityScore ?? '--'}。`
+  } catch (exc) {
+    error.value = friendlyError(exc)
+  } finally {
+    loading.csv = false
   }
 }
 
@@ -208,14 +353,48 @@ async function runHftReplay() {
   }
 }
 
-async function exportJson() {
-  if (!selectedRunPath.value) return
-  await apiDownload(`/api/backtests/analysis/export?path=${encodeURIComponent(selectedRunPath.value)}&format=json`)
+async function exportJson(run = null) {
+  const path = run?.path || selectedRunPath.value
+  if (!path) return
+  await apiDownload(`/api/backtests/analysis/export?path=${encodeURIComponent(path)}&format=json`)
 }
 
-async function exportCsv() {
-  if (!selectedRunPath.value) return
-  await apiDownload(`/api/backtests/analysis/export?path=${encodeURIComponent(selectedRunPath.value)}&format=csv`)
+async function exportCsv(run = null) {
+  const path = run?.path || selectedRunPath.value
+  if (!path) return
+  await apiDownload(`/api/backtests/analysis/export?path=${encodeURIComponent(path)}&format=csv`)
+}
+
+async function deleteRun(run) {
+  if (!run?.path) return
+  const confirmed = window.confirm(`确定删除这条回测记录吗？\n${run.name}`)
+  if (!confirmed) return
+  error.value = ''
+  try {
+    await apiDelete(`/api/backtests/analysis/run?path=${encodeURIComponent(run.path)}`)
+    if (selectedRunPath.value === run.path) {
+      selectedRunPath.value = ''
+      report.value = null
+    }
+    await loadRuns()
+  } catch (exc) {
+    error.value = friendlyError(exc)
+  }
+}
+
+async function rerunFromHistory(run) {
+  if (!run?.path) return
+  error.value = ''
+  try {
+    const detail = await apiGet(`/api/backtests/analysis/run?path=${encodeURIComponent(run.path)}`)
+    const snapshot = detail.configSnapshot
+    if (!snapshot) {
+      throw new Error('该历史报告缺少参数快照，无法复制配置重跑。')
+    }
+    await runWizardBacktest(snapshot)
+  } catch (exc) {
+    error.value = friendlyError(exc)
+  }
 }
 
 function friendlyError(exc) {
@@ -229,24 +408,45 @@ function friendlyError(exc) {
 
 <template>
   <section class="backtest-workbench">
-    <BacktestControlBar
-      v-model:form="form"
-      :generating="loading.generate"
-      :preparing-data="loading.prepare"
-      :running-hft="loading.hft"
-      :loading-runs="loading.runs"
-      :can-export="Boolean(selectedRunPath)"
-      :strategies="strategyOptions"
-      :parameter-sets="parameterSetOptions"
-      :datasets="datasets"
-      :selected-run-label="selectedRunLabel"
-      @prepare-data="prepareData"
-      @generate="generateRuns"
-      @run-hft="runHftReplay"
-      @refresh="loadRuns()"
-      @export-json="exportJson"
-      @export-csv="exportCsv"
-    />
+    <div class="backtest-workbench__shell">
+      <div class="backtest-workbench__title">
+        <div>
+          <div class="backtest-workbench__eyebrow">
+            <Database class="h-4 w-4" />
+            <span>Backtest Lab</span>
+          </div>
+          <h2>回测研究台</h2>
+          <p>参数快照、数据版本、成交模型和成本审计统一收敛到同一条研究链路。</p>
+        </div>
+        <div class="backtest-workbench__title-actions">
+          <button class="backtest-workbench__icon-pill" @click="loadRuns(selectedRunPath)">
+            <RefreshCw class="h-4 w-4" />
+            刷新
+          </button>
+          <button class="backtest-workbench__icon-pill" :disabled="!selectedRunPath" @click="exportJson()">
+            <Download class="h-4 w-4" />
+            JSON
+          </button>
+          <button class="backtest-workbench__icon-pill" :disabled="!selectedRunPath" @click="exportCsv()">
+            <Download class="h-4 w-4" />
+            CSV
+          </button>
+        </div>
+      </div>
+
+      <nav class="backtest-workbench__tabs" aria-label="回测流程">
+        <button
+          v-for="tab in workflowTabs"
+          :key="tab.id"
+          class="backtest-workbench__tab"
+          :class="activeSection === tab.id ? 'backtest-workbench__tab--active' : ''"
+          @click="activeSection = tab.id"
+        >
+          <span>{{ tab.label }}</span>
+          <small>{{ tab.meta }}</small>
+        </button>
+      </nav>
+    </div>
 
     <div v-if="error" class="backtest-workbench__error">
       <AlertTriangle class="h-4 w-4" />
@@ -257,78 +457,117 @@ function friendlyError(exc) {
       <span>{{ dataStatus }}</span>
     </div>
 
-    <div class="backtest-workbench__grid">
-      <BacktestRunList :runs="filteredRuns" :selected-path="selectedRunPath" @select="selectRun" />
+    <BacktestWizard
+      v-if="activeSection === 'new'"
+      v-model:form="form"
+      :strategies="strategyOptions"
+      :datasets="datasets"
+      :running="loading.runner"
+      @run="runWizardBacktest"
+    />
 
-      <div class="backtest-workbench__main">
-        <div class="backtest-workbench__heading">
-          <div>
-            <div class="backtest-workbench__eyebrow">
-              <Database class="h-4 w-4" />
-              <span>回测研究工作台</span>
-            </div>
-            <h2>{{ report ? displayStrategyName(report.strategy) : '请选择回测报告' }}</h2>
-            <p>
-              {{ report ? displayStrategyDescription(report.strategy) : '可基于 Binance 公共 K 线生成分析报告，也可加载本地 HFT 数据进行回放。' }}
-            </p>
-          </div>
-          <div class="backtest-workbench__icons">
-            <span class="backtest-workbench__icon-pill"><CandlestickChart class="h-4 w-4" /> 价格与成交标记</span>
-            <span class="backtest-workbench__icon-pill"><BarChart3 class="h-4 w-4" /> 资金 / 风险 / 交易</span>
-            <button class="backtest-workbench__icon-pill" @click="loadRuns(selectedRunPath)">
-              <RefreshCw class="h-4 w-4" />
-              刷新
-            </button>
-            <button class="backtest-workbench__icon-pill" :disabled="!selectedRunPath" @click="exportJson">
-              <Download class="h-4 w-4" />
-              JSON
-            </button>
-          </div>
-        </div>
-
-        <BacktestKpiGrid :summary="report?.summary" :strategy="report?.strategy" />
-
-        <BacktestDatasetPanel
-          :inventory="datasetInventory"
-          :selected-path="form.dataPath"
-          @select-dataset="form.dataPath = $event"
-        />
-
-        <div class="backtest-workbench__facts">
-          <div v-for="item in sourceFacts" :key="item.label" class="backtest-workbench__fact">
-            <span>{{ item.label }}</span>
-            <strong>{{ item.value }}</strong>
-          </div>
-        </div>
-
-        <div class="backtest-workbench__charts">
-          <BacktestTimeSeriesChart
-            title="标的价格"
-            subtitle="K 线视图叠加入场和离场标记。"
-            mode="candles"
-            :data="report?.series?.price || []"
-            :markers="report?.series?.markers || []"
-          />
-          <BacktestTimeSeriesChart
-            title="权益曲线"
-            subtitle="所选回测区间内按市值计量的资金路径。"
-            mode="area"
-            accent="#047857"
-            :data="report?.series?.equity || []"
-          />
-          <BacktestTimeSeriesChart
-            title="回撤曲线"
-            subtitle="相对滚动高点的资金回撤。"
-            mode="line"
-            accent="#be123c"
-            :data="report?.series?.drawdown?.map((item) => ({ time: item.time, value: item.value })) || []"
-          />
-          <BacktestPnlHistogram :trades="report?.trades || []" />
-        </div>
-
-        <BacktestTradeTable :trades="report?.trades || []" />
+    <section v-else-if="activeSection === 'runner'" class="backtest-workbench__section">
+      <BacktestRunnerPanel
+        :task="runnerTask"
+        :events="runnerEvents"
+        :loading="loading.runner"
+      />
+      <div class="backtest-workbench__section-actions">
+        <button class="backtest-workbench__icon-pill" :disabled="!report" @click="openReportSection">
+          <BarChart3 class="h-4 w-4" />
+          查看报告
+        </button>
+        <button class="backtest-workbench__icon-pill" @click="activeSection = 'new'">
+          新建一次
+        </button>
       </div>
-    </div>
+    </section>
+
+    <section v-else-if="activeSection === 'data'" class="backtest-workbench__section">
+      <div class="backtest-workbench__section-head">
+        <div>
+          <h3>数据中心</h3>
+          <p>管理本地 HFT、CSV 和 Binance K 线包。正式回测前确认数据质量和覆盖区间。</p>
+        </div>
+        <button class="backtest-workbench__icon-pill" :disabled="loading.prepare" @click="prepareData">
+          {{ loading.prepare ? '同步中...' : '同步 Binance K 线' }}
+        </button>
+      </div>
+      <BacktestDatasetPanel
+        :inventory="datasetInventory"
+        :selected-path="form.dataPath"
+        :csv-import="csvImportResult"
+        :uploading-csv="loading.csv"
+        @select-dataset="form.dataPath = $event"
+        @upload-csv="uploadCsvDataset"
+      />
+    </section>
+
+    <section v-else-if="activeSection === 'history'" class="backtest-workbench__history">
+      <BacktestHistoryPanel
+        :runs="runs"
+        :selected-path="selectedRunPath"
+        :loading="loading.runs"
+        @select="selectRun"
+        @delete="deleteRun"
+        @rerun="rerunFromHistory"
+        @export-json="exportJson"
+        @export-csv="exportCsv"
+      />
+    </section>
+
+    <section v-else class="backtest-workbench__section">
+      <div class="backtest-workbench__heading">
+        <div>
+          <div class="backtest-workbench__eyebrow">
+            <Database class="h-4 w-4" />
+            <span>Report</span>
+          </div>
+          <h2>{{ report ? displayStrategyName(report.strategy) : '请选择回测报告' }}</h2>
+          <p>
+            {{ report ? displayStrategyDescription(report.strategy) : '请先在历史回测中选择报告，或从新建回测向导运行一次。' }}
+          </p>
+        </div>
+        <div class="backtest-workbench__icons">
+          <span class="backtest-workbench__icon-pill"><CandlestickChart class="h-4 w-4" /> Price / Fill</span>
+          <span class="backtest-workbench__icon-pill"><BarChart3 class="h-4 w-4" /> Equity / Risk</span>
+        </div>
+      </div>
+
+      <BacktestKpiGrid :summary="report?.summary" :strategy="report?.strategy" />
+
+      <div class="backtest-workbench__facts">
+        <div v-for="item in sourceFacts" :key="item.label" class="backtest-workbench__fact">
+          <span>{{ item.label }}</span>
+          <strong>{{ item.value }}</strong>
+        </div>
+      </div>
+
+      <div class="backtest-workbench__charts">
+        <BacktestEquityComparisonChart
+          class="backtest-workbench__chart-wide"
+          :data="report?.series?.equityComparison || []"
+        />
+        <BacktestTimeSeriesChart
+          title="标的价格"
+          subtitle="K 线视图叠加入场和离场标记。"
+          mode="candles"
+          :data="report?.series?.price || []"
+          :markers="report?.series?.markers || []"
+        />
+        <BacktestTimeSeriesChart
+          title="回撤曲线"
+          subtitle="相对滚动高点的资金回撤。"
+          mode="line"
+          accent="#be123c"
+          :data="report?.series?.drawdown?.map((item) => ({ time: item.time, value: item.value })) || []"
+        />
+        <BacktestMonthlyHeatmap :months="report?.series?.monthlyReturns || []" />
+        <BacktestPnlHistogram :trades="report?.trades || []" />
+      </div>
+
+      <BacktestReportTabs :report="report" />
+    </section>
   </section>
 </template>
 
@@ -336,21 +575,121 @@ function friendlyError(exc) {
 .backtest-workbench {
   --bt-panel: #ffffff;
   --bt-subtle: #f8fafc;
-  --bt-soft: #f5faf7;
-  --bt-line: #d7e3dc;
-  --bt-line-soft: #e2e8f0;
-  --bt-ink: #0f172a;
-  --bt-text: #334155;
-  --bt-muted: #64748b;
+  --bt-soft: #f3f6f8;
+  --bt-line: #cfd8df;
+  --bt-line-soft: #e1e7ec;
+  --bt-ink: #111827;
+  --bt-text: #2f3b4a;
+  --bt-muted: #6b7788;
   --bt-green: #047857;
-  --bt-green-solid: #059669;
-  --bt-green-soft: #ecfdf5;
-  --bt-red: #be123c;
-  --bt-red-soft: #fff1f2;
-  --bt-amber: #92400e;
-  --bt-amber-soft: #fffbeb;
+  --bt-green-solid: #00845f;
+  --bt-green-soft: #eef8f4;
+  --bt-red: #c4123f;
+  --bt-red-soft: #fff4f6;
+  --bt-amber: #9a5b00;
+  --bt-amber-soft: #fff8e6;
   display: grid;
+  gap: 10px;
+  color: var(--bt-text);
+}
+
+.backtest-workbench__shell,
+.backtest-workbench__section,
+.backtest-workbench__history {
+  border: 1px solid var(--bt-line);
+  background: var(--bt-panel);
+  padding: 14px 16px;
+}
+
+.backtest-workbench__shell {
+  display: grid;
+  gap: 12px;
+}
+
+.backtest-workbench__title,
+.backtest-workbench__section-head {
+  display: flex;
+  justify-content: space-between;
   gap: 16px;
+  align-items: flex-start;
+}
+
+.backtest-workbench__title h2,
+.backtest-workbench__section-head h3 {
+  margin: 4px 0 0;
+  color: var(--bt-ink);
+  font-size: 18px;
+  line-height: 1.2;
+}
+
+.backtest-workbench__title p,
+.backtest-workbench__section-head p {
+  margin: 5px 0 0;
+  max-width: 760px;
+  color: var(--bt-muted);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.backtest-workbench__title-actions,
+.backtest-workbench__section-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  justify-content: flex-end;
+}
+
+.backtest-workbench__tabs {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 0;
+  border: 1px solid var(--bt-line);
+  background: var(--bt-subtle);
+}
+
+.backtest-workbench__tab {
+  min-height: 44px;
+  border: 0;
+  border-right: 1px solid var(--bt-line-soft);
+  background: transparent;
+  padding: 7px 10px;
+  text-align: left;
+  color: var(--bt-text);
+}
+
+.backtest-workbench__tab:last-child {
+  border-right: 0;
+}
+
+.backtest-workbench__tab span,
+.backtest-workbench__tab small {
+  display: block;
+}
+
+.backtest-workbench__tab span {
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.backtest-workbench__tab small {
+  margin-top: 3px;
+  color: var(--bt-muted);
+  font-size: 11px;
+  line-height: 1.25;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.backtest-workbench__tab--active {
+  box-shadow: inset 0 -2px 0 var(--bt-green-solid);
+  background: #ffffff;
+  color: var(--bt-green);
+}
+
+.backtest-workbench__section {
+  display: grid;
+  gap: 10px;
 }
 
 .backtest-workbench__error {
@@ -392,7 +731,7 @@ function friendlyError(exc) {
   align-items: flex-start;
   border: 1px solid var(--bt-line);
   background: var(--bt-panel);
-  padding: 18px;
+  padding: 14px 16px;
 }
 
 .backtest-workbench__eyebrow {
@@ -400,15 +739,16 @@ function friendlyError(exc) {
   align-items: center;
   gap: 8px;
   color: var(--bt-green);
-  font-size: 12px;
+  font-size: 11px;
   font-weight: 700;
   text-transform: uppercase;
+  letter-spacing: 0.04em;
 }
 
 .backtest-workbench__heading h2 {
-  margin: 10px 0 0;
+  margin: 6px 0 0;
   color: var(--bt-ink);
-  font-size: 24px;
+  font-size: 20px;
 }
 
 .backtest-workbench__heading p {
@@ -416,7 +756,7 @@ function friendlyError(exc) {
   max-width: 820px;
   color: var(--bt-muted);
   font-size: 13px;
-  line-height: 1.6;
+  line-height: 1.45;
 }
 
 .backtest-workbench__icons {
@@ -432,7 +772,7 @@ function friendlyError(exc) {
   gap: 8px;
   border: 1px solid var(--bt-line);
   background: var(--bt-panel);
-  padding: 10px 12px;
+  padding: 8px 10px;
   color: var(--bt-text);
   font-size: 12px;
   font-weight: 600;
@@ -445,13 +785,13 @@ function friendlyError(exc) {
 .backtest-workbench__facts {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 12px;
+  gap: 8px;
 }
 
 .backtest-workbench__fact {
   border: 1px solid var(--bt-line);
   background: var(--bt-panel);
-  padding: 12px;
+  padding: 10px;
 }
 
 .backtest-workbench__fact span {
@@ -463,27 +803,44 @@ function friendlyError(exc) {
 
 .backtest-workbench__fact strong {
   display: block;
-  margin-top: 8px;
+  margin-top: 6px;
   color: var(--bt-ink);
-  font-size: 14px;
+  font-size: 13px;
   font-weight: 700;
 }
 
 .backtest-workbench__charts {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 16px;
+  gap: 10px;
+}
+
+.backtest-workbench__chart-wide {
+  grid-column: 1 / -1;
 }
 
 @media (max-width: 1280px) {
   .backtest-workbench__grid {
     grid-template-columns: 1fr;
   }
+
+  .backtest-workbench__tabs {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
 }
 
 @media (max-width: 900px) {
   .backtest-workbench__charts,
   .backtest-workbench__facts {
+    grid-template-columns: 1fr;
+  }
+
+  .backtest-workbench__title,
+  .backtest-workbench__section-head {
+    display: grid;
+  }
+
+  .backtest-workbench__tabs {
     grid-template-columns: 1fr;
   }
 

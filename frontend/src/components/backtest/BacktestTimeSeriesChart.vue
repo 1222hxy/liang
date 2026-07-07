@@ -192,10 +192,10 @@ function formatHover(point, time) {
 <style scoped>
 .chart-panel {
   display: grid;
-  gap: 12px;
+  gap: 8px;
   border: 1px solid var(--bt-line, #d7e3dc);
   background: var(--bt-panel, #ffffff);
-  padding: 14px;
+  padding: 10px 12px 12px;
 }
 
 .chart-panel__header {
@@ -208,7 +208,7 @@ function formatHover(point, time) {
 .chart-panel__header h4 {
   margin: 0;
   color: var(--bt-ink, #0f172a);
-  font-size: 14px;
+  font-size: 13px;
 }
 
 .chart-panel__header p,
@@ -219,7 +219,7 @@ function formatHover(point, time) {
 }
 
 .chart-panel__canvas {
-  height: 280px;
+  height: 260px;
 }
 
 @media (max-width: 720px) {

@@ -1,16 +1,88 @@
 <script setup>
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 
 const props = defineProps({
-  inventory: { type: Object, default: () => ({ hftDatasets: [], rawFeeds: [], binanceKlines: [] }) },
+  inventory: { type: Object, default: () => ({ hftDatasets: [], rawFeeds: [], binanceKlines: [], csvKlines: [] }) },
   selectedPath: { type: String, default: '' },
+  csvImport: { type: Object, default: null },
+  uploadingCsv: { type: Boolean, default: false },
 })
 
-defineEmits(['select-dataset'])
+const emit = defineEmits(['select-dataset', 'upload-csv'])
 
-const selectedDataset = computed(() =>
-  (props.inventory.hftDatasets || []).find((item) => item.path === props.selectedPath) || null,
+const sourceFilter = ref('all')
+const statusFilter = ref('all')
+const csvFile = ref(null)
+const csvSymbol = ref('BTCUSDT')
+const csvInterval = ref('1h')
+const csvExchange = ref('Custom')
+const csvError = ref('')
+
+const datasets = computed(() => [
+  ...(props.inventory.hftDatasets || []).map((item) => normalizeDataset(item, 'HFT')),
+  ...(props.inventory.rawFeeds || []).map((item) => normalizeDataset(item, 'Raw')),
+  ...(props.inventory.binanceKlines || []).map((item) => normalizeDataset(item, 'Kline')),
+  ...(props.inventory.csvKlines || []).map((item) => normalizeDataset(item, 'CSV')),
+])
+
+const filteredDatasets = computed(() =>
+  datasets.value.filter((item) => {
+    if (sourceFilter.value !== 'all' && item.kind !== sourceFilter.value) return false
+    if (statusFilter.value !== 'all' && item.status !== statusFilter.value) return false
+    return true
+  }),
 )
+
+const selectedDataset = computed(
+  () => datasets.value.find((item) => item.path === props.selectedPath) || filteredDatasets.value[0] || null,
+)
+
+const totals = computed(() => ({
+  datasets: datasets.value.length,
+  ready: datasets.value.filter((item) => item.status === 'Ready').length,
+  incomplete: datasets.value.filter((item) => item.status === 'Incomplete').length,
+  error: datasets.value.filter((item) => item.status === 'Error').length,
+}))
+
+const qualityChecks = computed(() => {
+  const item = selectedDataset.value
+  if (!item) return []
+  return [
+    { label: '时间戳连续性', value: formatPercent(item.completeness), ok: item.completeness >= 0.99 },
+    { label: '缺失 K 线', value: formatInteger(item.missingBars), ok: item.missingBars === 0 },
+    { label: '重复 K 线', value: formatInteger(item.duplicateBars), ok: item.duplicateBars === 0 },
+    { label: 'OHLC 合理性异常', value: formatInteger(item.ohlcAnomalies), ok: item.ohlcAnomalies === 0 },
+    { label: '异常价格', value: formatInteger(item.priceAnomalies), ok: item.priceAnomalies === 0 },
+    { label: '异常成交量', value: formatInteger(item.volumeAnomalies), ok: item.volumeAnomalies === 0 },
+  ]
+})
+
+function normalizeDataset(item, kind) {
+  return {
+    ...item,
+    kind,
+    exchange: item.exchange || (kind === 'Kline' ? 'Binance' : kind === 'CSV' ? 'Custom' : 'Local'),
+    marketType: item.marketType || 'Spot',
+    symbol: item.symbol || symbolFromName(item.name),
+    interval: item.interval || (kind === 'HFT' || kind === 'Raw' ? 'tick' : '--'),
+    rows: item.rows ?? item.bars ?? item.lineCount ?? 0,
+    source: item.source || kind,
+    datasetVersion: item.datasetVersion || '--',
+    completeness: Number(item.completeness ?? 0),
+    missingBars: Number(item.missingBars ?? 0),
+    duplicateBars: Number(item.duplicateBars ?? 0),
+    ohlcAnomalies: Number(item.ohlcAnomalies ?? 0),
+    priceAnomalies: Number(item.priceAnomalies ?? 0),
+    volumeAnomalies: Number(item.volumeAnomalies ?? 0),
+    qualityScore: Number(item.qualityScore ?? (item.error ? 0 : 100)),
+    status: item.status || (item.error ? 'Error' : 'Ready'),
+  }
+}
+
+function symbolFromName(name = '') {
+  const match = String(name).toUpperCase().match(/[A-Z0-9]{3,20}/)
+  return match?.[0] || '--'
+}
 
 function formatBytes(value) {
   const number = Number(value)
@@ -40,13 +112,32 @@ function formatInteger(value) {
   return number.toLocaleString(undefined, { maximumFractionDigits: 0 })
 }
 
-function klineMeta(item) {
-  if (item.symbol && item.interval && item.date) {
-    return { symbol: item.symbol, interval: item.interval, date: item.date }
+function formatPercent(value) {
+  const number = Number(value)
+  if (!Number.isFinite(number)) return '--'
+  return `${(number * 100).toFixed(2)}%`
+}
+
+function handleFileChange(event) {
+  csvFile.value = event.target.files?.[0] || null
+  csvError.value = ''
+}
+
+async function submitCsvUpload() {
+  csvError.value = ''
+  if (!csvFile.value) {
+    csvError.value = '请选择 CSV 文件。'
+    return
   }
-  const match = item.name?.match(/^([A-Z0-9]+)-([0-9a-z]+)-(\d{4}-\d{2}-\d{2})\.zip$/i)
-  if (!match) return { symbol: item.symbol || '--', interval: item.interval || '--', date: item.date || '--' }
-  return { symbol: match[1], interval: match[2], date: match[3] }
+  const content = await csvFile.value.text()
+  emit('upload-csv', {
+    fileName: csvFile.value.name,
+    content,
+    symbol: csvSymbol.value,
+    interval: csvInterval.value,
+    exchange: csvExchange.value || 'Custom',
+    marketType: 'Spot',
+  })
 }
 </script>
 
@@ -54,66 +145,186 @@ function klineMeta(item) {
   <section class="dataset-panel">
     <div class="dataset-panel__header">
       <div>
-        <h4>数据集</h4>
-        <p>核对回放和报告生成实际使用的本地输入。</p>
+        <h4>历史数据中心</h4>
+        <p>按 PRD 统一查看数据版本、完整度、质量评分、缺失 K 线和异常统计。</p>
       </div>
       <div class="dataset-panel__counts">
-        <span>{{ inventory.hftDatasets?.length || 0 }} HFT</span>
-        <span>{{ inventory.rawFeeds?.length || 0 }} 原始流</span>
-        <span>{{ inventory.binanceKlines?.length || 0 }} Binance 压缩包</span>
+        <span>{{ totals.datasets }} 数据集</span>
+        <span>{{ totals.ready }} Ready</span>
+        <span>{{ totals.incomplete }} Incomplete</span>
+        <span>{{ totals.error }} Error</span>
       </div>
     </div>
 
-    <div class="dataset-panel__selected">
-      <span>当前回放数据集</span>
-      <strong>{{ selectedDataset?.name || '未选择数据集' }}</strong>
-      <small>{{ selectedDataset?.path || '请在上方控制栏或下方列表选择本地 HFT npz 数据集。' }}</small>
-      <small v-if="selectedDataset?.rows">
-        {{ formatInteger(selectedDataset.rows) }} 行 · {{ formatTime(selectedDataset.firstTime) }} 至 {{ formatTime(selectedDataset.lastTime) }}
-      </small>
+    <div class="dataset-panel__filters">
+      <label>
+        <span>数据来源</span>
+        <select v-model="sourceFilter">
+          <option value="all">全部</option>
+          <option value="HFT">HFT</option>
+          <option value="Raw">原始流</option>
+          <option value="Kline">K 线</option>
+          <option value="CSV">CSV</option>
+        </select>
+      </label>
+      <label>
+        <span>状态</span>
+        <select v-model="statusFilter">
+          <option value="all">全部</option>
+          <option value="Ready">Ready</option>
+          <option value="Incomplete">Incomplete</option>
+          <option value="Error">Error</option>
+        </select>
+      </label>
     </div>
 
-    <div class="dataset-panel__grid">
-      <article class="dataset-panel__group">
-        <h5>本地 HFT 数据集</h5>
-        <button
-          v-for="item in inventory.hftDatasets || []"
-          :key="item.path"
-          class="dataset-panel__item"
-          :class="item.path === selectedPath ? 'dataset-panel__item--active' : ''"
-          @click="$emit('select-dataset', item.path)"
-        >
-          <div>
-            <strong>{{ item.name }}</strong>
-            <small>{{ formatBytes(item.bytes) }} · {{ formatInteger(item.rows) }} 行</small>
-            <small v-if="item.minPrice">价格 {{ formatNumber(item.minPrice, 2) }} - {{ formatNumber(item.maxPrice, 2) }}</small>
-          </div>
-          <span>{{ item.error ? '错误' : formatTime(item.modified) }}</span>
+    <div class="dataset-panel__upload">
+      <div>
+        <h5>CSV 导入</h5>
+        <p>支持自动识别 timestamp / open / high / low / close / volume 字段，导入后立即生成预览和质量评分。</p>
+      </div>
+      <div class="dataset-panel__upload-grid">
+        <label>
+          <span>CSV 文件</span>
+          <input type="file" accept=".csv,text/csv" @change="handleFileChange" />
+        </label>
+        <label>
+          <span>交易对</span>
+          <input v-model="csvSymbol" type="text" />
+        </label>
+        <label>
+          <span>周期</span>
+          <select v-model="csvInterval">
+            <option value="1m">1m</option>
+            <option value="5m">5m</option>
+            <option value="15m">15m</option>
+            <option value="1h">1h</option>
+            <option value="4h">4h</option>
+            <option value="1d">1d</option>
+          </select>
+        </label>
+        <label>
+          <span>交易所</span>
+          <input v-model="csvExchange" type="text" />
+        </label>
+        <button :disabled="uploadingCsv" @click="submitCsvUpload">
+          {{ uploadingCsv ? '导入中...' : '导入并检查' }}
         </button>
-      </article>
-
-      <article class="dataset-panel__group">
-        <h5>原始行情流</h5>
-        <div v-for="item in inventory.rawFeeds || []" :key="item.path" class="dataset-panel__item dataset-panel__item--static">
-          <div>
-            <strong>{{ item.name }}</strong>
-            <small>{{ formatBytes(item.bytes) }} · {{ formatInteger(item.lineCount) }} 行</small>
-          </div>
-          <span>{{ item.error ? '错误' : formatTime(item.modified) }}</span>
+      </div>
+      <div v-if="csvError" class="dataset-panel__upload-error">{{ csvError }}</div>
+      <div v-if="csvImport" class="dataset-panel__import-result">
+        <div>
+          <span>字段识别</span>
+          <strong>
+            timestamp={{ csvImport.fieldMapping?.timestamp || '--' }},
+            open={{ csvImport.fieldMapping?.open || '--' }},
+            high={{ csvImport.fieldMapping?.high || '--' }},
+            low={{ csvImport.fieldMapping?.low || '--' }},
+            close={{ csvImport.fieldMapping?.close || '--' }},
+            volume={{ csvImport.fieldMapping?.volume || '--' }}
+          </strong>
         </div>
-      </article>
-
-      <article class="dataset-panel__group">
-        <h5>Binance 下载</h5>
-        <div v-for="item in inventory.binanceKlines || []" :key="item.path" class="dataset-panel__item dataset-panel__item--static">
-          <div>
-            <strong>{{ item.name }}</strong>
-            <small>{{ klineMeta(item).symbol }} · {{ klineMeta(item).interval }} · {{ klineMeta(item).date }}</small>
-            <small>{{ formatInteger(item.bars) }} 根 K 线 · {{ formatBytes(item.bytes) }}</small>
-          </div>
-          <span>{{ item.error ? '错误' : formatTime(item.modified) }}</span>
+        <div>
+          <span>导入结果</span>
+          <strong>{{ csvImport.rowCount || 0 }} 行 · 质量分 {{ formatNumber(csvImport.dataset?.qualityScore, 1) }} · {{ csvImport.dataset?.status }}</strong>
         </div>
-      </article>
+        <div class="dataset-panel__preview">
+          <table>
+            <thead>
+              <tr>
+                <th>时间</th>
+                <th>Open</th>
+                <th>High</th>
+                <th>Low</th>
+                <th>Close</th>
+                <th>Volume</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="row in csvImport.preview || []" :key="`${row.time}-${row.close}`">
+                <td>{{ row.time }}</td>
+                <td>{{ formatNumber(row.open, 8) }}</td>
+                <td>{{ formatNumber(row.high, 8) }}</td>
+                <td>{{ formatNumber(row.low, 8) }}</td>
+                <td>{{ formatNumber(row.close, 8) }}</td>
+                <td>{{ formatNumber(row.volume, 8) }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <div class="dataset-panel__table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>数据集名称</th>
+            <th>交易所</th>
+            <th>市场</th>
+            <th>交易对</th>
+            <th>周期</th>
+            <th>时间范围</th>
+            <th>K 线/行数</th>
+            <th>完整度</th>
+            <th>缺失</th>
+            <th>重复</th>
+            <th>异常</th>
+            <th>质量分</th>
+            <th>状态</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr
+            v-for="item in filteredDatasets"
+            :key="item.path"
+            :class="item.path === selectedPath ? 'dataset-panel__row--active' : ''"
+            @click="$emit('select-dataset', item.path)"
+          >
+            <td>
+              <strong>{{ item.name }}</strong>
+              <small>{{ item.datasetVersion }}</small>
+            </td>
+            <td>{{ item.exchange }}</td>
+            <td>{{ item.marketType }}</td>
+            <td class="font-mono">{{ item.symbol }}</td>
+            <td>{{ item.interval }}</td>
+            <td>{{ formatTime(item.firstTime) }} - {{ formatTime(item.lastTime) }}</td>
+            <td class="font-mono">{{ formatInteger(item.rows) }}</td>
+            <td>{{ formatPercent(item.completeness) }}</td>
+            <td>{{ formatInteger(item.missingBars) }}</td>
+            <td>{{ formatInteger(item.duplicateBars) }}</td>
+            <td>{{ formatInteger(item.ohlcAnomalies + item.priceAnomalies + item.volumeAnomalies) }}</td>
+            <td>
+              <span class="dataset-panel__score" :class="item.qualityScore < 90 ? 'dataset-panel__score--warn' : ''">
+                {{ formatNumber(item.qualityScore, 1) }}
+              </span>
+            </td>
+            <td>
+              <span class="dataset-panel__status" :class="`dataset-panel__status--${item.status.toLowerCase()}`">
+                {{ item.status }}
+              </span>
+            </td>
+          </tr>
+        </tbody>
+      </table>
+      <div v-if="!filteredDatasets.length" class="dataset-panel__empty">暂无符合条件的数据集。</div>
+    </div>
+
+    <div v-if="selectedDataset" class="dataset-panel__detail">
+      <div class="dataset-panel__selected">
+        <span>当前数据集</span>
+        <strong>{{ selectedDataset.name }}</strong>
+        <small>{{ selectedDataset.path }}</small>
+        <small>{{ formatBytes(selectedDataset.bytes) }} · 最近更新 {{ formatTime(selectedDataset.modified) }}</small>
+      </div>
+
+      <div class="dataset-panel__quality">
+        <article v-for="check in qualityChecks" :key="check.label" :class="check.ok ? 'ok' : 'warn'">
+          <span>{{ check.label }}</span>
+          <strong>{{ check.value }}</strong>
+        </article>
+      </div>
     </div>
   </section>
 </template>
@@ -121,10 +332,7 @@ function klineMeta(item) {
 <style scoped>
 .dataset-panel {
   display: grid;
-  gap: 12px;
-  border: 1px solid var(--bt-line, #d7e3dc);
-  background: var(--bt-panel, #ffffff);
-  padding: 14px;
+  gap: 14px;
 }
 
 .dataset-panel__header {
@@ -137,16 +345,17 @@ function klineMeta(item) {
 .dataset-panel__header h4 {
   margin: 0;
   color: var(--bt-ink, #0f172a);
-  font-size: 14px;
+  font-size: 16px;
 }
 
 .dataset-panel__header p {
-  margin: 4px 0 0;
-  font-size: 11px;
+  margin: 5px 0 0;
+  font-size: 12px;
   color: var(--bt-muted, #64748b);
 }
 
-.dataset-panel__counts {
+.dataset-panel__counts,
+.dataset-panel__filters {
   display: flex;
   gap: 8px;
   flex-wrap: wrap;
@@ -161,86 +370,261 @@ function klineMeta(item) {
   font-weight: 700;
 }
 
-.dataset-panel__selected {
+.dataset-panel__filters label {
+  display: grid;
+  gap: 5px;
+  color: var(--bt-muted, #64748b);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.dataset-panel__filters select {
+  height: 34px;
+  border: 1px solid var(--bt-line, #d7e3dc);
+  background: var(--bt-panel, #fff);
+  padding: 0 10px;
+}
+
+.dataset-panel__upload {
+  display: grid;
+  gap: 12px;
+  border: 1px solid var(--bt-line-soft, #e2e8f0);
+  background: var(--bt-subtle, #f8fafc);
+  padding: 12px;
+}
+
+.dataset-panel__upload h5 {
+  margin: 0;
+  color: var(--bt-ink, #0f172a);
+  font-size: 14px;
+}
+
+.dataset-panel__upload p {
+  margin: 5px 0 0;
+  color: var(--bt-muted, #64748b);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.dataset-panel__upload-grid {
+  display: grid;
+  grid-template-columns: minmax(240px, 1.2fr) repeat(3, minmax(120px, 0.7fr)) auto;
+  gap: 10px;
+  align-items: end;
+}
+
+.dataset-panel__upload label {
+  display: grid;
+  gap: 5px;
+}
+
+.dataset-panel__upload label span,
+.dataset-panel__import-result span {
+  color: var(--bt-muted, #64748b);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.dataset-panel__upload input,
+.dataset-panel__upload select {
+  min-height: 34px;
+  border: 1px solid var(--bt-line, #d7e3dc);
+  background: var(--bt-panel, #fff);
+  padding: 7px 9px;
+  color: var(--bt-ink, #0f172a);
+  font-size: 12px;
+}
+
+.dataset-panel__upload button {
+  min-height: 34px;
+  border: 1px solid var(--bt-green-solid, #059669);
+  background: var(--bt-green-soft, #ecfdf5);
+  color: var(--bt-green, #047857);
+  padding: 0 12px;
+  font-size: 12px;
+  font-weight: 800;
+}
+
+.dataset-panel__upload button:disabled {
+  opacity: 0.55;
+}
+
+.dataset-panel__upload-error {
+  border: 1px solid #fecdd3;
+  background: var(--bt-red-soft, #fff1f2);
+  padding: 8px 10px;
+  color: var(--bt-red, #be123c);
+  font-size: 12px;
+}
+
+.dataset-panel__import-result {
+  display: grid;
+  gap: 10px;
+  border: 1px solid var(--bt-line, #d7e3dc);
+  background: var(--bt-panel, #fff);
+  padding: 10px;
+}
+
+.dataset-panel__import-result strong {
+  display: block;
+  margin-top: 5px;
+  color: var(--bt-ink, #0f172a);
+  font-size: 12px;
+}
+
+.dataset-panel__preview {
+  overflow-x: auto;
+}
+
+.dataset-panel__preview table {
+  min-width: 760px;
+}
+
+.dataset-panel__table-wrap {
+  overflow-x: auto;
+  border: 1px solid var(--bt-line, #d7e3dc);
+}
+
+.dataset-panel table {
+  width: 100%;
+  min-width: 1280px;
+  border-collapse: collapse;
+  background: var(--bt-panel, #fff);
+}
+
+.dataset-panel th,
+.dataset-panel td {
+  border-bottom: 1px solid var(--bt-line-soft, #e2e8f0);
+  padding: 10px 8px;
+  text-align: left;
+  color: var(--bt-text, #334155);
+  font-size: 12px;
+}
+
+.dataset-panel th {
+  background: var(--bt-subtle, #f8fafc);
+  color: var(--bt-muted, #64748b);
+  font-size: 11px;
+  font-weight: 800;
+}
+
+.dataset-panel td strong,
+.dataset-panel td small {
+  display: block;
+}
+
+.dataset-panel td small {
+  margin-top: 3px;
+  color: var(--bt-muted, #64748b);
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 10px;
+}
+
+.dataset-panel tbody tr {
+  cursor: pointer;
+}
+
+.dataset-panel tbody tr:hover td,
+.dataset-panel__row--active td {
+  background: var(--bt-green-soft, #ecfdf5);
+}
+
+.dataset-panel__score,
+.dataset-panel__status {
+  display: inline-flex;
+  border: 1px solid var(--bt-line, #d7e3dc);
+  padding: 3px 6px;
+  font-weight: 800;
+}
+
+.dataset-panel__score {
+  color: var(--bt-green, #047857);
+}
+
+.dataset-panel__score--warn {
+  color: var(--bt-amber, #92400e);
+}
+
+.dataset-panel__status--ready {
+  color: var(--bt-green, #047857);
+}
+
+.dataset-panel__status--incomplete {
+  color: var(--bt-amber, #92400e);
+}
+
+.dataset-panel__status--error {
+  color: var(--bt-red, #be123c);
+}
+
+.dataset-panel__detail {
+  display: grid;
+  grid-template-columns: 0.9fr 1.6fr;
+  gap: 12px;
+}
+
+.dataset-panel__selected,
+.dataset-panel__quality article {
   border: 1px solid var(--bt-line-soft, #e2e8f0);
   background: var(--bt-subtle, #f8fafc);
   padding: 12px;
 }
 
 .dataset-panel__selected span,
-.dataset-panel__selected small {
+.dataset-panel__selected small,
+.dataset-panel__quality span {
   display: block;
   color: var(--bt-muted, #64748b);
+  font-size: 11px;
 }
 
-.dataset-panel__selected strong {
+.dataset-panel__selected strong,
+.dataset-panel__quality strong {
   display: block;
-  margin: 6px 0;
+  margin-top: 6px;
   color: var(--bt-ink, #0f172a);
 }
 
-.dataset-panel__grid {
+.dataset-panel__quality {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 12px;
+  gap: 10px;
 }
 
-.dataset-panel__group {
-  display: grid;
-  gap: 8px;
+.dataset-panel__quality article.warn {
+  border-color: #fcd34d;
+  background: var(--bt-amber-soft, #fffbeb);
 }
 
-.dataset-panel__group h5 {
-  margin: 0;
-  color: var(--bt-text, #334155);
-  font-size: 12px;
-}
-
-.dataset-panel__item {
-  display: flex;
-  justify-content: space-between;
-  gap: 12px;
-  border: 1px solid var(--bt-line-soft, #e2e8f0);
-  background: var(--bt-panel, #ffffff);
-  padding: 10px;
-  text-align: left;
-  color: var(--bt-text, #334155);
-}
-
-.dataset-panel__item strong {
-  display: block;
-  font-size: 12px;
-  font-weight: 700;
-}
-
-.dataset-panel__item span,
-.dataset-panel__item small {
-  display: block;
-  font-size: 11px;
+.dataset-panel__empty {
+  padding: 16px;
   color: var(--bt-muted, #64748b);
-}
-
-.dataset-panel__item span {
-  flex: 0 0 auto;
-  text-align: right;
-}
-
-.dataset-panel__item--active {
-  border-color: var(--bt-green-solid, #059669);
-  background: var(--bt-green-soft, #ecfdf5);
-}
-
-.dataset-panel__item--static {
-  cursor: default;
+  font-size: 12px;
 }
 
 @media (max-width: 1080px) {
-  .dataset-panel__grid {
+  .dataset-panel__header,
+  .dataset-panel__detail {
+    display: grid;
     grid-template-columns: 1fr;
   }
 
-  .dataset-panel__header {
-    display: grid;
+  .dataset-panel__upload-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .dataset-panel__quality {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 720px) {
+  .dataset-panel__quality {
+    grid-template-columns: 1fr;
+  }
+
+  .dataset-panel__upload-grid {
+    grid-template-columns: 1fr;
   }
 }
 </style>

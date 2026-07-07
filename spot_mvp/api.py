@@ -2,6 +2,7 @@ import asyncio
 import json
 import re
 import time
+import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal
@@ -9,7 +10,7 @@ from typing import Any, Literal
 import httpx
 from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import Response
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 from binance_common.errors import Error as BinanceSDKError
@@ -22,6 +23,7 @@ from binance_sdk_spot.rest_api.models import (
     OrderTestTypeEnum,
 )
 
+from .binance_gateway import BINANCE_INTERFACE_COVERAGE, public_rest_gateway
 from .cli import (
     API_KEY_ENV,
     API_SECRET_ENV,
@@ -65,6 +67,7 @@ MARKET_BASE_PRIORITY = [
 ]
 SYMBOL_RE = re.compile(r"^[A-Z0-9]{3,20}$")
 ASSET_RE = re.compile(r"^[A-Z0-9]{1,20}$")
+BACKTEST_TASKS: dict[str, dict[str, Any]] = {}
 
 app = FastAPI(title="Liang Trading Workbench API", version="0.1.0")
 app.add_middleware(
@@ -150,6 +153,15 @@ class BacktestDataPrepareRequest(BaseModel):
     end_date: str = Field(default="2026-06-27", alias="endDate")
 
 
+class BacktestCsvUploadRequest(BaseModel):
+    file_name: str = Field(default="uploaded-klines.csv", alias="fileName")
+    content: str
+    symbol: str = "BTCUSDT"
+    interval: Literal["1m", "5m", "15m", "1h", "4h", "1d"] = "1h"
+    exchange: str = "Custom"
+    market_type: str = Field(default="Spot", alias="marketType")
+
+
 class BacktestHftRunRequest(BaseModel):
     data: str = "data/hft/BTCUSDT-quick-feed.npz"
     symbol: str = "BTCUSDT"
@@ -165,6 +177,11 @@ class BacktestHftRunRequest(BaseModel):
     max_steps: int = Field(default=1000, alias="maxSteps")
 
 
+class BacktestCreateRequest(BaseModel):
+    name: str = "专业回测任务"
+    config_snapshot: dict[str, Any] = Field(default_factory=dict, alias="configSnapshot")
+
+
 @app.get("/api/health")
 def health() -> dict[str, Any]:
     import os
@@ -177,6 +194,15 @@ def health() -> dict[str, Any]:
             "apiKey": bool(os.getenv(API_KEY_ENV)),
             "apiSecret": bool(os.getenv(API_SECRET_ENV)),
         },
+    }
+
+
+@app.get("/api/binance/coverage")
+def binance_coverage() -> dict[str, Any]:
+    return {
+        "scope": "Binance demo/testnet trading workbench coverage",
+        "policy": "Public market data uses Binance public endpoints; account and order data uses Binance demo API only.",
+        "groups": BINANCE_INTERFACE_COVERAGE,
     }
 
 
@@ -356,22 +382,16 @@ async def connect_public_market_stream(streams: str):
 
 
 async def fetch_public_klines(symbol: str, interval: str, limit: int) -> list[Any]:
-    payload = await fetch_public_json(
-        "/api/v3/klines",
-        params={"symbol": symbol, "interval": interval, "limit": limit},
-    )
-    if not isinstance(payload, list):
-        raise ValueError("Unexpected Binance kline response.")
-    return payload
+    return await public_rest_gateway().klines(symbol=symbol, interval=interval, limit=limit)
 
 
 async def fetch_public_ticker24(symbol: str) -> dict[str, Any]:
-    payload = await fetch_public_json("/api/v3/ticker/24hr", params={"symbol": symbol})
+    payload = await public_rest_gateway().ticker_24hr(symbol=symbol)
     return normalize_ticker24(payload)
 
 
 async def fetch_public_symbol_info(symbol: str) -> dict[str, Any]:
-    payload = await fetch_public_json("/api/v3/exchangeInfo", params={"symbol": symbol})
+    payload = await public_rest_gateway().exchange_info(symbol=symbol)
     items = payload.get("symbols", [])
     if not isinstance(items, list) or not items:
         raise ValueError(f"Symbol not found: {symbol}")
@@ -379,22 +399,17 @@ async def fetch_public_symbol_info(symbol: str) -> dict[str, Any]:
 
 
 async def fetch_public_depth(symbol: str, limit: int) -> dict[str, Any]:
-    payload = await fetch_public_json("/api/v3/depth", params={"symbol": symbol, "limit": limit})
-    if not isinstance(payload, dict):
-        raise ValueError("Unexpected Binance depth response.")
-    return payload
+    return await public_rest_gateway().depth(symbol=symbol, limit=limit)
 
 
 async def fetch_public_recent_trades(symbol: str, limit: int) -> list[Any]:
-    payload = await fetch_public_json("/api/v3/aggTrades", params={"symbol": symbol, "limit": limit})
-    if not isinstance(payload, list):
-        raise ValueError("Unexpected Binance recent trades response.")
-    return payload
+    return await public_rest_gateway().agg_trades(symbol=symbol, limit=limit)
 
 
 async def fetch_public_symbols(quote_asset: str, limit: int) -> list[dict[str, Any]]:
-    payload = await fetch_public_json("/api/v3/exchangeInfo")
-    ticker_payload = await fetch_public_json("/api/v3/ticker/24hr")
+    gateway = public_rest_gateway()
+    payload = await gateway.exchange_info()
+    ticker_payload = await gateway.ticker_24hr()
     items = payload.get("symbols", [])
     if not isinstance(items, list):
         raise ValueError("Unexpected Binance exchangeInfo response.")
@@ -418,24 +433,7 @@ async def fetch_public_symbols(quote_asset: str, limit: int) -> list[dict[str, A
 
 
 async def fetch_public_json(path: str, params: dict[str, Any] | None = None) -> Any:
-    ensure_binance_no_proxy()
-    last_error = None
-    for base_url in BINANCE_PUBLIC_REST_BASE_URLS:
-        try:
-            async with httpx.AsyncClient(
-                base_url=base_url,
-                headers={"User-Agent": "liang-workbench/0.1"},
-                timeout=15,
-                proxy=None,
-            ) as client:
-                response = await client.get(path, params=params)
-                response.raise_for_status()
-                return response.json()
-        except httpx.HTTPError as exc:
-            last_error = exc
-    if last_error is None:
-        raise ValueError("No Binance public REST endpoints configured.")
-    raise last_error
+    return await public_rest_gateway().get_json(path, params=params)
 
 
 def normalize_market_stream_message(message: str | dict[str, Any]) -> dict[str, Any] | None:
@@ -931,6 +929,80 @@ def run_tiny_maker(request: TinyMakerRequest) -> dict[str, Any]:
         raise _http_error(exc)
 
 
+@app.post("/api/backtests")
+def create_backtest(request: BacktestCreateRequest) -> dict[str, Any]:
+    task_id = f"bt_{uuid.uuid4().hex[:12]}"
+    task = build_backtest_task(task_id=task_id, request=request)
+    BACKTEST_TASKS[task_id] = task
+    return {
+        "backtestId": task_id,
+        "configSnapshotId": task["configSnapshotId"],
+        "status": task["status"],
+        "progress": task["progress"],
+        "reportPath": task.get("reportPath", ""),
+    }
+
+
+@app.get("/api/backtests")
+def list_backtests() -> dict[str, Any]:
+    return {
+        "items": [
+            {
+                "backtestId": task_id,
+                "status": task["status"],
+                "progress": task["progress"],
+                "message": task["message"],
+                "reportPath": task.get("reportPath", ""),
+                "createdAt": task["createdAt"],
+            }
+            for task_id, task in sorted(BACKTEST_TASKS.items(), key=lambda item: item[1]["createdAt"], reverse=True)
+        ]
+    }
+
+
+@app.get("/api/backtests/{backtest_id}/status")
+def backtest_status(backtest_id: str) -> dict[str, Any]:
+    task = require_backtest_task(backtest_id)
+    return {
+        "backtestId": backtest_id,
+        "status": task["status"],
+        "progress": task["progress"],
+        "message": task["message"],
+        "processedBars": task["processedBars"],
+        "totalBars": task["totalBars"],
+        "reportPath": task.get("reportPath", ""),
+    }
+
+
+@app.get("/api/backtests/{backtest_id}/stream")
+async def backtest_stream(backtest_id: str) -> StreamingResponse:
+    task = require_backtest_task(backtest_id)
+
+    async def event_source():
+        for event in task["events"]:
+            yield f"event: {event['type']}\n"
+            yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+            await asyncio.sleep(0)
+
+    return StreamingResponse(event_source(), media_type="text/event-stream")
+
+
+@app.get("/api/backtests/{backtest_id}/result")
+def backtest_result(backtest_id: str) -> dict[str, Any]:
+    from .backtest.analysis import load_analysis_report
+
+    task = require_backtest_task(backtest_id)
+    if task["status"] != "completed":
+        raise HTTPException(status_code=409, detail="Backtest result is not ready.")
+    report_path = task.get("reportFile")
+    if not report_path:
+        raise HTTPException(status_code=404, detail="Backtest report not found.")
+    try:
+        return load_analysis_report(Path(report_path))
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        raise _http_error(exc)
+
+
 @app.get("/api/backtests/analysis/runs")
 def analysis_runs() -> dict[str, Any]:
     from .backtest.analysis import ensure_mock_reports, list_analysis_reports
@@ -955,6 +1027,20 @@ def analysis_run(path: str = Query(...)) -> dict[str, Any]:
         return load_analysis_report(target)
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         raise _http_error(exc)
+
+
+@app.delete("/api/backtests/analysis/run")
+def delete_analysis_run(path: str = Query(...)) -> dict[str, Any]:
+    target = _resolve_analysis_report_path(path)
+    try:
+        target.unlink()
+    except OSError as exc:
+        raise _http_error(exc)
+    return {
+        "deleted": True,
+        "path": _path_for_client(target, ANALYSIS_REPORTS_ROOT),
+        "name": target.name,
+    }
 
 
 @app.post("/api/backtests/analysis/generate-sample")
@@ -985,13 +1071,37 @@ def analysis_datasets() -> dict[str, Any]:
     from .backtest.analysis import dataset_inventory
 
     inventory = dataset_inventory(DATA_ROOT)
+    client_inventory = _client_dataset_inventory(inventory)
     return {
-        "datasets": [{**item, "path": _path_for_client(Path(item["path"]), DATA_ROOT)} for item in inventory["hftDatasets"]],
-        "inventory": {
-            "hftDatasets": [{**item, "path": _path_for_client(Path(item["path"]), DATA_ROOT)} for item in inventory["hftDatasets"]],
-            "rawFeeds": [{**item, "path": _path_for_client(Path(item["path"]), DATA_ROOT)} for item in inventory["rawFeeds"]],
-            "binanceKlines": [{**item, "path": _path_for_client(Path(item["path"]), DATA_ROOT)} for item in inventory["binanceKlines"]],
-        },
+        "datasets": [*client_inventory["hftDatasets"], *client_inventory["csvKlines"], *client_inventory["binanceKlines"]],
+        "inventory": client_inventory,
+    }
+
+
+@app.post("/api/backtests/analysis/upload-csv")
+def analysis_upload_csv(request: BacktestCsvUploadRequest) -> dict[str, Any]:
+    from .backtest.analysis import dataset_inventory, import_csv_klines
+
+    try:
+        result = import_csv_klines(
+            file_name=request.file_name,
+            content=request.content,
+            symbol=_market_symbol(request.symbol),
+            interval=_market_interval(request.interval),
+            exchange=request.exchange,
+            market_type=request.market_type,
+            data_root=DATA_ROOT,
+        )
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise _http_error(exc)
+
+    inventory = dataset_inventory(DATA_ROOT)
+    client_inventory = _client_dataset_inventory(inventory)
+    dataset = {**result["dataset"], "path": _path_for_client(Path(result["dataset"]["path"]), DATA_ROOT)}
+    return {
+        **result,
+        "dataset": dataset,
+        "inventory": client_inventory,
     }
 
 
@@ -1012,14 +1122,11 @@ def analysis_prepare_data(request: BacktestDataPrepareRequest) -> dict[str, Any]
 
     files = [{**item, "path": _path_for_client(Path(item["path"]), DATA_ROOT)} for item in result["files"]]
     inventory = dataset_inventory(DATA_ROOT)
+    client_inventory = _client_dataset_inventory(inventory)
     return {
         **result,
         "files": files,
-        "inventory": {
-            "hftDatasets": [{**item, "path": _path_for_client(Path(item["path"]), DATA_ROOT)} for item in inventory["hftDatasets"]],
-            "rawFeeds": [{**item, "path": _path_for_client(Path(item["path"]), DATA_ROOT)} for item in inventory["rawFeeds"]],
-            "binanceKlines": [{**item, "path": _path_for_client(Path(item["path"]), DATA_ROOT)} for item in inventory["binanceKlines"]],
-        },
+        "inventory": client_inventory,
     }
 
 
@@ -1081,6 +1188,159 @@ def export_analysis(
         media_type="application/json; charset=utf-8",
         headers={"Content-Disposition": f'attachment; filename="{target.stem}.json"'},
     )
+
+
+def build_backtest_task(*, task_id: str, request: BacktestCreateRequest) -> dict[str, Any]:
+    from .backtest.analysis import generate_analysis_bundle, load_analysis_report
+
+    created_at = int(time.time())
+    snapshot = request.config_snapshot or {}
+    strategy_snapshot = snapshot.get("strategy") or {}
+    dataset_snapshot = snapshot.get("dataset") or {}
+    capital_snapshot = snapshot.get("capital") or {}
+    strategy_id = str(strategy_snapshot.get("strategyId") or "trend-follow")
+    strategies = [strategy_id] if strategy_id not in {"all", ""} else None
+    symbol = _market_symbol(str(dataset_snapshot.get("symbol") or "BTCUSDT"))
+    interval = _market_interval(str(dataset_snapshot.get("timeframe") or dataset_snapshot.get("interval") or "1h"))
+    start_date = _date_only(dataset_snapshot.get("startTime") or dataset_snapshot.get("dataStartTime") or "2026-06-20")
+    end_date = _date_only(dataset_snapshot.get("endTime") or dataset_snapshot.get("dataEndTime") or "2026-06-27")
+    data_source = str(dataset_snapshot.get("dataSource") or "mock")
+    initial_capital = float(capital_snapshot.get("initialBalance") or 10_000.0)
+    events: list[dict[str, Any]] = []
+
+    def add_event(event_type: str, **payload: Any) -> None:
+        events.append(
+            {
+                "type": event_type,
+                "backtestId": task_id,
+                "timestamp": _iso_utc(created_at + len(events)),
+                **payload,
+            }
+        )
+
+    add_event(
+        "progress",
+        progress=2,
+        processedBars=0,
+        totalBars=0,
+        message="queued: 回测任务已创建",
+    )
+    add_event("log", level="info", message=f"Loading dataset: {symbol} {interval}")
+    try:
+        result = generate_analysis_bundle(
+            symbol=symbol,
+            interval=interval,
+            start_date=start_date,
+            end_date=end_date,
+            initial_capital=initial_capital,
+            reports_root=ANALYSIS_REPORTS_ROOT,
+            data_root=DATA_ROOT,
+            use_binance_data=data_source == "binance-download",
+            strategies=strategies,
+        )
+        created = result["created"]
+        if not created:
+            raise ValueError("Backtest did not create any report.")
+        report_file = Path(created[0]["path"])
+        report = load_analysis_report(report_file)
+        total_bars = len(report.get("series", {}).get("price") or [])
+        report_path = _path_for_client(report_file, ANALYSIS_REPORTS_ROOT)
+        add_event(
+            "log",
+            level="info",
+            message=f"Data quality check passed: {report['configSnapshot']['dataset']['dataQualityScore']:.1f}%",
+        )
+        add_event(
+            "log",
+            level="info",
+            message=f"Strategy snapshot locked: {report['configSnapshot']['id']}",
+        )
+        add_event(
+            "log",
+            level="info",
+            message=(
+                "Cost model enabled: "
+                f"fees {report['summary']['fees']:.6f}, slippage {report['summary']['slippage']:.6f}"
+            ),
+        )
+        add_event(
+            "progress",
+            progress=35,
+            processedBars=max(1, total_bars // 3),
+            totalBars=total_bars,
+            message="running: 正在处理行情数据",
+        )
+        if report.get("trades"):
+            trade = report["trades"][0]
+            add_event(
+                "trade",
+                side="buy",
+                symbol=symbol,
+                quantity=trade.get("quantity", 0.0),
+                signalPrice=trade.get("entryPrice", 0.0),
+                fillPrice=trade.get("entryPrice", 0.0),
+                fee=round(float(trade.get("fees", 0.0)) / 2, 6),
+                slippageCost=round(float(trade.get("slippage", 0.0)) / 2, 6),
+            )
+        add_event(
+            "metric",
+            equity=report["summary"]["finalCapital"],
+            returnPercent=report["summary"]["totalReturn"],
+            maxDrawdownPercent=report["summary"]["maxDrawdown"],
+            totalTrades=report["summary"]["tradeCount"],
+            totalFees=report["summary"]["fees"],
+            totalSlippageCost=report["summary"]["slippage"],
+            costToProfitRatio=report["summary"]["costToProfitRatio"],
+        )
+        add_event(
+            "progress",
+            progress=100,
+            processedBars=total_bars,
+            totalBars=total_bars,
+            message="completed: 回测报告已生成",
+        )
+        add_event("completed", reportId=report["reportId"], reportPath=report_path)
+        return {
+            "status": "completed",
+            "progress": 100,
+            "message": "Backtest completed",
+            "processedBars": total_bars,
+            "totalBars": total_bars,
+            "createdAt": created_at,
+            "configSnapshotId": report["configSnapshot"]["id"],
+            "reportPath": report_path,
+            "reportFile": str(report_file),
+            "events": events,
+        }
+    except (OSError, RuntimeError, ValueError, json.JSONDecodeError) as exc:
+        add_event("log", level="error", message=str(exc))
+        add_event("error", message=str(exc))
+        return {
+            "status": "failed",
+            "progress": 0,
+            "message": str(exc),
+            "processedBars": 0,
+            "totalBars": 0,
+            "createdAt": created_at,
+            "configSnapshotId": "",
+            "events": events,
+        }
+
+
+def require_backtest_task(backtest_id: str) -> dict[str, Any]:
+    task = BACKTEST_TASKS.get(backtest_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="Backtest task not found.")
+    return task
+
+
+def _date_only(value: Any) -> str:
+    text = str(value or "")
+    return text[:10]
+
+
+def _iso_utc(timestamp: int) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(timestamp))
 
 
 def _resolve_data_path(value: str) -> Path:
@@ -1190,6 +1450,18 @@ def _path_for_client(path: Path, preferred_root: Path) -> str:
     if _is_relative_to(resolved, root):
         return resolved.relative_to(root.parent).as_posix()
     return resolved.as_posix()
+
+
+def _client_dataset_inventory(inventory: dict[str, Any]) -> dict[str, Any]:
+    def convert(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [{**item, "path": _path_for_client(Path(item["path"]), DATA_ROOT)} for item in items]
+
+    return {
+        "hftDatasets": convert(inventory.get("hftDatasets", [])),
+        "rawFeeds": convert(inventory.get("rawFeeds", [])),
+        "binanceKlines": convert(inventory.get("binanceKlines", [])),
+        "csvKlines": convert(inventory.get("csvKlines", [])),
+    }
 
 
 def _guess_report_kind(path: Path) -> str:

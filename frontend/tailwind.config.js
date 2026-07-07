@@ -3,8 +3,8 @@ export default {
   theme: {
     extend: {
       fontFamily: {
-        sans: ['Inter', 'Segoe UI', 'Arial', 'sans-serif'],
-        mono: ['JetBrains Mono', 'Cascadia Code', 'Consolas', 'monospace'],
+        sans: ['BinanceNova', 'Arial', 'Helvetica Neue', 'sans-serif'],
+        mono: ['BinanceNova', 'Arial', 'Helvetica Neue', 'sans-serif'],
       },
       colors: {
         ink: {

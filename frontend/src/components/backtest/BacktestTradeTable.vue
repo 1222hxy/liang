@@ -11,10 +11,11 @@ const controls = reactive({
   search: '',
   direction: 'all',
   exitReason: 'all',
+  result: 'all',
   sortBy: 'exitTime',
   sortDirection: 'desc',
   page: 1,
-  pageSize: 8,
+  pageSize: 12,
 })
 
 watch(
@@ -33,6 +34,8 @@ const filteredTrades = computed(() =>
   props.trades.filter((trade) => {
     if (controls.direction !== 'all' && trade.direction !== controls.direction) return false
     if (controls.exitReason !== 'all' && trade.exitReason !== controls.exitReason) return false
+    if (controls.result === 'win' && Number(trade.netPnl ?? trade.pnl) < 0) return false
+    if (controls.result === 'loss' && Number(trade.netPnl ?? trade.pnl) >= 0) return false
     if (!controls.search) return true
     const search = controls.search.toLowerCase()
     return [
@@ -42,6 +45,8 @@ const filteredTrades = computed(() =>
       trade.entryReason,
       displayReason(trade.entryReason),
       trade.direction,
+      trade.symbol,
+      trade.side,
       displayDirection(trade.direction),
     ]
       .join(' ')
@@ -81,6 +86,52 @@ function toggleTrade(tradeId) {
   expandedTradeId.value = expandedTradeId.value === tradeId ? '' : tradeId
 }
 
+function exportFilteredCsv() {
+  const headers = [
+    ['time', '成交时间'],
+    ['symbol', '交易对'],
+    ['side', '方向'],
+    ['orderType', '订单类型'],
+    ['signalPrice', '信号价格'],
+    ['expectedFillPrice', '预期成交价'],
+    ['actualFillPrice', '实际成交价'],
+    ['quantity', '数量'],
+    ['rawNotional', '成交金额'],
+    ['fee', '手续费'],
+    ['slippageCost', '滑点成本'],
+    ['precisionLoss', '精度损耗'],
+    ['grossPnl', '扣成本前盈亏'],
+    ['netPnl', '扣成本后盈亏'],
+    ['balanceAfter', '持仓后余额'],
+    ['positionAfter', '持仓后数量'],
+    ['exitReason', '离场原因'],
+  ]
+  const rows = [
+    headers.map((item) => item[1]),
+    ...sortedTrades.value.map((trade) => headers.map(([key]) => csvValue(trade[key]))),
+  ]
+  const blob = new Blob([rows.map((row) => row.map(csvEscape).join(',')).join('\n')], { type: 'text/csv;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = 'backtest-trades-filtered.csv'
+  document.body.appendChild(link)
+  link.click()
+  link.remove()
+  URL.revokeObjectURL(url)
+}
+
+function csvValue(value) {
+  if (value === null || value === undefined) return ''
+  return value
+}
+
+function csvEscape(value) {
+  const text = String(value ?? '')
+  if (/[",\n]/.test(text)) return `"${text.replace(/"/g, '""')}"`
+  return text
+}
+
 function formatNumber(value, digits = 2) {
   const number = Number(value)
   if (!Number.isFinite(number)) return '--'
@@ -91,6 +142,7 @@ function formatNumber(value, digits = 2) {
 }
 
 function formatDateTime(value) {
+  if (!value) return '--'
   return new Date(Number(value) * 1000).toISOString().replace('T', ' ').slice(0, 16)
 }
 </script>
@@ -112,6 +164,12 @@ function formatDateTime(value) {
           <option value="all">全部离场原因</option>
           <option v-for="item in exitReasons" :key="item" :value="item">{{ displayReason(item) }}</option>
         </select>
+        <select v-model="controls.result" class="trade-table__input">
+          <option value="all">全部盈亏</option>
+          <option value="win">只看盈利</option>
+          <option value="loss">只看亏损</option>
+        </select>
+        <button class="trade-table__export" @click="exportFilteredCsv">导出 CSV</button>
       </div>
     </div>
 
@@ -119,45 +177,61 @@ function formatDateTime(value) {
       <table>
         <thead>
           <tr>
-            <th @click="setSort('entryTime')">入场时间</th>
-            <th @click="setSort('exitTime')">离场时间</th>
+            <th @click="setSort('time')">成交时间</th>
+            <th>交易对</th>
             <th>方向</th>
-            <th @click="setSort('entryPrice')">入场价</th>
-            <th @click="setSort('exitPrice')">离场价</th>
+            <th>订单类型</th>
+            <th @click="setSort('signalPrice')">信号价格</th>
+            <th @click="setSort('expectedFillPrice')">预期成交价</th>
+            <th @click="setSort('actualFillPrice')">实际成交价</th>
             <th @click="setSort('quantity')">数量</th>
-            <th @click="setSort('fees')">手续费</th>
-            <th @click="setSort('slippage')">滑点</th>
-            <th @click="setSort('pnl')">盈亏</th>
-            <th @click="setSort('holdingMinutes')">持仓</th>
+            <th @click="setSort('rawNotional')">成交金额</th>
+            <th @click="setSort('fee')">手续费</th>
+            <th @click="setSort('slippageCost')">滑点成本</th>
+            <th @click="setSort('precisionLoss')">精度损耗</th>
+            <th @click="setSort('grossPnl')">扣成本前盈亏</th>
+            <th @click="setSort('netPnl')">扣成本后盈亏</th>
+            <th @click="setSort('balanceAfter')">持仓后余额</th>
+            <th @click="setSort('positionAfter')">持仓后数量</th>
             <th>离场原因</th>
           </tr>
         </thead>
         <tbody>
           <template v-for="trade in pagedTrades" :key="trade.tradeId">
             <tr class="trade-row" @click="toggleTrade(trade.tradeId)">
-              <td>{{ formatDateTime(trade.entryTime) }}</td>
-              <td>{{ formatDateTime(trade.exitTime) }}</td>
-              <td>{{ displayDirection(trade.direction) }}</td>
-              <td class="font-mono">{{ formatNumber(trade.entryPrice, 2) }}</td>
-              <td class="font-mono">{{ formatNumber(trade.exitPrice, 2) }}</td>
+              <td>{{ formatDateTime(trade.time || trade.exitTime) }}</td>
+              <td class="font-mono">{{ trade.symbol || '--' }}</td>
+              <td>{{ displayDirection(String(trade.side || trade.direction || '').toUpperCase()) }}</td>
+              <td>{{ trade.orderType || 'market' }}</td>
+              <td class="font-mono">{{ formatNumber(trade.signalPrice, 2) }}</td>
+              <td class="font-mono">{{ formatNumber(trade.expectedFillPrice, 2) }}</td>
+              <td class="font-mono">{{ formatNumber(trade.actualFillPrice, 2) }}</td>
               <td class="font-mono">{{ formatNumber(trade.quantity, 6) }}</td>
-              <td class="font-mono">{{ formatNumber(trade.fees, 4) }}</td>
-              <td class="font-mono">{{ formatNumber(trade.slippage, 4) }}</td>
-              <td class="font-mono" :class="trade.pnl >= 0 ? 'trade-row__positive' : 'trade-row__negative'">
-                {{ formatNumber(trade.pnl, 2) }}
+              <td class="font-mono">{{ formatNumber(trade.rawNotional, 2) }}</td>
+              <td class="font-mono">{{ formatNumber(trade.fee ?? trade.fees, 6) }}</td>
+              <td class="font-mono">{{ formatNumber(trade.slippageCost ?? trade.slippage, 6) }}</td>
+              <td class="font-mono">{{ formatNumber(trade.precisionLoss, 6) }}</td>
+              <td class="font-mono" :class="trade.grossPnl >= 0 ? 'trade-row__positive' : 'trade-row__negative'">
+                {{ formatNumber(trade.grossPnl, 2) }}
               </td>
-              <td>{{ formatNumber(trade.holdingMinutes, 0) }}m</td>
+              <td class="font-mono" :class="(trade.netPnl ?? trade.pnl) >= 0 ? 'trade-row__positive' : 'trade-row__negative'">
+                {{ formatNumber(trade.netPnl ?? trade.pnl, 2) }}
+              </td>
+              <td class="font-mono">{{ formatNumber(trade.balanceAfter, 2) }}</td>
+              <td class="font-mono">{{ formatNumber(trade.positionAfter, 8) }}</td>
               <td>{{ displayReason(trade.exitReason) }}</td>
             </tr>
             <tr v-if="expandedTradeId === trade.tradeId" class="trade-row trade-row--detail">
-              <td colspan="11">
+              <td colspan="17">
                 <div class="trade-row__detail-grid">
                   <div><span>交易编号</span><strong>{{ trade.tradeId }}</strong></div>
+                  <div><span>入场时间</span><strong>{{ formatDateTime(trade.entryTime) }}</strong></div>
+                  <div><span>离场时间</span><strong>{{ formatDateTime(trade.exitTime) }}</strong></div>
                   <div><span>入场原因</span><strong>{{ displayReason(trade.entryReason) }}</strong></div>
                   <div><span>状态</span><strong>{{ displayStatus(trade.status) }}</strong></div>
                   <div><span>收益率</span><strong>{{ formatNumber(trade.returnPct * 100, 2) }}%</strong></div>
                   <div><span>持有 K 线数</span><strong>{{ trade.barsHeld }}</strong></div>
-                  <div><span>交易后资金</span><strong>{{ formatNumber(trade.netCapitalAfterTrade, 2) }}</strong></div>
+                  <div><span>持仓分钟</span><strong>{{ formatNumber(trade.holdingMinutes, 0) }}m</strong></div>
                 </div>
               </td>
             </tr>
@@ -180,16 +254,16 @@ function formatDateTime(value) {
 <style scoped>
 .trade-table {
   display: grid;
-  gap: 12px;
+  gap: 10px;
   border: 1px solid var(--bt-line, #d7e3dc);
   background: var(--bt-panel, #ffffff);
-  padding: 14px;
+  padding: 12px;
 }
 
 .trade-table__header {
   display: flex;
   justify-content: space-between;
-  gap: 14px;
+  gap: 12px;
   align-items: flex-start;
 }
 
@@ -207,16 +281,27 @@ function formatDateTime(value) {
 
 .trade-table__filters {
   display: flex;
-  gap: 10px;
+  gap: 8px;
   flex-wrap: wrap;
 }
 
 .trade-table__input {
-  height: 38px;
+  height: 34px;
   border: 1px solid var(--bt-line, #d7e3dc);
   background: var(--bt-panel, #ffffff);
   padding: 0 12px;
   color: var(--bt-ink, #0f172a);
+  font-size: 12px;
+}
+
+.trade-table__export {
+  height: 34px;
+  border: 1px solid var(--bt-green-solid, #059669);
+  background: var(--bt-green-soft, #ecfdf5);
+  padding: 0 12px;
+  color: var(--bt-green, #047857);
+  font-size: 12px;
+  font-weight: 700;
 }
 
 .trade-table__body {
@@ -225,14 +310,14 @@ function formatDateTime(value) {
 
 .trade-table table {
   width: 100%;
-  min-width: 1100px;
+  min-width: 1780px;
   border-collapse: collapse;
 }
 
 .trade-table th,
 .trade-table td {
   border-bottom: 1px solid var(--bt-line-soft, #e2e8f0);
-  padding: 10px 8px;
+  padding: 7px 8px;
   text-align: left;
   font-size: 12px;
   color: var(--bt-text, #334155);
@@ -242,6 +327,7 @@ function formatDateTime(value) {
   background: var(--bt-subtle, #f8fafc);
   color: var(--bt-muted, #64748b);
   cursor: pointer;
+  font-weight: 700;
 }
 
 .trade-row {
@@ -267,7 +353,7 @@ function formatDateTime(value) {
 .trade-row__detail-grid {
   display: grid;
   grid-template-columns: repeat(6, minmax(0, 1fr));
-  gap: 10px;
+  gap: 8px;
 }
 
 .trade-row__detail-grid span {
@@ -300,7 +386,7 @@ function formatDateTime(value) {
 }
 
 .trade-table__pager-button {
-  height: 34px;
+  height: 30px;
   border: 1px solid var(--bt-line, #d7e3dc);
   background: var(--bt-panel, #ffffff);
   padding: 0 12px;

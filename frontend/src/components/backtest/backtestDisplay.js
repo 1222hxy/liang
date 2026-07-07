@@ -31,6 +31,8 @@ const sourceModeLabels = {
 const directionLabels = {
   LONG: '做多',
   SHORT: '做空',
+  BUY: '买入',
+  SELL: '卖出',
 }
 
 const reasonLabels = {
@@ -49,6 +51,10 @@ const reasonLabels = {
 const statusLabels = {
   CLOSED: '已平仓',
   OPEN: '持仓中',
+  FILLED: '已成交',
+  PARTIALLY_FILLED: '部分成交',
+  REJECTED: '已拒绝',
+  CANCELLED: '已取消',
 }
 
 export function displayStrategyName(strategy) {

@@ -27,14 +27,18 @@ const cards = computed(() => {
   return [
     { label: '初始资金', value: formatNumber(props.summary.initialCapital, 2) },
     { label: '期末资金', value: formatNumber(props.summary.finalCapital, 2) },
+    { label: '净利润', value: formatNumber(props.summary.netProfit, 2), positive: props.summary.netProfit >= 0 },
     { label: '累计收益率', value: formatPercent(props.summary.totalReturn), positive: props.summary.totalReturn >= 0 },
     { label: '年化收益率', value: formatPercent(props.summary.annualizedReturn), positive: props.summary.annualizedReturn >= 0 },
     { label: '最大回撤', value: formatPercent(props.summary.maxDrawdown), danger: true },
+    { label: '夏普比率', value: formatNumber(props.summary.sharpeRatio, 2) },
     { label: '盈亏比', value: formatNumber(props.summary.profitFactor, 2) },
     { label: '胜率', value: formatPercent(props.summary.winRate) },
     { label: '交易笔数', value: props.summary.tradeCount ?? '--' },
     { label: '手续费', value: formatNumber(props.summary.fees, 2) },
     { label: '滑点成本', value: formatNumber(props.summary.slippage, 2) },
+    { label: '总交易成本', value: formatNumber(props.summary.totalTradingCost, 2), danger: props.summary.totalTradingCost > 0 },
+    { label: '成本/净利润', value: formatPercent(props.summary.costToProfitRatio), danger: props.summary.costToProfitRatio > 0.3 },
   ]
 })
 </script>
@@ -68,7 +72,7 @@ const cards = computed(() => {
 <style scoped>
 .kpi-grid {
   display: grid;
-  gap: 14px;
+  gap: 10px;
 }
 
 .kpi-grid__header {
@@ -81,20 +85,20 @@ const cards = computed(() => {
 .kpi-grid__header h3 {
   margin: 0;
   color: var(--bt-ink, #0f172a);
-  font-size: 18px;
+  font-size: 16px;
 }
 
 .kpi-grid__header p {
   margin: 6px 0 0;
   color: var(--bt-muted, #64748b);
-  font-size: 13px;
-  line-height: 1.5;
+  font-size: 12px;
+  line-height: 1.4;
 }
 
 .kpi-grid__badge {
   border: 1px solid #fcd34d;
   background: var(--bt-amber-soft, #fffbeb);
-  padding: 8px 10px;
+  padding: 6px 8px;
   color: var(--bt-amber, #92400e);
   font-size: 12px;
   font-weight: 700;
@@ -102,29 +106,32 @@ const cards = computed(() => {
 
 .kpi-grid__cards {
   display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
-  gap: 12px;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 8px;
 }
 
 .kpi-card {
   display: grid;
-  gap: 10px;
+  gap: 6px;
   border: 1px solid var(--bt-line, #d7e3dc);
   background: var(--bt-panel, #ffffff);
-  padding: 14px;
+  min-height: 76px;
+  padding: 10px;
+  align-content: center;
 }
 
 .kpi-card span {
   font-size: 11px;
-  font-weight: 700;
+  font-weight: 600;
   color: var(--bt-muted, #64748b);
 }
 
 .kpi-card strong {
   color: var(--bt-ink, #0f172a);
-  font-size: 24px;
+  font-size: 19px;
   font-weight: 700;
-  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-family: BinanceNova, Arial, sans-serif;
+  font-variant-numeric: tabular-nums;
 }
 
 .kpi-card--positive strong {
@@ -137,7 +144,7 @@ const cards = computed(() => {
 
 @media (max-width: 1280px) {
   .kpi-grid__cards {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-columns: repeat(4, minmax(0, 1fr));
   }
 }
 

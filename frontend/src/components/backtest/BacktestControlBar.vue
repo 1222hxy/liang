@@ -193,6 +193,7 @@ const intervals = ['1m', '5m', '15m', '1h', '4h', '1d']
 .backtest-toolbar__field {
   display: grid;
   gap: 6px;
+  align-content: start;
   font-size: 12px;
   color: var(--bt-muted, #64748b);
 }
