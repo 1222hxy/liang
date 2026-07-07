@@ -13,6 +13,9 @@ import (
 //go:embed all:frontend/dist
 var assets embed.FS
 
+//go:embed icon.ico
+var trayIcon []byte
+
 func main() {
 	app, err := NewApp()
 	if err != nil {
@@ -26,6 +29,9 @@ func main() {
 		Height:    760,
 		MinWidth:  920,
 		MinHeight: 620,
+		// Closing the window hides it to the system tray instead of quitting, so
+		// the manager keeps supervising backend/frontend in the background.
+		HideWindowOnClose: true,
 		AssetServer: &assetserver.Options{
 			Assets: assets,
 		},

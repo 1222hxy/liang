@@ -21,7 +21,7 @@ BINANCE_DEMO_API_SECRET=replace-with-binance-demo-api-secret
 
 Use Binance demo credentials only. Do not use live Binance account credentials in this repository.
 
-These names are intentionally not spot-specific. Binance spot and futures demo/testnet workflows can use the same Binance credential pair for the same environment; this app currently only calls Spot demo endpoints.
+These names are intentionally not spot-specific. Binance spot and futures demo/testnet workflows can use the same Binance credential pair for the same environment. The app now calls both Spot demo endpoints (`demo-api.binance.com`) and USD-M Futures demo endpoints (`demo-fapi.binance.com`); the same `BINANCE_DEMO_API_KEY`/`BINANCE_DEMO_API_SECRET` pair works for both.
 
 ## Option 1: Local `.env`
 
@@ -57,6 +57,53 @@ Older `BINANCE_TESTNET_API_KEY` and `BINANCE_TESTNET_API_SECRET` variables are i
 ```powershell
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
+
+## Workbench Manager
+
+`bin\workbench-manager.exe` is a desktop launcher that starts, stops, and
+supervises the backend (`uvicorn`) and frontend (`vite`) processes. Its
+settings live in `config.toml` at the project root; the file is created with
+defaults on first run.
+
+Each of the `[backend]` and `[frontend]` sections accepts:
+
+| Key | Default | Purpose |
+| --- | --- | --- |
+| `enabled` | `true` | Whether the manager controls this service. |
+| `host` / `port` | `127.0.0.1` / `8000`,`7586` | Address the service must open to count as ready. |
+| `kill_on_port_conflict` | `false` | If the port is already open, terminate the owner before starting. When `false`, an open port is treated as an external service and left alone. |
+| `disable_auto_restart` | `false` | Opt out of automatic restart for this service (see below). |
+| `start_timeout_seconds` | `25` | How long to wait for the port to open before failing the start. |
+| `stop_timeout_seconds` | `10` | How long to wait for the process to exit and release the port on stop. |
+| `workdir` | `.` / `frontend` | Working directory, relative to the project root. |
+| `command` / `args` | — | Executable and arguments. `{root}`, `{host}`, `{port}` are substituted. |
+
+**Auto-restart.** By default the manager supervises each service: if a process
+exits unexpectedly after having started successfully, it is relaunched with an
+exponential backoff (1s, 2s, 4s … capped at 30s). After 8 consecutive failures
+the manager gives up and reports a crash loop in the service's last-error field;
+start it again manually to retry. Auto-restart only applies to a process that
+reached its port at least once, so a misconfigured command fails once instead of
+looping. Set `disable_auto_restart = true` under `[backend]` or `[frontend]` to
+turn supervision off for that service.
+
+**System tray.** Closing the window hides it to the system tray rather than
+quitting, so the manager keeps supervising the services in the background. The
+tray icon's menu can reopen the window, start/stop/restart all services, and
+truly quit (which stops the managed services first). Left-clicking the tray icon
+reopens the window.
+
+**Memory.** The Go layer sets a soft heap limit and periodically returns freed
+memory to the OS, so `workbench-manager.exe` itself stays small (tens of MB).
+Note the bulk of memory in a running workbench belongs to the child processes it
+launches — `node` (Vite dev server) and `python` (uvicorn) — and to the WebView2
+runtime that renders this window; those are separate processes and are not
+affected by the Go layer's limits. Minimizing to the tray does **not** free the
+WebView2 memory (the window is only hidden). To reclaim it, quit from the tray.
+
+`workbenchctl.exe` is a terminal (no-WebView) alternative that manages the same
+`config.toml` and shares the same supervision logic; use it when you want the
+smallest possible footprint.
 
 ## Commands
 
