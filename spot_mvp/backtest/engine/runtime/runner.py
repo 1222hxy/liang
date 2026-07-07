@@ -1,0 +1,131 @@
+"""Imperative-runtime bar backtest loop (``ctx.orders.place`` strategies).
+
+A **sibling** of the declarative futures runner (``engine/futures/runner.py``):
+same causal contract (decide on t's close → execute at t+1's open), same reuse of
+``Broker`` / ``FuturesAccount`` / ``metrics`` / ``_finalize`` — so the report
+metrics are computed identically. The difference is *how the strategy speaks*:
+instead of returning a ``TargetPosition``, it calls ``ctx.orders.place(...)`` and
+the ``BacktestOrderGateway`` matches those orders through a real lifecycle state
+machine. The declarative runner is left completely untouched (zero regression).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+from ..broker import Broker
+from ..futures.position import FuturesAccount
+from ..futures.runner import FuturesEngineConfig, FuturesEngineResult, _finalize
+from .context import OrdersFacade, RuntimeContext
+from .orders import BacktestOrderGateway
+from .providers import AccountProvider, DataProvider, PositionProvider
+
+
+@dataclass
+class RuntimeEngineResult:
+    """Futures engine result plus the order-lifecycle audit trail."""
+
+    result: FuturesEngineResult
+    order_events: list[dict[str, Any]]
+
+
+def run_runtime_backtest(bars: list[dict[str, Any]], strategy: Any, config: FuturesEngineConfig,
+                         *, symbol: str = "") -> RuntimeEngineResult:
+    """Run an imperative ``on_bar(ctx)`` strategy over the bar series.
+
+    ``strategy`` must expose ``prepare(bars)`` and ``on_bar(ctx)`` (see
+    ``strategies_runtime.py``). ``params`` is read for the strategy's own config.
+    """
+    if len(bars) < 2:
+        raise ValueError("Need at least 2 bars to run the engine.")
+    strategy.prepare(bars)
+
+    broker = Broker(config.rules, config.cost)
+    account = FuturesAccount(
+        initial_capital=config.initial_capital,
+        leverage=config.leverage,
+        margin_mode=config.margin_mode,
+        max_position_fraction=config.max_position_fraction,
+        max_total_exposure=config.max_total_exposure,
+    )
+    gateway = BacktestOrderGateway(symbol, account, config.leverage)
+    data = DataProvider(bars, symbol, "usdm_futures")
+    account_prov = AccountProvider(account, config.cost)
+    pos_prov = PositionProvider(account, symbol)
+    orders_facade = OrdersFacade(gateway)
+    ctx = RuntimeContext(
+        data=data, account=account_prov, positions=pos_prov, orders=orders_facade,
+        symbol=symbol, instrument_type="usdm_futures", params=getattr(strategy, "params", {}) or {},
+    )
+
+    equity_series: list[dict[str, Any]] = []
+    drawdown_series: list[dict[str, Any]] = []
+    exposure_series: list[dict[str, Any]] = []
+    leverage_series: list[dict[str, Any]] = []
+    peak_equity = config.initial_capital
+
+    for index, bar in enumerate(bars):
+        close = float(bar["close"])
+        volume = float(bar.get("volume", 0.0))
+        time = int(bar["time"])
+
+        # 1) Match orders queued on the PREVIOUS close, at THIS bar's open/range.
+        gateway.match(bar, broker, index)
+
+        # 2) Time-based exit (engine-initiated, before the strategy speaks).
+        if account.position is not None and config.max_hold_bars is not None:
+            if index - account.position.entry_index >= config.max_hold_bars:
+                gateway.force_close(bar, broker, close, "time-exit", volume, index)
+
+        # 3) Advance the read-only context to this close (mark price = close).
+        data._advance(index, close, 0.0)
+        account_prov._advance(close, gateway.reserved_margin())
+        pos_prov._advance(close, time)
+        orders_facade._advance(time)
+
+        # 4) Strategy decides on THIS close (orders queued for next open); the
+        #    final bar liquidates so equity reflects a flat book.
+        is_last = index == len(bars) - 1
+        if is_last:
+            gateway.expire_all(now=time)
+            if account.position is not None:
+                gateway.force_close(bar, broker, close, "end-of-range", volume, index)
+        else:
+            strategy.on_bar(ctx)
+
+        # 5) Mark-to-market on this close.
+        equity = account.equity(close)
+        peak_equity = max(peak_equity, equity)
+        equity_series.append({"time": time, "value": round(equity, 6)})
+        drawdown_series.append({
+            "time": time,
+            "value": round(0.0 if peak_equity == 0 else equity / peak_equity - 1, 6),
+            "amount": round(equity - peak_equity, 6),
+        })
+        exposure_series.append({"time": time, "value": round(account.exposure(close), 6)})
+        leverage_series.append({"time": time, "value": round(account.leverage_used(close), 6)})
+
+    indicator_accum = _build_indicator_series(strategy, bars)
+    result = _finalize(account, config, equity_series, drawdown_series, exposure_series,
+                       leverage_series, gateway.markers, gateway.order_records, indicator_accum)
+    return RuntimeEngineResult(
+        result=result,
+        order_events=[event.to_dict() for event in gateway.events],
+    )
+
+
+def _build_indicator_series(strategy: Any, bars: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    """Adapt ``strategy.indicator_series()`` (bar-aligned) to report points."""
+    series = getattr(strategy, "indicator_series", None)
+    if series is None:
+        return {}
+    accum: dict[str, list[dict[str, Any]]] = {}
+    for name, values in series().items():
+        points: list[dict[str, Any]] = []
+        for bar, value in zip(bars, values):
+            if value is not None:
+                points.append({"time": int(bar["time"]), "value": round(float(value), 8)})
+        if points:
+            accum[name] = points
+    return accum

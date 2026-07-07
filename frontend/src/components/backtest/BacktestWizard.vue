@@ -183,7 +183,7 @@ function runBacktest() {
         <h4>策略</h4>
         <div class="wizard__cards">
           <button
-            v-for="item in [{ value: 'trend-follow', label: '趋势跟随' }, { value: 'mean-reversion', label: '均值回归' }, { value: 'breakout-swing', label: '突破波段' }]"
+            v-for="item in [{ value: 'trend-follow', label: '趋势跟随' }, { value: 'mean-reversion', label: '均值回归' }, { value: 'breakout-swing', label: '突破波段' }, { value: 'macd-momentum', label: 'MACD 动量' }]"
             :key="item.value"
             class="wizard__card"
             :class="selectedStrategy === item.value ? 'wizard__card--active' : ''"

@@ -6,6 +6,7 @@ import io
 import json
 import math
 import re
+import uuid
 from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
@@ -26,18 +27,24 @@ STRATEGY_PRESETS: list[dict[str, Any]] = [
     {
         "id": "trend-follow",
         "name": "Trend Follow",
-        "description": "Long-only trend sample driven by moving-average expansion.",
+        "description": "EMA crossover confirmed by ADX trend strength, ATR stop and trailing exit.",
         "parameterSetId": "balanced",
         "parameterLabel": "Balanced",
         "parameters": {
-            "lookbackFast": 6,
-            "lookbackSlow": 18,
-            "entryThreshold": 0.0035,
-            "takeProfit": 0.032,
-            "stopLoss": 0.014,
-            "maxHoldBars": 26,
+            "emaFast": 12,
+            "emaSlow": 26,
+            "adxPeriod": 14,
+            "adxThreshold": 20.0,
+            "atrPeriod": 14,
+            "atrStopMult": 2.4,
+            "entryBufferPct": 0.0008,
+            "trailPct": 0.05,
+            "takeProfit": 0.12,
             "capitalFraction": 0.30,
-            "feeRate": 0.0007,
+            "maxTotalExposure": 0.60,
+            "makerFee": 0.001,
+            "takerFee": 0.001,
+            "slippageModel": "percent",
             "slippageRate": 0.0006,
         },
         "behavior": "trend",
@@ -45,18 +52,23 @@ STRATEGY_PRESETS: list[dict[str, Any]] = [
     {
         "id": "mean-reversion",
         "name": "Mean Reversion",
-        "description": "Long-only pullback sample using short-term oversold re-entry.",
+        "description": "Buys RSI oversold below the lower Bollinger band, exits at the middle band.",
         "parameterSetId": "tight",
         "parameterLabel": "Tight",
         "parameters": {
-            "lookbackFast": 5,
-            "lookbackSlow": 16,
-            "entryThreshold": -0.0055,
-            "takeProfit": 0.016,
-            "stopLoss": 0.010,
-            "maxHoldBars": 12,
+            "rsiPeriod": 14,
+            "rsiOversold": 30.0,
+            "rsiExit": 55.0,
+            "bbPeriod": 20,
+            "bbStd": 2.0,
+            "atrPeriod": 14,
+            "atrStopMult": 1.8,
             "capitalFraction": 0.22,
-            "feeRate": 0.0007,
+            "maxTotalExposure": 0.44,
+            "maxHoldBars": 24,
+            "makerFee": 0.001,
+            "takerFee": 0.001,
+            "slippageModel": "percent",
             "slippageRate": 0.0005,
         },
         "behavior": "mean_reversion",
@@ -64,21 +76,115 @@ STRATEGY_PRESETS: list[dict[str, Any]] = [
     {
         "id": "breakout-swing",
         "name": "Breakout Swing",
-        "description": "Long-only breakout sample using recent range highs and wider holding windows.",
+        "description": "Enters on Donchian channel breakouts and rides them with an ATR trailing stop.",
         "parameterSetId": "wide",
         "parameterLabel": "Wide",
         "parameters": {
-            "lookbackFast": 8,
-            "lookbackSlow": 24,
-            "entryThreshold": 0.0045,
-            "takeProfit": 0.045,
-            "stopLoss": 0.018,
-            "maxHoldBars": 36,
+            "donchianLen": 20,
+            "atrPeriod": 14,
+            "atrStopMult": 2.8,
+            "trailPct": 0.06,
+            "takeProfit": 0.18,
             "capitalFraction": 0.34,
-            "feeRate": 0.0008,
+            "maxTotalExposure": 0.68,
+            "makerFee": 0.001,
+            "takerFee": 0.001,
+            "slippageModel": "percent",
             "slippageRate": 0.0008,
         },
         "behavior": "breakout",
+    },
+    {
+        "id": "macd-momentum",
+        "name": "MACD Momentum",
+        "description": "Enters on a bullish MACD signal-line crossover, exits when momentum turns down.",
+        "parameterSetId": "balanced",
+        "parameterLabel": "Balanced",
+        "parameters": {
+            "macdFast": 12,
+            "macdSlow": 26,
+            "macdSignal": 9,
+            "atrPeriod": 14,
+            "atrStopMult": 2.2,
+            "takeProfit": 0.10,
+            "capitalFraction": 0.28,
+            "maxTotalExposure": 0.56,
+            "makerFee": 0.001,
+            "takerFee": 0.001,
+            "slippageModel": "percent",
+            "slippageRate": 0.0006,
+        },
+        "behavior": "momentum",
+    },
+    {
+        "id": "futures-ma-cross",
+        "name": "Futures MA Cross",
+        "description": "Goes long on a bullish EMA cross and short on a bearish cross; leverage-aware.",
+        "parameterSetId": "balanced",
+        "parameterLabel": "Balanced",
+        "market": "futures",
+        "parameters": {
+            "market": "futures",
+            "leverage": 3.0,
+            "marginMode": "isolated",
+            "emaFast": 12,
+            "emaSlow": 26,
+            "capitalFraction": 0.50,
+            "maxTotalExposure": 1.0,
+            "stopPct": 0.03,
+            "makerFee": 0.0002,
+            "takerFee": 0.0004,
+            "slippageModel": "percent",
+            "slippageRate": 0.0005,
+        },
+        "behavior": "trend",
+    },
+    {
+        "id": "futures-breakout-ls",
+        "name": "Futures Breakout L/S",
+        "description": "Long on an upside Donchian breakout, short on a downside breakdown; flat inside the channel.",
+        "parameterSetId": "wide",
+        "parameterLabel": "Wide",
+        "market": "futures",
+        "parameters": {
+            "market": "futures",
+            "leverage": 2.0,
+            "marginMode": "isolated",
+            "donchianLen": 20,
+            "capitalFraction": 0.40,
+            "maxTotalExposure": 1.0,
+            "stopPct": 0.04,
+            "trailPct": 0.06,
+            "makerFee": 0.0002,
+            "takerFee": 0.0004,
+            "slippageModel": "percent",
+            "slippageRate": 0.0008,
+        },
+        "behavior": "breakout",
+    },
+    {
+        "id": "runtime-ema-cross",
+        "name": "Runtime EMA Cross (ctx.orders)",
+        "description": "Imperative ctx.orders demo: long/short EMA cross sized from ctx.account, market fills.",
+        "parameterSetId": "balanced",
+        "parameterLabel": "Balanced",
+        "market": "futures",
+        "interface": "runtime",
+        "parameters": {
+            "market": "futures",
+            "interface": "runtime",
+            "leverage": 3.0,
+            "marginMode": "isolated",
+            "emaFast": 12,
+            "emaSlow": 26,
+            "capitalFraction": 0.50,
+            "maxTotalExposure": 1.0,
+            "makerFee": 0.0002,
+            "takerFee": 0.0004,
+            "slippageModel": "percent",
+            "slippageRate": 0.0005,
+        },
+        "behavior": "trend",
     },
 ]
 
@@ -95,7 +201,7 @@ def generate_analysis_bundle(
     use_binance_data: bool = True,
     strategies: list[str] | None = None,
 ) -> dict[str, Any]:
-    bars, data_files, mode = load_price_bars(
+    bars, data_files, mode, fallback_reason = load_price_bars(
         symbol=symbol,
         interval=interval,
         start_date=start_date,
@@ -115,8 +221,9 @@ def generate_analysis_bundle(
             initial_capital=initial_capital,
             data_files=data_files,
             source_mode=mode,
+            fallback_reason=fallback_reason,
         )
-        path = reports_root / report_filename(report)
+        path = reports_root / report_filename(report, unique_suffix=uuid.uuid4().hex[:8])
         path.write_text(json.dumps(report, indent=2, ensure_ascii=True), encoding="utf-8")
         created.append(report_index_item(path, report))
     return {
@@ -125,6 +232,7 @@ def generate_analysis_bundle(
         "symbol": symbol,
         "interval": interval,
         "timeRange": {"start": start_date, "end": end_date},
+        "fallbackReason": fallback_reason,
     }
 
 
@@ -705,7 +813,7 @@ def generate_hft_backtest_analysis(
         },
     )
     reports_root.mkdir(parents=True, exist_ok=True)
-    report_path = reports_root / report_filename(report)
+    report_path = reports_root / report_filename(report, unique_suffix=uuid.uuid4().hex[:8])
     report_path.write_text(json.dumps(report, indent=2, ensure_ascii=True), encoding="utf-8")
     return report_index_item(report_path, report)
 
@@ -887,12 +995,13 @@ def build_analysis_report(
     initial_capital: float,
     data_files: list[str],
     source_mode: str,
+    fallback_reason: str | None = None,
 ) -> dict[str, Any]:
     if len(bars) < 12:
         raise ValueError("Need at least 12 price bars to build a backtest analysis report.")
     simulation = simulate_strategy(
         bars=bars,
-        strategy=strategy,
+        strategy={**strategy, "_interval": interval, "_symbol": symbol},
         initial_capital=initial_capital,
     )
     first = bars[0]["time"]
@@ -907,6 +1016,11 @@ def build_analysis_report(
         total_fees=simulation["totalFees"],
         total_slippage=simulation["totalSlippage"],
     )
+    # Fold in the engine's advanced metrics (Sharpe/Sortino/Calmar, exposure,
+    # turnover, streaks, R-multiple, drawdown duration). These override the
+    # cheaper approximations where they overlap.
+    summary.update(simulation.get("metrics", {}))
+    summary["precisionLoss"] = simulation.get("totalPrecisionLoss", 0.0)
     snapshot = build_config_snapshot(
         report_id=report_id,
         created_at=now,
@@ -937,8 +1051,12 @@ def build_analysis_report(
         interval=interval,
         summary=summary,
         snapshot=snapshot,
+        fallback_reason=fallback_reason,
     )
-    return {
+    notes = list(ANALYSIS_NOTES)
+    if fallback_reason:
+        notes.append(f"Fell back to synthetic mock data: {fallback_reason}")
+    report = {
         "reportId": report_id,
         "reportVersion": REPORT_VERSION,
         "generatedAt": now,
@@ -952,7 +1070,7 @@ def build_analysis_report(
                 "label": f"{iso_date(first)} to {iso_date(last)}",
             },
             "dataFiles": data_files,
-            "notes": ANALYSIS_NOTES,
+            "notes": notes,
         },
         "strategy": {
             "id": strategy["id"],
@@ -980,6 +1098,8 @@ def build_analysis_report(
                 initial_capital=initial_capital,
             ),
             "drawdown": simulation["drawdownSeries"],
+            "exposure": simulation.get("exposureSeries", []),
+            "indicators": simulation.get("indicatorSeries", {}),
             "monthlyReturns": build_monthly_return_series(simulation["equitySeries"]),
             "pnlDistribution": [
                 {
@@ -994,17 +1114,89 @@ def build_analysis_report(
         },
         "trades": trades,
         "orders": build_order_records(trades, symbol=symbol),
+        "engineOrders": simulation.get("engineOrders", []),
         "positions": build_position_snapshots(simulation["equitySeries"], trades, initial_capital),
         "costAudit": cost_audit,
         "configSnapshot": snapshot,
         "logs": logs,
         "meta": {
             "mock": source_mode != "binance-download",
-            "engine": "analysis-schema-sample-generator",
+            "engine": "liang-bar-engine-v2",
+            "engineFeatures": [
+                "next-open-execution",
+                "intrabar-stop-take-trail",
+                "tick-lot-min-notional-quantization",
+                "maker-taker-fees",
+                "percent-fixed-volume-slippage",
+                "exposure-and-total-exposure-caps",
+            ],
             "downloadedFrom": "https://data.binance.vision" if source_mode == "binance-download" else "synthetic",
             "tags": [symbol, interval, strategy["id"], strategy["parameterSetId"]],
         },
     }
+
+    # Futures reports carry additive-only extra fields; spot reports are left
+    # byte-identical (design doc §5, §8.2 zero-regression rule).
+    if strategy.get("market") == "futures":
+        _augment_futures_report(report, strategy=strategy, simulation=simulation,
+                                symbol=symbol, interval=interval)
+    return report
+
+
+def _augment_futures_report(
+    report: dict[str, Any],
+    *,
+    strategy: dict[str, Any],
+    simulation: dict[str, Any],
+    symbol: str,
+    interval: str,
+) -> None:
+    """Fold futures-only fields into an already-built report (in place)."""
+    futures_summary = simulation.get("futuresSummary", {})
+    report["strategy"]["market"] = "futures"
+    report["strategy"]["leverage"] = futures_summary.get("leverage", strategy["parameters"].get("leverage", 1.0))
+    report["strategy"]["marginMode"] = futures_summary.get("marginMode", strategy["parameters"].get("marginMode", "isolated"))
+    report["summary"].update({
+        "longTrades": futures_summary.get("longTrades", 0),
+        "shortTrades": futures_summary.get("shortTrades", 0),
+        "totalFunding": futures_summary.get("totalFunding", 0.0),
+        "liquidationCount": futures_summary.get("liquidationCount", 0),
+        "maxLeverageUsed": futures_summary.get("maxLeverageUsed", 0.0),
+    })
+    report["series"]["leverage"] = simulation.get("leverageSeries", [])
+    report["configSnapshot"]["dataset"]["marketType"] = "futures"
+    report["configSnapshot"].setdefault("futures", {
+        "leverage": report["strategy"]["leverage"],
+        "marginMode": report["strategy"]["marginMode"],
+        "fundingModelled": False,
+        "liquidationModelled": False,
+    })
+    report["costAudit"]["totalFunding"] = futures_summary.get("totalFunding", 0.0)
+    report["costAudit"]["totalLiquidationFees"] = 0.0
+    report["meta"]["engine"] = "futures-bar-engine"
+    report["meta"]["engineFeatures"] = [
+        "signed-position-long-short",
+        "leverage-isolated-margin",
+        "mark-price-valuation",
+        "next-open-execution",
+        "intrabar-stop-take-trail",
+        "maker-taker-fees",
+    ]
+
+    # The imperative ctx.orders runtime is a sibling engine: same additive
+    # futures fields, plus its own tag and the order-lifecycle audit trail.
+    if simulation.get("_engineTag") == "futures-runtime-engine":
+        report["meta"]["engine"] = "futures-runtime-engine"
+        report["meta"]["engineFeatures"] = [
+            "signed-position-long-short",
+            "leverage-isolated-margin",
+            "mark-price-valuation",
+            "next-open-execution",
+            "imperative-ctx-orders",
+            "order-lifecycle-state-machine",
+            "maker-taker-fees",
+        ]
+        report["orderLifecycle"] = simulation.get("orderLifecycle", [])
 
 
 def build_analysis_report_from_hft_records(
@@ -1265,7 +1457,9 @@ def build_cost_audit(summary: dict[str, Any]) -> dict[str, Any]:
         "afterFeesReturn": percent_return(initial, initial + after_fees_profit),
         "afterFeesAndSlippageReturn": percent_return(initial, initial + net_profit),
         "netReturn": percent_return(initial, initial + net_profit),
-        "warnings": cost_warnings(total_cost=total_cost, net_profit=net_profit),
+        "warnings": cost_warnings(
+            total_cost=total_cost, net_profit=net_profit, trade_count=int(summary.get("tradeCount") or 0)
+        ),
         "feeSensitivity": sensitivity_rows(summary, "fees"),
         "slippageSensitivity": sensitivity_rows(summary, "slippage"),
     }
@@ -1280,9 +1474,10 @@ def build_report_logs(
     interval: str,
     summary: dict[str, Any],
     snapshot: dict[str, Any],
+    fallback_reason: str | None = None,
 ) -> list[dict[str, Any]]:
     base_time = generated_at
-    return [
+    logs = [
         {
             "id": f"{report_id}-log-1",
             "time": iso_timestamp(base_time),
@@ -1315,6 +1510,18 @@ def build_report_logs(
             "context": {"tradeCount": summary.get("tradeCount"), "netProfit": summary.get("netProfit")},
         },
     ]
+    if fallback_reason:
+        logs.insert(
+            1,
+            {
+                "id": f"{report_id}-log-fallback",
+                "time": iso_timestamp(base_time),
+                "level": "warning",
+                "message": f"回退到模拟数据: {fallback_reason}",
+                "context": {"sourceMode": source_mode, "fallbackReason": fallback_reason},
+            },
+        )
+    return logs
 
 
 def enrich_trade_records(trades: list[dict[str, Any]], *, symbol: str) -> list[dict[str, Any]]:
@@ -1501,7 +1708,9 @@ def sensitivity_rows(summary: dict[str, Any], cost_key: str) -> list[dict[str, A
     return rows
 
 
-def cost_warnings(*, total_cost: float, net_profit: float) -> list[str]:
+def cost_warnings(*, total_cost: float, net_profit: float, trade_count: int = 0) -> list[str]:
+    if trade_count == 0:
+        return ["当前参数下策略未产生任何真实信号，报告仅反映无操作的空仓结果，不代表策略有效或无效。"]
     if total_cost <= 0:
         return ["未检测到交易成本，报告只能用于策略逻辑验证。"]
     if net_profit <= 0 and total_cost > 0:
@@ -1522,175 +1731,205 @@ def simulate_strategy(
     strategy: dict[str, Any],
     initial_capital: float,
 ) -> dict[str, Any]:
-    params = strategy["parameters"]
-    behavior = strategy["behavior"]
-    cash = float(initial_capital)
-    trades: list[dict[str, Any]] = []
-    markers: list[dict[str, Any]] = []
-    equity_series: list[dict[str, Any]] = []
-    drawdown_series: list[dict[str, Any]] = []
-    open_trade: dict[str, Any] | None = None
-    total_fees = 0.0
-    total_slippage = 0.0
-    peak_equity = initial_capital
+    """Run the professional bar engine and adapt its result to the report shape.
 
-    closes = [bar["close"] for bar in bars]
-    highs = [bar["high"] for bar in bars]
-    lookback_slow = int(params["lookbackSlow"])
-    lookback_fast = int(params["lookbackFast"])
+    This is a thin adapter over ``backtest.engine``: it maps a strategy preset
+    to an engine strategy + config, runs the causal (next-open-fill, intrabar
+    stop) loop, and returns both the legacy keys the report builder expects and
+    new keys (exposure, indicators, orders, metrics, precision loss).
+    """
+    from .engine import EngineConfig, run_backtest
+    from .engine.broker import CostModel, ExchangeRules
+    from .engine.strategy import create_strategy
 
-    for index, bar in enumerate(bars):
-        price = float(bar["close"])
-        fast_ma = moving_average(closes, index, lookback_fast)
-        slow_ma = moving_average(closes, index, lookback_slow)
-        momentum = 0.0 if slow_ma == 0 else (fast_ma - slow_ma) / slow_ma
-        range_high = max(highs[max(0, index - lookback_slow) : index + 1])
-        drawdown_window_low = min(closes[max(0, index - lookback_fast) : index + 1])
-
-        if open_trade is None and index >= lookback_slow:
-            should_enter = False
-            entry_reason = "signal"
-            if behavior == "trend":
-                should_enter = momentum >= params["entryThreshold"]
-                entry_reason = "trend-expansion"
-            elif behavior == "mean_reversion":
-                should_enter = momentum <= params["entryThreshold"] and price <= drawdown_window_low * 1.002
-                entry_reason = "pullback-reentry"
-            elif behavior == "breakout":
-                should_enter = price >= range_high * (1 - params["entryThreshold"] / 3)
-                entry_reason = "range-breakout"
-
-            scheduled_entry = index % max(int(params["maxHoldBars"]), lookback_fast + 4) == max(2, lookback_fast // 2)
-            if not should_enter and scheduled_entry:
-                should_enter = True
-                entry_reason = "scheduled-sample"
-
-            if should_enter and cash > initial_capital * 0.05:
-                entry_result = open_position(
-                    cash=cash,
-                    bar=bar,
-                    capital_fraction=params["capitalFraction"],
-                    fee_rate=params["feeRate"],
-                    slippage_rate=params["slippageRate"],
-                )
-                if entry_result is not None:
-                    open_trade = {
-                        "tradeId": f"T{len(trades) + 1:03d}",
-                        "direction": "LONG",
-                        "entryIndex": index,
-                        "entryTime": bar["time"],
-                        "entryPrice": entry_result["entryPrice"],
-                        "entryRawPrice": price,
-                        "quantity": entry_result["quantity"],
-                        "entryFees": entry_result["fees"],
-                        "entrySlippage": entry_result["slippage"],
-                        "entryReason": entry_reason,
-                    }
-                    cash = entry_result["cashAfter"]
-                    total_fees += entry_result["fees"]
-                    total_slippage += entry_result["slippage"]
-                    markers.append(
-                        {
-                            "time": bar["time"],
-                            "price": entry_result["entryPrice"],
-                            "label": f"B{len(trades) + 1}",
-                            "action": "entry",
-                            "side": "BUY",
-                        }
-                    )
-
-        if open_trade is not None:
-            bars_held = index - open_trade["entryIndex"]
-            gross_return = price / open_trade["entryPrice"] - 1
-            exit_reason = None
-            if gross_return >= params["takeProfit"]:
-                exit_reason = "take-profit"
-            elif gross_return <= -params["stopLoss"]:
-                exit_reason = "stop-loss"
-            elif bars_held >= params["maxHoldBars"]:
-                exit_reason = "time-exit"
-            elif behavior == "trend" and momentum < 0:
-                exit_reason = "signal-fade"
-            elif behavior == "mean_reversion" and momentum >= 0:
-                exit_reason = "mean-recovered"
-            elif behavior == "breakout" and price < slow_ma:
-                exit_reason = "breakout-failed"
-            elif index == len(bars) - 1:
-                exit_reason = "end-of-range"
-
-            if exit_reason is not None:
-                close_result = close_position(
-                    cash=cash,
-                    bar=bar,
-                    quantity=open_trade["quantity"],
-                    fee_rate=params["feeRate"],
-                    slippage_rate=params["slippageRate"],
-                )
-                total_fees += close_result["fees"]
-                total_slippage += close_result["slippage"]
-                cash = close_result["cashAfter"]
-                pnl = cash - initial_capital - sum(item["pnl"] for item in trades)
-                entry_cash_out = (
-                    open_trade["quantity"] * open_trade["entryPrice"]
-                    + open_trade["entryFees"]
-                )
-                exit_cash_in = close_result["proceeds"] - close_result["fees"]
-                trade_pnl = exit_cash_in - entry_cash_out
-                trade = {
-                    "tradeId": open_trade["tradeId"],
-                    "entryTime": open_trade["entryTime"],
-                    "exitTime": bar["time"],
-                    "direction": open_trade["direction"],
-                    "entryPrice": round(open_trade["entryPrice"], 6),
-                    "exitPrice": round(close_result["exitPrice"], 6),
-                    "quantity": round(open_trade["quantity"], 8),
-                    "fees": round(open_trade["entryFees"] + close_result["fees"], 6),
-                    "slippage": round(open_trade["entrySlippage"] + close_result["slippage"], 6),
-                    "pnl": round(trade_pnl, 6),
-                    "returnPct": round(trade_pnl / max(entry_cash_out, 1e-9), 6),
-                    "holdingMinutes": round((bar["time"] - open_trade["entryTime"]) / 60, 2),
-                    "exitReason": exit_reason,
-                    "entryReason": open_trade["entryReason"],
-                    "barsHeld": bars_held,
-                    "status": "WIN" if trade_pnl >= 0 else "LOSS",
-                    "maePct": round(min(gross_return, 0.0), 6),
-                    "mfePct": round(max(gross_return, 0.0), 6),
-                    "netCapitalAfterTrade": round(cash, 6),
-                }
-                trades.append(trade)
-                markers.append(
-                    {
-                        "time": bar["time"],
-                        "price": close_result["exitPrice"],
-                        "label": f"S{len(trades)}",
-                        "action": "exit",
-                        "side": "SELL",
-                    }
-                )
-                open_trade = None
-
-        position_value = 0.0
-        if open_trade is not None:
-            position_value = open_trade["quantity"] * price
-        equity = cash + position_value
-        peak_equity = max(peak_equity, equity)
-        equity_series.append({"time": bar["time"], "value": round(equity, 6)})
-        drawdown_series.append(
-            {
-                "time": bar["time"],
-                "value": round(0.0 if peak_equity == 0 else equity / peak_equity - 1, 6),
-                "amount": round(equity - peak_equity, 6),
-            }
+    interface = strategy.get("interface") or strategy.get("parameters", {}).get("interface")
+    if interface == "runtime":
+        return _simulate_runtime_strategy(
+            bars=bars, strategy=strategy, initial_capital=initial_capital
         )
 
+    market = strategy.get("market") or strategy.get("parameters", {}).get("market") or "spot"
+    if market == "futures":
+        return _simulate_futures_strategy(
+            bars=bars, strategy=strategy, initial_capital=initial_capital
+        )
+
+    params = strategy["parameters"]
+    interval = strategy.get("_interval") or bars[0].get("interval") or "1h"
+    engine_strategy = create_strategy(strategy["id"], params)
+
+    rules = ExchangeRules(
+        tick_size=float(params.get("tickSize", 0.01)),
+        step_size=float(params.get("stepSize", 0.00001)),
+        min_notional=float(params.get("minNotional", 0.0)),
+    )
+    cost = CostModel(
+        maker_fee=float(params.get("makerFee", params.get("feeRate", 0.001))),
+        taker_fee=float(params.get("takerFee", params.get("feeRate", 0.001))),
+        slippage_model=str(params.get("slippageModel", "percent")),
+        slippage_rate=float(params.get("slippageRate", 0.0005)),
+        volume_impact=float(params.get("volumeImpact", 0.5)),
+    )
+    config = EngineConfig(
+        initial_capital=float(initial_capital),
+        interval_seconds=float(interval_seconds(interval)),
+        rules=rules,
+        cost=cost,
+        max_position_fraction=float(params.get("capitalFraction", 1.0)),
+        max_total_exposure=float(params.get("maxTotalExposure", 1.0)),
+        allow_pyramiding=bool(params.get("allowPyramiding", False)),
+        max_hold_bars=params.get("maxHoldBars"),
+    )
+
+    result = run_backtest(bars, engine_strategy, config)
+
     return {
-        "finalCapital": round(equity_series[-1]["value"], 6),
-        "equitySeries": equity_series,
-        "drawdownSeries": drawdown_series,
-        "markers": markers,
-        "trades": trades,
-        "totalFees": round(total_fees, 6),
-        "totalSlippage": round(total_slippage, 6),
+        "finalCapital": result.final_capital,
+        "equitySeries": result.equity_series,
+        "drawdownSeries": result.drawdown_series,
+        "exposureSeries": result.exposure_series,
+        "markers": result.markers,
+        "trades": result.trades,
+        "engineOrders": result.orders,
+        "indicatorSeries": result.indicator_series,
+        "totalFees": result.total_fees,
+        "totalSlippage": result.total_slippage,
+        "totalPrecisionLoss": result.total_precision_loss,
+        "metrics": result.metrics,
+    }
+
+
+def _simulate_futures_strategy(
+    *,
+    bars: list[dict[str, Any]],
+    strategy: dict[str, Any],
+    initial_capital: float,
+) -> dict[str, Any]:
+    """Run the bar-level futures engine and adapt it to the report shape.
+
+    Same output keys as the spot adapter plus futures-only extras
+    (``leverageSeries``, ``futuresSummary``) that ``build_analysis_report``
+    folds into the report additively.
+    """
+    from .engine.broker import CostModel, ExchangeRules
+    from .engine.futures import FuturesEngineConfig, run_futures_backtest
+    from .engine.strategy import create_strategy
+
+    params = strategy["parameters"]
+    interval = strategy.get("_interval") or bars[0].get("interval") or "1h"
+    engine_strategy = create_strategy(strategy["id"], params)
+
+    rules = ExchangeRules(
+        tick_size=float(params.get("tickSize", 0.01)),
+        step_size=float(params.get("stepSize", 0.00001)),
+        min_notional=float(params.get("minNotional", 0.0)),
+    )
+    cost = CostModel(
+        maker_fee=float(params.get("makerFee", params.get("feeRate", 0.0004))),
+        taker_fee=float(params.get("takerFee", params.get("feeRate", 0.0004))),
+        slippage_model=str(params.get("slippageModel", "percent")),
+        slippage_rate=float(params.get("slippageRate", 0.0005)),
+        volume_impact=float(params.get("volumeImpact", 0.5)),
+    )
+    config = FuturesEngineConfig(
+        initial_capital=float(initial_capital),
+        interval_seconds=float(interval_seconds(interval)),
+        rules=rules,
+        cost=cost,
+        leverage=float(params.get("leverage", 1.0)),
+        margin_mode=str(params.get("marginMode", "isolated")),
+        max_position_fraction=float(params.get("capitalFraction", 1.0)),
+        max_total_exposure=float(params.get("maxTotalExposure", float(params.get("leverage", 1.0)))),
+        max_hold_bars=params.get("maxHoldBars"),
+    )
+
+    result = run_futures_backtest(bars, engine_strategy, config)
+
+    return {
+        "finalCapital": result.final_capital,
+        "equitySeries": result.equity_series,
+        "drawdownSeries": result.drawdown_series,
+        "exposureSeries": result.exposure_series,
+        "leverageSeries": result.leverage_series,
+        "markers": result.markers,
+        "trades": result.trades,
+        "engineOrders": result.orders,
+        "indicatorSeries": result.indicator_series,
+        "totalFees": result.total_fees,
+        "totalSlippage": result.total_slippage,
+        "totalPrecisionLoss": result.total_precision_loss,
+        "metrics": result.metrics,
+        "futuresSummary": result.futures,
+    }
+
+
+def _simulate_runtime_strategy(
+    *,
+    bars: list[dict[str, Any]],
+    strategy: dict[str, Any],
+    initial_capital: float,
+) -> dict[str, Any]:
+    """Run the imperative ctx.orders runtime engine and adapt it to the report.
+
+    Same output keys as the futures adapter (it reuses the futures result shape),
+    plus ``orderLifecycle`` — the full state-machine audit trail. The runtime
+    engine is a sibling of the futures engine; it declares ``market="futures"``
+    so ``_augment_futures_report`` folds in the same additive fields.
+    """
+    from .engine.broker import CostModel, ExchangeRules
+    from .engine.futures import FuturesEngineConfig
+    from .engine.runtime import run_runtime_backtest
+    from .engine.strategy import create_strategy
+
+    params = strategy["parameters"]
+    interval = strategy.get("_interval") or bars[0].get("interval") or "1h"
+    symbol = strategy.get("_symbol") or ""
+    engine_strategy = create_strategy(strategy["id"], params)
+
+    rules = ExchangeRules(
+        tick_size=float(params.get("tickSize", 0.01)),
+        step_size=float(params.get("stepSize", 0.00001)),
+        min_notional=float(params.get("minNotional", 0.0)),
+    )
+    cost = CostModel(
+        maker_fee=float(params.get("makerFee", params.get("feeRate", 0.0002))),
+        taker_fee=float(params.get("takerFee", params.get("feeRate", 0.0004))),
+        slippage_model=str(params.get("slippageModel", "percent")),
+        slippage_rate=float(params.get("slippageRate", 0.0005)),
+        volume_impact=float(params.get("volumeImpact", 0.5)),
+    )
+    config = FuturesEngineConfig(
+        initial_capital=float(initial_capital),
+        interval_seconds=float(interval_seconds(interval)),
+        rules=rules,
+        cost=cost,
+        leverage=float(params.get("leverage", 1.0)),
+        margin_mode=str(params.get("marginMode", "isolated")),
+        max_position_fraction=float(params.get("capitalFraction", 1.0)),
+        max_total_exposure=float(params.get("maxTotalExposure", float(params.get("leverage", 1.0)))),
+        max_hold_bars=params.get("maxHoldBars"),
+    )
+
+    runtime = run_runtime_backtest(bars, engine_strategy, config, symbol=symbol)
+    result = runtime.result
+
+    return {
+        "finalCapital": result.final_capital,
+        "equitySeries": result.equity_series,
+        "drawdownSeries": result.drawdown_series,
+        "exposureSeries": result.exposure_series,
+        "leverageSeries": result.leverage_series,
+        "markers": result.markers,
+        "trades": result.trades,
+        "engineOrders": result.orders,
+        "indicatorSeries": result.indicator_series,
+        "totalFees": result.total_fees,
+        "totalSlippage": result.total_slippage,
+        "totalPrecisionLoss": result.total_precision_loss,
+        "metrics": result.metrics,
+        "futuresSummary": result.futures,
+        "orderLifecycle": runtime.order_events,
+        "_engineTag": "futures-runtime-engine",
     }
 
 
@@ -2086,7 +2325,7 @@ def load_price_bars(
     end_date: str,
     data_root: Path,
     use_binance_data: bool,
-) -> tuple[list[dict[str, Any]], list[str], str]:
+) -> tuple[list[dict[str, Any]], list[str], str, str | None]:
     if use_binance_data:
         try:
             zip_paths = []
@@ -2107,11 +2346,14 @@ def load_price_bars(
             if bars:
                 deduped = {item["time"]: item for item in bars}
                 ordered = [deduped[key] for key in sorted(deduped)]
-                return ordered, [str(path.as_posix()) for path in zip_paths], "binance-download"
-        except Exception:
-            pass
+                return ordered, [str(path.as_posix()) for path in zip_paths], "binance-download", None
+            fallback_reason = "Binance public kline download returned no bars for the requested range."
+        except Exception as exc:
+            fallback_reason = f"Binance public kline download failed: {exc}"
+    else:
+        fallback_reason = None
     bars = build_mock_price_bars(symbol=symbol, interval=interval, start_date=start_date, end_date=end_date)
-    return bars, [], "mock"
+    return bars, [], "mock", fallback_reason
 
 
 def read_klines_from_zip(zip_path: Path, *, symbol: str, interval: str) -> list[dict[str, Any]]:
@@ -2181,73 +2423,15 @@ def build_mock_price_bars(
     return bars
 
 
-def open_position(
-    *,
-    cash: float,
-    bar: dict[str, Any],
-    capital_fraction: float,
-    fee_rate: float,
-    slippage_rate: float,
-) -> dict[str, Any] | None:
-    budget = cash * capital_fraction
-    if budget <= 0:
-        return None
-    raw_price = float(bar["close"])
-    entry_price = raw_price * (1 + slippage_rate)
-    quantity = budget / entry_price
-    fees = budget * fee_rate
-    slippage = budget * slippage_rate
-    total_cost = quantity * entry_price + fees
-    if total_cost >= cash:
-        quantity = max((cash * 0.92) / entry_price, 0.0)
-        total_cost = quantity * entry_price + fees
-    if quantity <= 0 or total_cost >= cash:
-        return None
-    return {
-        "entryPrice": entry_price,
-        "quantity": quantity,
-        "fees": fees,
-        "slippage": slippage,
-        "cashAfter": cash - total_cost,
-    }
-
-
-def close_position(
-    *,
-    cash: float,
-    bar: dict[str, Any],
-    quantity: float,
-    fee_rate: float,
-    slippage_rate: float,
-) -> dict[str, Any]:
-    raw_price = float(bar["close"])
-    exit_price = raw_price * (1 - slippage_rate)
-    proceeds = quantity * exit_price
-    fees = proceeds * fee_rate
-    slippage = proceeds * slippage_rate
-    return {
-        "exitPrice": exit_price,
-        "proceeds": proceeds,
-        "fees": fees,
-        "slippage": slippage,
-        "cashAfter": cash + proceeds - fees,
-    }
-
-
-def moving_average(values: list[float], index: int, window: int) -> float:
-    start = max(0, index - window + 1)
-    slice_values = values[start : index + 1]
-    return sum(slice_values) / len(slice_values)
-
-
-def report_filename(report: dict[str, Any]) -> str:
+def report_filename(report: dict[str, Any], unique_suffix: str | None = None) -> str:
     source = report["source"]
     strategy = report["strategy"]
     time_range = source["timeRange"]
+    suffix = f"-{unique_suffix}" if unique_suffix else ""
     return (
         f"{source['symbol']}-{source['interval']}-"
         f"{strategy['id']}-{strategy['parameterSetId']}-"
-        f"{iso_date(time_range['start'])}-{iso_date(time_range['end'])}.json"
+        f"{iso_date(time_range['start'])}-{iso_date(time_range['end'])}{suffix}.json"
     )
 
 

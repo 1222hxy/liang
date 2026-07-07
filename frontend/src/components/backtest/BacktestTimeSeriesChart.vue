@@ -137,21 +137,40 @@ function applyData() {
   }
   const showMarkerText = props.markers.length <= 24
   markerLayer.setMarkers(
-    props.markers.map((item) => ({
-      time: item.time,
-      position: item.side === 'BUY' ? 'belowBar' : 'aboveBar',
-      color: item.side === 'BUY' ? chartPalette.greenDark : chartPalette.redDark,
-      shape: item.side === 'BUY' ? 'arrowUp' : 'arrowDown',
-      text: showMarkerText ? markerText(item) : '',
-    })),
+    props.markers.map((item) => {
+      const style = markerStyle(item)
+      return {
+        time: item.time,
+        position: style.up ? 'belowBar' : 'aboveBar',
+        color: style.color,
+        shape: style.up ? 'arrowUp' : 'arrowDown',
+        text: showMarkerText ? style.text : '',
+      }
+    }),
   )
   chart.timeScale().fitContent()
 }
 
-function markerText(item) {
-  if (item.side === 'BUY') return '买入'
-  if (item.side === 'SELL') return '卖出'
-  return item.label || ''
+// Futures markers carry direction (LONG/SHORT) + action (entry/exit); spot
+// markers only carry side (BUY/SELL). Colour by direction, arrow by the price
+// move the leg represents (long entry / short exit point up).
+function markerStyle(item) {
+  if (item.direction === 'LONG' || item.direction === 'SHORT') {
+    const long = item.direction === 'LONG'
+    const entry = item.action !== 'exit'
+    const up = entry ? long : !long
+    return {
+      up,
+      color: long ? chartPalette.greenDark : chartPalette.redDark,
+      text: (entry ? '开' : '平') + (long ? '多' : '空'),
+    }
+  }
+  const up = item.side === 'BUY'
+  return {
+    up,
+    color: up ? chartPalette.greenDark : chartPalette.redDark,
+    text: up ? '买入' : '卖出',
+  }
 }
 
 function destroyChart() {

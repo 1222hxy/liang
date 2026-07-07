@@ -1,3 +1,4 @@
+import time
 import zipfile
 from datetime import date
 from pathlib import Path
@@ -7,9 +8,15 @@ from fastapi.testclient import TestClient
 from spot_mvp.api import (
     BACKTEST_TASKS,
     app,
+    build_futures_stream_names,
     build_market_stream_names,
     normalize_depth_event,
     normalize_exchange_symbol,
+    normalize_futures_account,
+    normalize_futures_mark_price,
+    normalize_futures_order,
+    normalize_futures_position,
+    normalize_futures_symbol_rules,
     normalize_kline_event,
     normalize_market_symbol_listing,
     normalize_order_item,
@@ -116,7 +123,7 @@ def test_backtest_analysis_generate_and_export(monkeypatch):
             "symbol": "BTCUSDT",
             "interval": "1h",
             "startDate": "2026-06-20",
-            "endDate": "2026-06-21",
+            "endDate": "2026-06-27",
             "initialCapital": 10000,
             "useBinanceData": False,
         },
@@ -124,8 +131,13 @@ def test_backtest_analysis_generate_and_export(monkeypatch):
 
     assert response.status_code == 200
     payload = response.json()
-    assert len(payload["created"]) == 3
-    path = payload["created"][0]["path"]
+    # Seven built-in presets now: four spot + two declarative futures
+    # (futures-ma-cross, futures-breakout-ls) + one runtime demo (runtime-ema-cross).
+    assert len(payload["created"]) == 7
+    # macd-momentum trades most actively over this mock range; verify it exports
+    # real signal-driven trades from the professional engine.
+    macd_item = next(item for item in payload["created"] if "macd-momentum" in item["path"])
+    path = macd_item["path"]
 
     runs_response = client.get("/api/backtests/analysis/runs")
     assert runs_response.status_code == 200
@@ -162,47 +174,226 @@ def test_create_backtest_task_status_stream_and_result(monkeypatch):
     monkeypatch.setattr("spot_mvp.api.REPORTS_ROOT", reports_root)
     monkeypatch.setattr("spot_mvp.api.ANALYSIS_REPORTS_ROOT", analysis_root)
     monkeypatch.setattr("spot_mvp.api.DATA_ROOT", data_root)
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/backtests",
+            json={
+                "name": "PRD smoke backtest",
+                "configSnapshot": {
+                    "strategy": {"strategyId": "trend-follow"},
+                    "dataset": {
+                        "symbol": "BTCUSDT",
+                        "timeframe": "1h",
+                        "startTime": "2026-06-20",
+                        "endTime": "2026-06-21",
+                        "dataSource": "mock",
+                    },
+                    "capital": {"initialBalance": 10000},
+                },
+            },
+        )
+
+        assert response.status_code == 200
+        payload = response.json()
+        assert payload["status"] == "queued"
+        backtest_id = payload["backtestId"]
+
+        with client.stream("GET", f"/api/backtests/{backtest_id}/stream") as stream_response:
+            body = "".join(stream_response.iter_text())
+        assert "event: progress" in body
+        assert "event: completed" in body
+        assert "Strategy snapshot locked" in body
+
+        status_response = client.get(f"/api/backtests/{backtest_id}/status")
+        assert status_response.status_code == 200
+        status_payload = status_response.json()
+        assert status_payload["status"] == "completed"
+        assert status_payload["progress"] == 100
+
+        result_response = client.get(f"/api/backtests/{backtest_id}/result")
+        assert result_response.status_code == 200
+        result = result_response.json()
+        assert result["configSnapshot"]["locked"] is True
+        assert result["costAudit"]["totalTradingCost"] == result["summary"]["totalTradingCost"]
+
+
+def test_create_backtest_rejects_unknown_strategy_id():
     client = TestClient(app)
 
     response = client.post(
         "/api/backtests",
         json={
-            "name": "PRD smoke backtest",
+            "name": "invalid strategy",
             "configSnapshot": {
-                "strategy": {"strategyId": "trend-follow"},
-                "dataset": {
-                    "symbol": "BTCUSDT",
-                    "timeframe": "1h",
-                    "startTime": "2026-06-20",
-                    "endTime": "2026-06-21",
-                    "dataSource": "mock",
-                },
+                "strategy": {"strategyId": "not-a-real-strategy"},
+                "dataset": {"symbol": "BTCUSDT", "timeframe": "1h"},
                 "capital": {"initialBalance": 10000},
             },
         },
     )
 
-    assert response.status_code == 200
-    payload = response.json()
-    assert payload["status"] == "completed"
-    assert payload["configSnapshotId"].startswith("snap_")
-    backtest_id = payload["backtestId"]
+    assert response.status_code == 400
 
-    status_response = client.get(f"/api/backtests/{backtest_id}/status")
-    assert status_response.status_code == 200
-    assert status_response.json()["progress"] == 100
 
-    with client.stream("GET", f"/api/backtests/{backtest_id}/stream") as stream_response:
-        body = "".join(stream_response.iter_text())
-    assert "event: progress" in body
-    assert "event: completed" in body
-    assert "Strategy snapshot locked" in body
+def test_create_backtest_rejects_non_positive_initial_balance():
+    client = TestClient(app)
 
-    result_response = client.get(f"/api/backtests/{backtest_id}/result")
-    assert result_response.status_code == 200
-    result = result_response.json()
-    assert result["configSnapshot"]["locked"] is True
-    assert result["costAudit"]["totalTradingCost"] == result["summary"]["totalTradingCost"]
+    response = client.post(
+        "/api/backtests",
+        json={
+            "name": "invalid balance",
+            "configSnapshot": {
+                "strategy": {"strategyId": "trend-follow"},
+                "dataset": {"symbol": "BTCUSDT", "timeframe": "1h"},
+                "capital": {"initialBalance": -5},
+            },
+        },
+    )
+
+    assert response.status_code == 400
+
+
+def test_concurrent_identical_backtests_do_not_collide_on_report_file(monkeypatch):
+    root = Path(".tmp/test-api-backtest-concurrent").resolve()
+    reports_root = root / "reports"
+    analysis_root = reports_root / "backtests"
+    data_root = root / "data"
+    analysis_root.mkdir(parents=True, exist_ok=True)
+    data_root.mkdir(parents=True, exist_ok=True)
+    BACKTEST_TASKS.clear()
+    monkeypatch.setattr("spot_mvp.api.REPORTS_ROOT", reports_root)
+    monkeypatch.setattr("spot_mvp.api.ANALYSIS_REPORTS_ROOT", analysis_root)
+    monkeypatch.setattr("spot_mvp.api.DATA_ROOT", data_root)
+
+    payload = {
+        "name": "identical params backtest",
+        "configSnapshot": {
+            "strategy": {"strategyId": "trend-follow"},
+            "dataset": {
+                "symbol": "BTCUSDT",
+                "timeframe": "1h",
+                "startTime": "2026-06-20",
+                "endTime": "2026-06-21",
+                "dataSource": "mock",
+            },
+            "capital": {"initialBalance": 10000},
+        },
+    }
+
+    with TestClient(app) as client:
+        first = client.post("/api/backtests", json=payload)
+        second = client.post("/api/backtests", json=payload)
+
+        report_files = []
+        for backtest_id in (first.json()["backtestId"], second.json()["backtestId"]):
+            with client.stream("GET", f"/api/backtests/{backtest_id}/stream") as stream_response:
+                "".join(stream_response.iter_text())
+            status_payload = client.get(f"/api/backtests/{backtest_id}/status").json()
+            assert status_payload["status"] == "completed"
+            report_files.append(BACKTEST_TASKS[backtest_id]["reportFile"])
+
+    assert report_files[0] != report_files[1]
+    assert Path(report_files[0]).exists()
+    assert Path(report_files[1]).exists()
+
+
+def test_backtest_task_uncaught_exception_marks_failed_instead_of_hanging(monkeypatch):
+    root = Path(".tmp/test-api-backtest-failure").resolve()
+    reports_root = root / "reports"
+    analysis_root = reports_root / "backtests"
+    data_root = root / "data"
+    analysis_root.mkdir(parents=True, exist_ok=True)
+    data_root.mkdir(parents=True, exist_ok=True)
+    BACKTEST_TASKS.clear()
+    monkeypatch.setattr("spot_mvp.api.REPORTS_ROOT", reports_root)
+    monkeypatch.setattr("spot_mvp.api.ANALYSIS_REPORTS_ROOT", analysis_root)
+    monkeypatch.setattr("spot_mvp.api.DATA_ROOT", data_root)
+
+    def broken_generate_analysis_bundle(*args, **kwargs):
+        raise KeyError("simulated unexpected failure not in the old narrow except tuple")
+
+    monkeypatch.setattr("spot_mvp.backtest.analysis.generate_analysis_bundle", broken_generate_analysis_bundle)
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/backtests",
+            json={
+                "name": "failing backtest",
+                "configSnapshot": {
+                    "strategy": {"strategyId": "trend-follow"},
+                    "dataset": {
+                        "symbol": "BTCUSDT",
+                        "timeframe": "1h",
+                        "startTime": "2026-06-20",
+                        "endTime": "2026-06-21",
+                        "dataSource": "mock",
+                    },
+                    "capital": {"initialBalance": 10000},
+                },
+            },
+        )
+        backtest_id = response.json()["backtestId"]
+
+        with client.stream("GET", f"/api/backtests/{backtest_id}/stream") as stream_response:
+            body = "".join(stream_response.iter_text())
+        assert "event: error" in body
+
+        status_payload = client.get(f"/api/backtests/{backtest_id}/status").json()
+        assert status_payload["status"] == "failed"
+        assert "KeyError" in status_payload["message"]
+
+
+def test_cancel_backtest_task_transitions_to_cancelled(monkeypatch):
+    root = Path(".tmp/test-api-backtest-cancel").resolve()
+    reports_root = root / "reports"
+    analysis_root = reports_root / "backtests"
+    data_root = root / "data"
+    analysis_root.mkdir(parents=True, exist_ok=True)
+    data_root.mkdir(parents=True, exist_ok=True)
+    BACKTEST_TASKS.clear()
+    monkeypatch.setattr("spot_mvp.api.REPORTS_ROOT", reports_root)
+    monkeypatch.setattr("spot_mvp.api.ANALYSIS_REPORTS_ROOT", analysis_root)
+    monkeypatch.setattr("spot_mvp.api.DATA_ROOT", data_root)
+
+    def slow_generate_analysis_bundle(*args, **kwargs):
+        time.sleep(2)
+        raise AssertionError("generate_analysis_bundle should have been cancelled before completing")
+
+    monkeypatch.setattr("spot_mvp.backtest.analysis.generate_analysis_bundle", slow_generate_analysis_bundle)
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/backtests",
+            json={
+                "name": "cancel smoke backtest",
+                "configSnapshot": {
+                    "strategy": {"strategyId": "trend-follow"},
+                    "dataset": {
+                        "symbol": "BTCUSDT",
+                        "timeframe": "1h",
+                        "startTime": "2026-06-20",
+                        "endTime": "2026-06-21",
+                        "dataSource": "mock",
+                    },
+                    "capital": {"initialBalance": 10000},
+                },
+            },
+        )
+        backtest_id = response.json()["backtestId"]
+
+        cancel_response = client.post(f"/api/backtests/{backtest_id}/cancel")
+        assert cancel_response.status_code == 200
+
+        with client.stream("GET", f"/api/backtests/{backtest_id}/stream") as stream_response:
+            body = "".join(stream_response.iter_text())
+        assert "event: error" in body
+
+        status_payload = client.get(f"/api/backtests/{backtest_id}/status").json()
+        assert status_payload["status"] == "cancelled"
+
+        second_cancel = client.post(f"/api/backtests/{backtest_id}/cancel")
+        assert second_cancel.status_code == 409
 
 
 def test_delete_backtest_analysis_run(monkeypatch):
@@ -927,3 +1118,128 @@ def test_dead_proxy_replaced_with_project_proxy(monkeypatch):
     environ = __import__("os").environ
     assert environ["HTTPS_PROXY"] == "http://127.0.0.1:7897"
     assert environ["HTTP_PROXY"] == "http://127.0.0.1:7897"
+
+
+def test_futures_builds_selective_stream_names_with_mark_price():
+    assert (
+        build_futures_stream_names(
+            "BTCUSDT",
+            "1m",
+            20,
+            include_depth=True,
+            include_kline=True,
+            include_trades=False,
+            include_mark_price=True,
+        )
+        == "btcusdt@depth20@100ms/btcusdt@kline_1m/btcusdt@markPrice@1s"
+    )
+
+
+def test_futures_stream_names_use_agg_trade_channel():
+    names = build_futures_stream_names(
+        "ETHUSDT",
+        "5m",
+        10,
+        include_depth=False,
+        include_kline=False,
+        include_trades=True,
+        include_mark_price=False,
+    )
+    assert names == "ethusdt@aggTrade"
+
+
+def test_normalize_futures_mark_price_extracts_funding_fields():
+    result = normalize_futures_mark_price(
+        {
+            "symbol": "BTCUSDT",
+            "markPrice": "63000.5",
+            "indexPrice": "63010.0",
+            "lastFundingRate": "0.0001",
+            "nextFundingTime": 1700000000000,
+        }
+    )
+    assert result["symbol"] == "BTCUSDT"
+    assert result["markPrice"] == 63000.5
+    assert result["lastFundingRate"] == 0.0001
+    assert result["nextFundingTime"] == 1700000000000
+
+
+def test_normalize_futures_position_computes_roe_and_keeps_sign():
+    result = normalize_futures_position(
+        {
+            "symbol": "BTCUSDT",
+            "positionSide": "LONG",
+            "positionAmt": "0.5",
+            "entryPrice": "60000",
+            "markPrice": "61000",
+            "liquidationPrice": "54000",
+            "unRealizedProfit": "500",
+            "leverage": "10",
+            "notional": "30500",
+        }
+    )
+    assert result["positionAmt"] == 0.5
+    assert result["unrealizedProfit"] == 500.0
+    # initialMargin = notional / leverage = 3050; roe = 500 / 3050
+    assert result["initialMargin"] == 3050.0
+    assert abs(result["roe"] - (500.0 / 3050.0)) < 1e-9
+
+
+def test_normalize_futures_account_filters_zero_assets():
+    result = normalize_futures_account(
+        {
+            "totalWalletBalance": "1000",
+            "totalMarginBalance": "1050",
+            "totalUnrealizedProfit": "50",
+            "availableBalance": "900",
+            "assets": [
+                {"asset": "USDT", "walletBalance": "1000", "marginBalance": "1050", "availableBalance": "900", "unrealizedProfit": "50"},
+                {"asset": "BNB", "walletBalance": "0", "marginBalance": "0", "availableBalance": "0", "unrealizedProfit": "0"},
+            ],
+        }
+    )
+    assert result["totalWalletBalance"] == 1000.0
+    assert [item["asset"] for item in result["assets"]] == ["USDT"]
+
+
+def test_normalize_futures_order_reports_filled_percent():
+    result = normalize_futures_order(
+        {
+            "orderId": 42,
+            "symbol": "BTCUSDT",
+            "side": "BUY",
+            "positionSide": "LONG",
+            "type": "LIMIT",
+            "status": "PARTIALLY_FILLED",
+            "price": "60000",
+            "origQty": "1",
+            "executedQty": "0.25",
+            "reduceOnly": False,
+        }
+    )
+    assert result["orderId"] == 42
+    assert result["positionSide"] == "LONG"
+    assert result["filledPercent"] == 25.0
+
+
+def test_normalize_futures_symbol_rules_extracts_filters():
+    result = normalize_futures_symbol_rules(
+        {
+            "symbol": "BTCUSDT",
+            "baseAsset": "BTC",
+            "quoteAsset": "USDT",
+            "marginAsset": "USDT",
+            "status": "TRADING",
+            "contractType": "PERPETUAL",
+            "pricePrecision": 2,
+            "quantityPrecision": 3,
+            "filters": [
+                {"filterType": "PRICE_FILTER", "tickSize": "0.10"},
+                {"filterType": "LOT_SIZE", "stepSize": "0.001", "minQty": "0.001"},
+                {"filterType": "MIN_NOTIONAL", "notional": "5"},
+            ],
+        }
+    )
+    assert result["priceFilter"]["tickSize"] == 0.1
+    assert result["lotSize"]["stepSize"] == 0.001
+    assert result["notional"]["minNotional"] == 5.0

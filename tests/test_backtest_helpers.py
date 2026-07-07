@@ -141,7 +141,7 @@ def test_generate_analysis_bundle_creates_mock_reports():
         symbol="BTCUSDT",
         interval="1h",
         start_date="2026-06-20",
-        end_date="2026-06-21",
+        end_date="2026-06-27",
         initial_capital=10_000,
         reports_root=reports_root,
         data_root=data_root,
@@ -149,8 +149,14 @@ def test_generate_analysis_bundle_creates_mock_reports():
     )
 
     assert result["mode"] == "mock"
-    assert len(result["created"]) == 3
-    report_path = Path(result["created"][0]["path"])
+    # Seven built-in presets: four spot (trend-follow, mean-reversion, breakout-swing,
+    # macd-momentum), two declarative futures (futures-ma-cross, futures-breakout-ls),
+    # and one imperative runtime demo (runtime-ema-cross).
+    assert len(result["created"]) == 7
+    # macd-momentum trades most actively over this range; use it to assert the
+    # engine produced real signal-driven trades with the new metric surface.
+    macd_item = next(item for item in result["created"] if "macd-momentum" in item["path"])
+    report_path = Path(macd_item["path"])
     report = load_analysis_report(report_path)
 
     assert report["summary"]["initialCapital"] == 10_000
@@ -167,6 +173,15 @@ def test_generate_analysis_bundle_creates_mock_reports():
     assert report["series"]["price"]
     assert report["series"]["equity"]
     assert report["series"]["equityComparison"]
+    # New engine surface: advanced metrics, exposure series, indicator curves,
+    # engine order log, and per-trade R-multiple / precision loss.
+    assert {"sharpeRatio", "sortinoRatio", "calmarRatio", "exposure", "turnover",
+            "expectancy", "payoffRatio", "maxDrawdownDurationBars"}.issubset(report["summary"])
+    assert report["series"]["exposure"]
+    assert report["series"]["indicators"]
+    assert report["engineOrders"]
+    assert report["meta"]["engine"] == "liang-bar-engine-v2"
+    assert "next-open-execution" in report["meta"]["engineFeatures"]
     assert {"netEquity", "grossEquity", "benchmarkEquity", "initialCapital", "drawdownPercent"}.issubset(
         report["series"]["equityComparison"][0]
     )
@@ -188,10 +203,11 @@ def test_generate_analysis_bundle_creates_mock_reports():
         "balanceAfter",
         "positionAfter",
     }.issubset(report["trades"][0])
+    assert "rMultiple" in report["trades"][0]
     assert report["trades"][0]["exitReason"]
 
 
-def test_load_analysis_report_enriches_legacy_report():
+def test_generate_analysis_bundle_allows_zero_trade_reports():
     scratch = Path(".tmp") / "tests" / uuid.uuid4().hex
     reports_root = scratch / "reports" / "backtests"
     data_root = scratch / "data"
@@ -206,6 +222,35 @@ def test_load_analysis_report_enriches_legacy_report():
         data_root=data_root,
         use_binance_data=False,
         strategies=["trend-follow"],
+    )
+    report_path = Path(result["created"][0]["path"])
+    report = load_analysis_report(report_path)
+
+    assert report["summary"]["tradeCount"] == 0
+    assert report["trades"] == []
+    assert report["orders"] == []
+    assert report["series"]["price"]
+    assert report["series"]["equity"]
+    assert report["costAudit"]["warnings"] == [
+        "当前参数下策略未产生任何真实信号，报告仅反映无操作的空仓结果，不代表策略有效或无效。"
+    ]
+
+
+def test_load_analysis_report_enriches_legacy_report():
+    scratch = Path(".tmp") / "tests" / uuid.uuid4().hex
+    reports_root = scratch / "reports" / "backtests"
+    data_root = scratch / "data"
+
+    result = generate_analysis_bundle(
+        symbol="BTCUSDT",
+        interval="1h",
+        start_date="2026-06-20",
+        end_date="2026-06-27",
+        initial_capital=10_000,
+        reports_root=reports_root,
+        data_root=data_root,
+        use_binance_data=False,
+        strategies=["macd-momentum"],
     )
     report_path = Path(result["created"][0]["path"])
     legacy = load_analysis_report(report_path)

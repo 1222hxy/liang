@@ -1,0 +1,136 @@
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from typing import Any
+
+import httpx
+from binance_common.configuration import ConfigurationRestAPI
+from binance_sdk_derivatives_trading_usds_futures import DerivativesTradingUsdsFutures
+from dotenv import load_dotenv
+
+from .cli import API_KEY_ENV, API_SECRET_ENV, ConfigError
+from .network import ensure_binance_no_proxy
+
+# USD-M futures demo signing endpoint, mirroring the spot demo-api.binance.com pair.
+FUTURES_DEMO_REST_BASE_URL = "https://demo-fapi.binance.com"
+# Public futures market data reads from the production fapi host.
+FUTURES_PUBLIC_REST_BASE_URLS = (
+    "https://fapi.binance.com",
+)
+FUTURES_PUBLIC_WS_BASE_URLS = (
+    "wss://fstream.binancefuture.com/stream",
+    "wss://fstream.binance.com/stream",
+)
+
+
+@dataclass(slots=True)
+class BinanceFuturesPublicRestGateway:
+    base_urls: tuple[str, ...] = FUTURES_PUBLIC_REST_BASE_URLS
+    timeout: float = 15
+    user_agent: str = "liang-workbench/0.1"
+    _last_base_url: str | None = field(default=None, init=False)
+
+    @property
+    def last_base_url(self) -> str | None:
+        return self._last_base_url
+
+    async def get_json(self, path: str, params: dict[str, Any] | None = None) -> Any:
+        ensure_binance_no_proxy()
+        last_error = None
+        for base_url in self.base_urls:
+            try:
+                async with httpx.AsyncClient(
+                    base_url=base_url,
+                    headers={"User-Agent": self.user_agent},
+                    timeout=self.timeout,
+                    proxy=None,
+                ) as client:
+                    response = await client.get(path, params=params)
+                    response.raise_for_status()
+                    self._last_base_url = base_url
+                    return response.json()
+            except httpx.HTTPError as exc:
+                last_error = exc
+        if last_error is None:
+            raise ValueError("No Binance futures public REST endpoints configured.")
+        raise last_error
+
+    async def exchange_info(self, **params: Any) -> dict[str, Any]:
+        payload = await self.get_json(
+            "/fapi/v1/exchangeInfo",
+            params={k: v for k, v in params.items() if v is not None},
+        )
+        if not isinstance(payload, dict):
+            raise ValueError("Unexpected Binance futures exchangeInfo response.")
+        return payload
+
+    async def klines(self, *, symbol: str, interval: str, limit: int) -> list[Any]:
+        return await self._list_endpoint(
+            "/fapi/v1/klines",
+            params={"symbol": symbol, "interval": interval, "limit": limit},
+            label="kline",
+        )
+
+    async def depth(self, *, symbol: str, limit: int) -> dict[str, Any]:
+        payload = await self.get_json("/fapi/v1/depth", params={"symbol": symbol, "limit": limit})
+        if not isinstance(payload, dict):
+            raise ValueError("Unexpected Binance futures depth response.")
+        return payload
+
+    async def agg_trades(self, *, symbol: str, limit: int) -> list[Any]:
+        return await self._list_endpoint(
+            "/fapi/v1/aggTrades",
+            params={"symbol": symbol, "limit": limit},
+            label="aggregate trade",
+        )
+
+    async def ticker_24hr(self, *, symbol: str | None = None) -> Any:
+        return await self.get_json("/fapi/v1/ticker/24hr", params={"symbol": symbol} if symbol else None)
+
+    async def premium_index(self, *, symbol: str | None = None) -> Any:
+        return await self.get_json("/fapi/v1/premiumIndex", params={"symbol": symbol} if symbol else None)
+
+    async def _list_endpoint(self, path: str, *, params: dict[str, Any], label: str) -> list[Any]:
+        payload = await self.get_json(path, params=params)
+        if not isinstance(payload, list):
+            raise ValueError(f"Unexpected Binance futures {label} response.")
+        return payload
+
+
+def futures_public_rest_gateway() -> BinanceFuturesPublicRestGateway:
+    return BinanceFuturesPublicRestGateway()
+
+
+def build_futures_client(require_credentials: bool) -> DerivativesTradingUsdsFutures:
+    load_dotenv()
+    ensure_binance_no_proxy()
+
+    api_key = os.getenv(API_KEY_ENV)
+    api_secret = os.getenv(API_SECRET_ENV)
+
+    if require_credentials and (not api_key or not api_secret):
+        raise ConfigError(
+            f"Missing credentials. Set {API_KEY_ENV} and {API_SECRET_ENV} in .env "
+            "or in your shell environment."
+        )
+
+    config = ConfigurationRestAPI(
+        api_key=api_key,
+        api_secret=api_secret,
+        base_path=FUTURES_DEMO_REST_BASE_URL,
+        timeout=5000,
+    )
+    return DerivativesTradingUsdsFutures(config_rest_api=config)
+
+
+def futures_response_payload(response: Any) -> dict[str, Any]:
+    from .cli import to_jsonable
+
+    data = response.data()
+    return {
+        "baseUrl": FUTURES_DEMO_REST_BASE_URL,
+        "status": response.status,
+        "data": to_jsonable(data),
+        "rateLimits": to_jsonable(response.rate_limits),
+    }

@@ -59,6 +59,7 @@ const runnerTask = ref(null)
 const runnerEvents = ref([])
 const activeSection = ref(initialBacktestSection())
 const csvImportResult = ref(null)
+const pendingDelete = ref(null)
 
 onMounted(async () => {
   await Promise.all([loadRuns(), loadDatasets()])
@@ -365,10 +366,15 @@ async function exportCsv(run = null) {
   await apiDownload(`/api/backtests/analysis/export?path=${encodeURIComponent(path)}&format=csv`)
 }
 
-async function deleteRun(run) {
+function deleteRun(run) {
   if (!run?.path) return
-  const confirmed = window.confirm(`确定删除这条回测记录吗？\n${run.name}`)
-  if (!confirmed) return
+  pendingDelete.value = run
+}
+
+async function confirmDeleteRun() {
+  const run = pendingDelete.value
+  if (!run?.path) return
+  pendingDelete.value = null
   error.value = ''
   try {
     await apiDelete(`/api/backtests/analysis/run?path=${encodeURIComponent(run.path)}`)
@@ -380,6 +386,10 @@ async function deleteRun(run) {
   } catch (exc) {
     error.value = friendlyError(exc)
   }
+}
+
+function cancelDeleteRun() {
+  pendingDelete.value = null
 }
 
 async function rerunFromHistory(run) {
@@ -401,6 +411,17 @@ function friendlyError(exc) {
   const message = exc?.message || String(exc)
   if (message === 'Not Found' || message === 'HTTP 404') {
     return '当前后端进程尚未提供回测分析接口。请用最新代码重启后端，再加载报告、数据集和 HFT 回放。'
+  }
+  if (exc?.name === 'TypeError' || /Failed to fetch|NetworkError|Load failed/i.test(message)) {
+    return '无法连接后端服务，请确认后端进程正在运行，并检查网络或代理设置。'
+  }
+  const httpMatch = message.match(/^HTTP (\d+)$/)
+  if (httpMatch) {
+    const status = Number(httpMatch[1])
+    if (status >= 500) {
+      return `后端处理请求时发生错误（HTTP ${status}），请稍后重试或查看后端日志。`
+    }
+    return `请求被拒绝（HTTP ${status}）。`
   }
   return message
 }
@@ -455,6 +476,17 @@ function friendlyError(exc) {
     <div v-else-if="dataStatus" class="backtest-workbench__status">
       <Database class="h-4 w-4" />
       <span>{{ dataStatus }}</span>
+    </div>
+
+    <div v-if="pendingDelete" class="backtest-workbench__confirm">
+      <AlertTriangle class="h-4 w-4" />
+      <span>确定删除这条回测记录吗？{{ pendingDelete.name }}</span>
+      <div class="backtest-workbench__confirm-actions">
+        <button class="backtest-workbench__icon-pill backtest-workbench__icon-pill--danger" @click="confirmDeleteRun">
+          确认删除
+        </button>
+        <button class="backtest-workbench__icon-pill" @click="cancelDeleteRun">取消</button>
+      </div>
     </div>
 
     <BacktestWizard
@@ -712,6 +744,25 @@ function friendlyError(exc) {
   color: var(--bt-green);
 }
 
+.backtest-workbench__confirm {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  border: 1px solid #fecdd3;
+  background: var(--bt-red-soft);
+  padding: 12px 14px;
+  color: var(--bt-red);
+}
+
+.backtest-workbench__confirm span {
+  flex: 1;
+}
+
+.backtest-workbench__confirm-actions {
+  display: flex;
+  gap: 8px;
+}
+
 .backtest-workbench__grid {
   display: grid;
   grid-template-columns: 320px minmax(0, 1fr);
@@ -780,6 +831,11 @@ function friendlyError(exc) {
 
 .backtest-workbench__icon-pill:disabled {
   opacity: 0.5;
+}
+
+.backtest-workbench__icon-pill--danger {
+  border-color: #fecdd3;
+  color: var(--bt-red, #be123c);
 }
 
 .backtest-workbench__facts {

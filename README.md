@@ -118,6 +118,29 @@ Backtest commands are read-only market-data workflows described below.
 .\.venv\Scripts\python.exe -m spot_mvp open-orders --symbol BTCUSDT
 ```
 
+## 合约 (USD-M Futures)
+
+The `合约` tab in the workbench is a Binance-style USD-M perpetual futures screen
+(hedge/dual-side aware): kline chart + order book, a leverage order ticket
+(1–125x, cross/isolated, long/short, limit/market), a positions/open-orders table
+with one-click market close, and a margin/wallet overview.
+
+Data sources mirror the spot design:
+
+- **Public market data** (`/api/futures/*` klines, depth, ticker24, mark-price,
+  symbols, symbol-info) reads from production `https://fapi.binance.com`.
+- **Signed account/order calls** (account, positions, orders, leverage,
+  margin-type, position-mode) go to `https://demo-fapi.binance.com` using the same
+  `BINANCE_DEMO_API_KEY`/`BINANCE_DEMO_API_SECRET` pair.
+- **Live streams** (`/ws/futures`) connect to `wss://fstream.binancefuture.com`
+  first, then fall back to `wss://fstream.binance.com`. The `binancefuture.com`
+  host serves the same production stream payloads and is reachable in environments
+  where `fstream.binance.com` is blocked.
+
+The order ticket reads the account's actual position mode: it sends
+`positionSide=LONG/SHORT` in hedge mode and `BOTH` (with `reduceOnly` on close) in
+one-way mode. Orders require `confirm=true`, like the spot demo order paths.
+
 ## HftBacktest Spot Replay
 
 The backtest commands are read-only market-data workflows. They do not place

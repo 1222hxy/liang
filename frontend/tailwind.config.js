@@ -13,7 +13,13 @@ export default {
           850: '#eef8f1',
           800: '#dcebe2',
         },
-        line: '#d7e3dc',
+        line: '#e6ede9',
+        'line-strong': '#d3ded7',
+        surface: {
+          DEFAULT: '#ffffff',
+          sunken: '#f6faf8',
+          raised: '#fbfdfc',
+        },
         amber: {
           soft: '#b7791f',
         },

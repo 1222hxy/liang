@@ -35,6 +35,7 @@ import {
 } from '@lucide/vue'
 import { apiGet, apiPost, apiPut } from './api'
 import BacktestWorkbench from './components/backtest/BacktestWorkbench.vue'
+import FuturesWorkbench from './components/futures/FuturesWorkbench.vue'
 
 const intervals = ['1m', '5m', '15m', '1h', '4h', '1d']
 const quoteAssets = ['USDT', 'USDC', 'FDUSD', 'BTC', 'ETH', 'BNB']
@@ -70,6 +71,7 @@ const orderTabs = [
 const navItems = [
   { id: 'dashboard', label: '总览', icon: BarChart3 },
   { id: 'market', label: '行情', icon: ChartCandlestick },
+  { id: 'futures', label: '合约', icon: TrendingUp },
   { id: 'backtests', label: '回测', icon: Database },
   { id: 'orders', label: 'Demo 订单', icon: Send },
   { id: 'settings', label: '设置', icon: ShieldCheck },
@@ -198,15 +200,14 @@ function saveFavoriteSymbols(values) {
 
 const orderBookPrecisions = [0.01, 0.1, 1, 10]
 const orderTicketTypes = [
-  { id: 'limit', label: '限价' },
-  { id: 'market', label: '市价' },
-  { id: 'stop', label: '限价止盈止损' },
+  { id: 'limit', label: '限价', enabled: true },
+  { id: 'market', label: '市价', enabled: true },
+  { id: 'stop', label: '止盈止损', enabled: false },
 ]
-const buyTicketType = ref('limit')
-const sellTicketType = ref('limit')
-const buyTicketPercent = ref(0)
-const sellTicketPercent = ref(0)
+const ticketType = ref('limit')
 const orderTicketMarks = [0, 25, 50, 75, 100]
+const buyTicket = reactive({ price: '', quantity: '', amount: '', percent: 0 })
+const sellTicket = reactive({ price: '', quantity: '', amount: '', percent: 0 })
 const orderForm = reactive({
   symbol: 'BTCUSDT',
   side: 'BUY',
@@ -251,33 +252,37 @@ const minOrderNotional = computed(() => Number(marketTradingRules.value.notional
 const baseAssetPrecision = computed(() => Number(marketTradingRules.value.baseAssetPrecision ?? 8))
 const quoteAssetPrecision = computed(() => Number(marketTradingRules.value.quoteAssetPrecision ?? 8))
 const quoteAmountStep = computed(() => 10 ** -Math.min(quoteAssetPrecision.value, 8))
+const priceDisplayDigits = computed(() => clampDigits(stepPrecision(priceTickSize.value), 2, 8))
+const quantityDisplayDigits = computed(() => clampDigits(stepPrecision(quantityStepSize.value), 0, 8))
 const baseBalance = computed(() => assetBalance(marketBaseAsset.value))
 const quoteBalance = computed(() => assetBalance(marketQuote.value))
-const buyQuoteAmount = computed(() =>
-  roundDownPrecision(quoteBalance.value.free * (Number(buyTicketPercent.value || 0) / 100), quoteAssetPrecision.value),
+const isLimitTicket = computed(() => ticketType.value === 'limit')
+const effectiveBuyPrice = computed(() =>
+  isLimitTicket.value ? toPositiveNumber(buyTicket.price) : marketNumericPrice.value,
 )
-const buyBaseQuantity = computed(() =>
-  marketNumericPrice.value > 0
-    ? roundDownStep(buyQuoteAmount.value / marketNumericPrice.value, quantityStepSize.value)
-    : 0,
+const effectiveSellPrice = computed(() =>
+  isLimitTicket.value ? toPositiveNumber(sellTicket.price) : marketNumericPrice.value,
 )
-const sellBaseQuantity = computed(() =>
-  roundDownStep(baseBalance.value.free * (Number(sellTicketPercent.value || 0) / 100), quantityStepSize.value),
+const buyOrderQuantity = computed(() => {
+  if (isLimitTicket.value) return roundDownStep(toPositiveNumber(buyTicket.quantity), quantityStepSize.value)
+  return marketNumericPrice.value > 0
+    ? roundDownStep(toPositiveNumber(buyTicket.amount) / marketNumericPrice.value, quantityStepSize.value)
+    : 0
+})
+const buyOrderAmount = computed(() => {
+  if (isLimitTicket.value) {
+    return roundDownPrecision(effectiveBuyPrice.value * buyOrderQuantity.value, quoteAssetPrecision.value)
+  }
+  return roundDownPrecision(toPositiveNumber(buyTicket.amount), quoteAssetPrecision.value)
+})
+const sellOrderQuantity = computed(() => roundDownStep(toPositiveNumber(sellTicket.quantity), quantityStepSize.value))
+const sellOrderAmount = computed(() =>
+  roundDownPrecision(effectiveSellPrice.value * sellOrderQuantity.value, quoteAssetPrecision.value),
 )
-const sellQuoteAmount = computed(() => roundDownPrecision(sellBaseQuantity.value * marketNumericPrice.value, quoteAssetPrecision.value))
-const quickTicketReady = computed(() => credentialsReady.value && marketNumericPrice.value > 0)
-const quickBuyReady = computed(() =>
-  quickTicketReady.value &&
-  orderForm.confirm &&
-  buyQuoteAmount.value >= minOrderNotional.value &&
-  buyBaseQuantity.value >= minOrderQuantity.value,
-)
-const quickSellReady = computed(() =>
-  quickTicketReady.value &&
-  orderForm.confirm &&
-  sellBaseQuantity.value >= minOrderQuantity.value &&
-  sellQuoteAmount.value >= minOrderNotional.value,
-)
+const buyValidation = computed(() => evaluateTicket('BUY'))
+const sellValidation = computed(() => evaluateTicket('SELL'))
+const quickBuyReady = computed(() => buyValidation.value.ok)
+const quickSellReady = computed(() => sellValidation.value.ok)
 const marketTickerStats = computed(() => [
   { label: '24h涨跌', value: `${formatNumber(marketTicker24.value?.priceChangePercent, 2)}%`, class: marketChangeClass.value },
   { label: '24h最高价', value: formatPrice(marketTicker24.value?.highPrice) },
@@ -433,7 +438,7 @@ const marketTradeEmptyText = computed(() => {
   return '等待成交流'
 })
 const chartHeightClass = computed(() =>
-  chartExpanded.value ? 'h-[420px] sm:h-[560px] xl:h-[640px]' : 'h-[300px] sm:h-[380px] xl:h-[520px]',
+  chartExpanded.value ? 'h-[460px] sm:h-[600px] xl:h-[720px]' : 'h-[300px] sm:h-[380px] xl:h-[460px]',
 )
 const depthChart = computed(() => {
   const bids = orderBook.bids.slice(0, 42).reverse()
@@ -483,6 +488,28 @@ watch(activeView, async (view) => {
   } else if (view === 'orders') {
     await loadOrderWorkbench()
   }
+})
+
+watch(ticketType, (mode) => {
+  buyTicket.percent = 0
+  sellTicket.percent = 0
+  if (mode === 'limit') {
+    if (marketNumericPrice.value > 0) {
+      if (!toPositiveNumber(buyTicket.price)) buyTicket.price = String(marketNumericPrice.value)
+      if (!toPositiveNumber(sellTicket.price)) sellTicket.price = String(marketNumericPrice.value)
+    }
+  } else {
+    buyTicket.quantity = ''
+    buyTicket.amount = ''
+    sellTicket.quantity = ''
+    sellTicket.amount = ''
+  }
+})
+
+watch(marketNumericPrice, (price) => {
+  if (price <= 0 || !isLimitTicket.value) return
+  if (!toPositiveNumber(buyTicket.price)) buyTicket.price = String(price)
+  if (!toPositiveNumber(sellTicket.price)) sellTicket.price = String(price)
 })
 
 async function refreshAll() {
@@ -652,6 +679,10 @@ function applyMarketSymbol() {
   if (symbol.value === nextSymbol) return
   symbol.value = nextSymbol
   orderForm.symbol = nextSymbol
+  resetTicketInputs('BUY')
+  resetTicketInputs('SELL')
+  buyTicket.price = ''
+  sellTicket.price = ''
   loadTicker()
   if (activeView.value === 'market') {
     reloadMarket({ resetBook: true, resetTrades: true, resetTicker: true })
@@ -1039,26 +1070,28 @@ function groupDepthRows(rows, side, precision) {
     const quantity = Number(row.quantity || 0)
     if (!Number.isFinite(rawPrice) || !Number.isFinite(quantity) || rawPrice <= 0 || quantity <= 0) continue
     const price = normalizeBookPrice(rawPrice, precision, side)
+    const notional = rawPrice * quantity
     const last = prepared.at(-1)
     if (last && last.price === price) {
       last.quantity += quantity
-      last.amount = last.price * last.quantity
+      last.amount += notional
       continue
     }
     prepared.push({
       price,
       quantity,
-      amount: price * quantity,
+      amount: notional,
     })
   }
-  return prepared.slice(0, 18)
+  return prepared.slice(0, 24)
 }
 
 function normalizeBookPrice(price, precision, side) {
   const step = Number(precision || 0.01)
+  if (!Number.isFinite(step) || step <= 0) return Number(price)
   const scaled = price / step
-  if (side === 'ask') return Number((Math.ceil(scaled) * step).toFixed(8))
-  return Number((Math.floor(scaled) * step).toFixed(8))
+  if (side === 'ask') return Number((Math.ceil(scaled - 1e-9) * step).toFixed(8))
+  return Number((Math.floor(scaled + 1e-9) * step).toFixed(8))
 }
 
 function attachDepthBars(rows, maxAmount) {
@@ -1066,6 +1099,31 @@ function attachDepthBars(rows, maxAmount) {
   return rows.map((row) => ({
     ...row,
     barPercent: Math.max(4, (row.amount / base) * 100),
+  }))
+}
+
+function withCumulativeDepth(rows, side) {
+  const result = rows.map((row) => ({ ...row }))
+  let running = 0
+  if (side === 'ask') {
+    for (let index = result.length - 1; index >= 0; index -= 1) {
+      running += Number(result[index].quantity || 0)
+      result[index].cumulative = running
+    }
+  } else {
+    for (let index = 0; index < result.length; index += 1) {
+      running += Number(result[index].quantity || 0)
+      result[index].cumulative = running
+    }
+  }
+  return result
+}
+
+function attachCumulativeBars(rows, maxCumulative) {
+  const base = Number(maxCumulative) > 0 ? Number(maxCumulative) : 1
+  return rows.map((row) => ({
+    ...row,
+    barPercent: Math.min(100, Math.max(2, (Number(row.cumulative || 0) / base) * 100)),
   }))
 }
 
@@ -1121,8 +1179,12 @@ function roundDownStep(value, step) {
   const size = Number(step)
   if (!Number.isFinite(number) || number <= 0) return 0
   if (!Number.isFinite(size) || size <= 0) return number
-  const precision = stepPrecision(size)
-  return Number((Math.floor(number / size) * size).toFixed(precision))
+  const precision = Math.min(stepPrecision(size), 12)
+  const scale = 10 ** precision
+  const scaledStep = Math.round(size * scale)
+  if (scaledStep <= 0) return number
+  const units = Math.floor((number * scale) / scaledStep + 1e-9)
+  return Number(((units * scaledStep) / scale).toFixed(precision))
 }
 
 function roundDownPrecision(value, precision) {
@@ -1130,8 +1192,10 @@ function roundDownPrecision(value, precision) {
   const digits = Number(precision)
   if (!Number.isFinite(number) || number <= 0) return 0
   if (!Number.isFinite(digits) || digits < 0) return number
-  const scale = 10 ** Math.min(digits, 12)
-  return Math.floor(number * scale) / scale
+  const safeDigits = Math.min(digits, 12)
+  const scale = 10 ** safeDigits
+  const units = Math.floor(number * scale + 1e-9)
+  return Number((units / scale).toFixed(safeDigits))
 }
 
 function stepPrecision(step) {
@@ -1346,24 +1410,136 @@ async function cancelAllOpenOrders() {
 }
 
 async function placeQuickDemoOrder(side) {
+  const validation = side === 'BUY' ? buyValidation.value : sellValidation.value
+  if (!validation.ok) return
+  orderResult.value = null
+  await withLoading('order', async () => {
+    orderResult.value = await apiPost('/api/orders/place', validation.payload)
+    resetTicketInputs(side)
+    await Promise.allSettled([loadBalances(), loadOrderWorkbench()])
+  })
+}
+
+function toPositiveNumber(value) {
+  const number = Number(value)
+  return Number.isFinite(number) && number > 0 ? number : 0
+}
+
+function ticketOf(side) {
+  return side === 'BUY' ? buyTicket : sellTicket
+}
+
+function evaluateTicket(side) {
   const isBuy = side === 'BUY'
+  const price = isBuy ? effectiveBuyPrice.value : effectiveSellPrice.value
+  const quantity = isBuy ? buyOrderQuantity.value : sellOrderQuantity.value
+  const amount = isBuy ? buyOrderAmount.value : sellOrderAmount.value
   const payload = {
     symbol: symbol.value,
     side,
-    type: 'MARKET',
     confirm: orderForm.confirm,
+    recvWindow: 5000,
   }
-  if (isBuy) {
-    payload.quoteOrderQty = roundDownPrecision(buyQuoteAmount.value, quoteAssetPrecision.value)
+  if (isLimitTicket.value) {
+    payload.type = 'LIMIT'
+    payload.timeInForce = 'GTC'
+    payload.price = roundDownStep(price, priceTickSize.value)
+    payload.quantity = quantity
+  } else if (isBuy) {
+    payload.type = 'MARKET'
+    payload.quoteOrderQty = amount
   } else {
-    payload.quantity = roundDownStep(sellBaseQuantity.value, quantityStepSize.value)
+    payload.type = 'MARKET'
+    payload.quantity = quantity
   }
 
-  orderResult.value = null
-  await withLoading('order', async () => {
-    orderResult.value = await apiPost('/api/orders/place', payload)
-    await Promise.allSettled([loadBalances(), loadOrderWorkbench()])
-  })
+  const result = { ok: false, reason: '', payload }
+  if (!credentialsReady.value) return { ...result, reason: '缺少 Demo API Key' }
+  if (isLimitTicket.value && price <= 0) return { ...result, reason: '请输入价格' }
+  if (marketNumericPrice.value <= 0) return { ...result, reason: '等待行情价' }
+  if (quantity <= 0) return { ...result, reason: '请输入数量' }
+  if (minOrderQuantity.value && quantity < minOrderQuantity.value) {
+    return { ...result, reason: `数量需 ≥ ${formatNumber(minOrderQuantity.value, baseAssetPrecision.value)}` }
+  }
+  if (minOrderNotional.value && amount < minOrderNotional.value) {
+    return { ...result, reason: `成交额需 ≥ ${formatNumber(minOrderNotional.value, 2)} ${marketQuote.value}` }
+  }
+  if (isBuy && amount > quoteBalance.value.free + 1e-12) {
+    return { ...result, reason: `${marketQuote.value}余额不足` }
+  }
+  if (!isBuy && quantity > baseBalance.value.free + 1e-12) {
+    return { ...result, reason: `${marketBaseAsset.value}余额不足` }
+  }
+  if (!orderForm.confirm) return { ...result, reason: '请勾选 Demo 确认' }
+  return { ...result, ok: true }
+}
+
+function applyTicketPercent(side, percent) {
+  const ticket = ticketOf(side)
+  ticket.percent = percent
+  const ratio = Number(percent || 0) / 100
+  if (side === 'BUY') {
+    const price = effectiveBuyPrice.value
+    const budget = roundDownPrecision(quoteBalance.value.free * ratio, quoteAssetPrecision.value)
+    if (isLimitTicket.value) {
+      buyTicket.quantity = price > 0 ? String(roundDownStep(budget / price, quantityStepSize.value)) : ''
+      buyTicket.amount = price > 0 ? String(roundDownPrecision(price * toPositiveNumber(buyTicket.quantity), quoteAssetPrecision.value)) : ''
+    } else {
+      buyTicket.amount = budget ? String(budget) : ''
+    }
+  } else {
+    const qty = roundDownStep(baseBalance.value.free * ratio, quantityStepSize.value)
+    sellTicket.quantity = qty ? String(qty) : ''
+    sellTicket.amount = qty && effectiveSellPrice.value > 0 ? String(roundDownPrecision(effectiveSellPrice.value * qty, quoteAssetPrecision.value)) : ''
+  }
+}
+
+function onTicketPriceInput(side) {
+  const ticket = ticketOf(side)
+  const price = toPositiveNumber(ticket.price)
+  const qty = toPositiveNumber(ticket.quantity)
+  if (price > 0 && qty > 0) {
+    ticket.amount = String(roundDownPrecision(price * qty, quoteAssetPrecision.value))
+  }
+}
+
+function onTicketQuantityInput(side) {
+  const ticket = ticketOf(side)
+  ticket.percent = 0
+  const price = side === 'BUY' ? effectiveBuyPrice.value : effectiveSellPrice.value
+  const qty = toPositiveNumber(ticket.quantity)
+  if (price > 0 && qty > 0) {
+    ticket.amount = String(roundDownPrecision(price * qty, quoteAssetPrecision.value))
+  } else {
+    ticket.amount = ''
+  }
+}
+
+function onTicketAmountInput(side) {
+  const ticket = ticketOf(side)
+  ticket.percent = 0
+  const price = side === 'BUY' ? effectiveBuyPrice.value : effectiveSellPrice.value
+  const amount = toPositiveNumber(ticket.amount)
+  if (price > 0 && amount > 0) {
+    ticket.quantity = String(roundDownStep(amount / price, quantityStepSize.value))
+  } else if (!isLimitTicket.value) {
+    ticket.quantity = ''
+  }
+}
+
+function fillTicketPrice(side) {
+  const ticket = ticketOf(side)
+  if (marketNumericPrice.value > 0) {
+    ticket.price = String(marketNumericPrice.value)
+    onTicketPriceInput(side)
+  }
+}
+
+function resetTicketInputs(side) {
+  const ticket = ticketOf(side)
+  ticket.quantity = ''
+  ticket.amount = ''
+  ticket.percent = 0
 }
 
 async function saveFundPool() {
@@ -1442,13 +1618,31 @@ function formatNumber(value, digits = 6) {
   })
 }
 
-function formatPrice(value) {
+function clampDigits(value, min, max) {
+  const number = Number(value)
+  if (!Number.isFinite(number)) return min
+  return Math.min(Math.max(Math.round(number), min), max)
+}
+
+function formatPrice(value, digits) {
   if (isBlankValue(value)) return '--'
   const number = Number(value)
   if (!Number.isFinite(number)) return '--'
+  const fractionDigits = digits === undefined ? 2 : clampDigits(digits, 0, 8)
   return number.toLocaleString('en-US', {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
+    minimumFractionDigits: fractionDigits,
+    maximumFractionDigits: fractionDigits,
+  })
+}
+
+function formatQuantity(value, digits) {
+  if (isBlankValue(value)) return '--'
+  const number = Number(value)
+  if (!Number.isFinite(number)) return '--'
+  const fractionDigits = digits === undefined ? 5 : clampDigits(digits, 0, 8)
+  return number.toLocaleString('en-US', {
+    minimumFractionDigits: fractionDigits,
+    maximumFractionDigits: fractionDigits,
   })
 }
 
@@ -1576,8 +1770,8 @@ function applyInitialViewFromUrl() {
           <span>币安</span>
         </div>
         <span class="rounded-sm bg-amber-400 px-2 py-1 text-[10px] font-bold text-white">DEMO TRADING</span>
-        <button class="text-sm font-semibold text-slate-900 sm:text-base">现货</button>
-        <button class="hidden text-sm font-semibold text-slate-900 sm:inline sm:text-base">合约</button>
+        <button class="text-sm font-semibold text-amber-500 sm:text-base" @click="activeView = 'market'">现货</button>
+        <button class="text-sm font-semibold text-slate-900 hover:text-amber-500 sm:inline sm:text-base" @click="activeView = 'futures'">合约</button>
       </div>
       <div class="flex items-center gap-3 lg:gap-5">
         <button class="flex items-center gap-2 rounded-md bg-slate-100 px-2.5 py-1.5 text-xs font-semibold sm:px-4 sm:py-2 sm:text-sm" @click="activeView = 'dashboard'">
@@ -1632,7 +1826,7 @@ function applyInitialViewFromUrl() {
 
     <div
       class="grid min-h-[calc(100vh-65px)] min-w-0 grid-cols-1 overflow-x-hidden"
-      :class="activeView === 'market' ? 'xl:min-h-[calc(100vh-57px)] xl:grid-cols-[380px_minmax(0,1fr)_332px] 2xl:grid-cols-[410px_minmax(0,1fr)_368px]' : 'lg:grid-cols-[220px_1fr_320px]'"
+      :class="activeView === 'market' ? 'xl:min-h-[calc(100vh-57px)] xl:grid-cols-[352px_minmax(0,1fr)_300px] 2xl:grid-cols-[384px_minmax(0,1fr)_336px]' : 'lg:grid-cols-[220px_1fr_320px]'"
     >
       <aside
         class="min-w-0 border-b border-line bg-ink-950 lg:border-b-0 lg:border-r"
@@ -1664,7 +1858,7 @@ function applyInitialViewFromUrl() {
             <div class="min-w-0">
               <div class="flex items-baseline gap-2">
                 <span class="text-xl font-semibold">{{ marketDisplaySymbol }}</span>
-                <span class="font-mono text-xl font-semibold text-emerald-600">{{ formatPrice(marketPrice) }}</span>
+                <span class="font-mono text-xl font-semibold text-emerald-600">{{ formatPrice(marketPrice, priceDisplayDigits) }}</span>
               </div>
               <div class="text-xs text-slate-400">{{ marketBaseAsset }}价格 ↗</div>
             </div>
@@ -1736,9 +1930,9 @@ function applyInitialViewFromUrl() {
               :class="{ 'orderbook-row--placeholder': row.placeholder }"
             >
               <span class="depth-fill ask-fill" :style="{ width: `${row.barPercent}%` }" />
-              <span class="price">{{ row.placeholder ? '' : formatPrice(row.price) }}</span>
-              <span>{{ row.placeholder ? '' : formatNumber(row.quantity, 5) }}</span>
-              <span>{{ row.placeholder ? '' : formatCompact(depthAmount(row), 2) }}</span>
+              <span class="price">{{ row.placeholder ? '' : formatPrice(row.price, priceDisplayDigits) }}</span>
+              <span>{{ row.placeholder ? '' : formatQuantity(row.quantity, quantityDisplayDigits) }}</span>
+              <span>{{ row.placeholder ? '' : formatCompact(row.amount, 2) }}</span>
             </div>
           </div>
           <div class="market-mid-price">
@@ -1746,13 +1940,13 @@ function applyInitialViewFromUrl() {
               <div class="flex items-center gap-2">
                 <ArrowDown v-if="marketTrend < 0" class="h-5 w-5 text-[#f6465d]" />
                 <ArrowUp v-else-if="marketTrend > 0" class="h-5 w-5 text-[#2ebd85]" />
-                <div class="market-mid-value" :class="marketPriceClass">{{ formatPrice(marketPrice) }}</div>
+                <div class="market-mid-value" :class="marketPriceClass">{{ formatPrice(marketPrice, priceDisplayDigits) }}</div>
               </div>
-              <div class="mt-1 text-xs text-slate-400">≈ ${{ formatPrice(marketPrice) }}</div>
+              <div class="mt-1 text-xs text-slate-400">≈ ${{ formatPrice(marketPrice, priceDisplayDigits) }}</div>
             </div>
             <div class="flex items-center gap-3">
               <div class="text-right text-[11px] leading-4 text-slate-400">
-                Spread<br /><span class="font-mono text-slate-700">{{ formatPrice(spread) }}</span>
+                Spread<br /><span class="font-mono text-slate-700">{{ formatPrice(spread, priceDisplayDigits) }}</span>
               </div>
               <ChevronRight class="h-4 w-4 text-slate-400" />
             </div>
@@ -1769,9 +1963,9 @@ function applyInitialViewFromUrl() {
               :class="{ 'orderbook-row--placeholder': row.placeholder }"
             >
               <span class="depth-fill bid-fill" :style="{ width: `${row.barPercent}%` }" />
-              <span class="price">{{ row.placeholder ? '' : formatPrice(row.price) }}</span>
-              <span>{{ row.placeholder ? '' : formatNumber(row.quantity, 5) }}</span>
-              <span>{{ row.placeholder ? '' : formatCompact(depthAmount(row), 2) }}</span>
+              <span class="price">{{ row.placeholder ? '' : formatPrice(row.price, priceDisplayDigits) }}</span>
+              <span>{{ row.placeholder ? '' : formatQuantity(row.quantity, quantityDisplayDigits) }}</span>
+              <span>{{ row.placeholder ? '' : formatCompact(row.amount, 2) }}</span>
             </div>
           </div>
           <div class="border-t border-line px-5 py-2 text-xs text-emerald-600">系统连接稳定</div>
@@ -1899,7 +2093,7 @@ function applyInitialViewFromUrl() {
               <div class="min-w-0">
                 <div class="flex items-baseline gap-2 sm:gap-3">
                   <h1 class="text-xl font-semibold leading-none sm:text-2xl">{{ marketDisplaySymbol }}</h1>
-                  <span class="market-ticker-price text-emerald-600">{{ formatPrice(marketPrice) }}</span>
+                  <span class="market-ticker-price text-emerald-600">{{ formatPrice(marketPrice, priceDisplayDigits) }}</span>
                 </div>
                 <div class="mt-1 text-xs text-slate-400">{{ marketBaseAsset }}价格 ↗</div>
               </div>
@@ -1922,30 +2116,30 @@ function applyInitialViewFromUrl() {
                 <button
                   v-for="item in intervals"
                   :key="item"
-                  class="text-xs font-semibold"
-                  :class="marketInterval === item ? 'text-slate-900' : 'text-slate-400'"
+                  class="chart-chip"
+                  :class="marketInterval === item ? 'chart-chip--active' : ''"
                   @click="setMarketInterval(item)"
                 >
                   {{ item }}
                 </button>
                 <span class="h-4 w-px bg-line" />
                 <button
-                  class="text-xs font-semibold"
-                  :class="chartMode === 'basic' ? 'text-slate-900' : 'text-slate-400'"
+                  class="chart-chip"
+                  :class="chartMode === 'basic' ? 'chart-chip--active' : ''"
                   @click="setChartMode('basic')"
                 >
                   基本版
                 </button>
                 <button
-                  class="text-xs font-semibold"
-                  :class="chartMode === 'trading' ? 'text-slate-900' : 'text-slate-400'"
+                  class="chart-chip"
+                  :class="chartMode === 'trading' ? 'chart-chip--active' : ''"
                   @click="setChartMode('trading')"
                 >
                   Trading View
                 </button>
                 <button
-                  class="text-xs font-semibold"
-                  :class="chartMode === 'depth' ? 'text-slate-900' : 'text-slate-400'"
+                  class="chart-chip"
+                  :class="chartMode === 'depth' ? 'chart-chip--active' : ''"
                   @click="setChartMode('depth')"
                 >
                   深度图
@@ -2002,101 +2196,177 @@ function applyInitialViewFromUrl() {
 
           <section v-if="showMarketOrderTicket" class="market-order-ticket">
             <div class="market-ticket-header">
-              <div class="market-ticket-tabs">
-                <button class="market-ticket-tab market-ticket-tab--active">现货</button>
-                <span class="market-ticket-tab market-ticket-tab--disabled">杠杆</span>
-                <span class="market-ticket-tab market-ticket-tab--disabled">限价止盈止损</span>
+              <div class="market-order-type-tabs">
+                <button
+                  v-for="item in orderTicketTypes"
+                  :key="item.id"
+                  class="market-order-type-tab"
+                  :class="[
+                    ticketType === item.id ? 'market-order-type-tab--active' : '',
+                    item.enabled ? '' : 'market-order-type-tab--disabled',
+                  ]"
+                  :disabled="!item.enabled"
+                  :title="item.enabled ? '' : '即将上线'"
+                  @click="item.enabled && (ticketType = item.id)"
+                >
+                  {{ item.label }}
+                </button>
               </div>
               <div class="market-ticket-rules">
-                min {{ formatNumber(minOrderNotional, 4) }} {{ marketQuote }} · step {{ formatNumber(quantityStepSize, 8) }} {{ marketBaseAsset }} · tick {{ formatNumber(priceTickSize, 8) }}
+                min {{ formatNumber(minOrderNotional, 2) }} {{ marketQuote }} · step {{ formatNumber(quantityStepSize, 8) }} · tick {{ formatNumber(priceTickSize, 8) }}
               </div>
               <label class="market-ticket-confirm">
                 <input v-model="orderForm.confirm" type="checkbox" />
                 <span>Demo确认</span>
               </label>
             </div>
-            <div class="grid gap-5 p-5 xl:grid-cols-2">
-              <div class="space-y-3">
-                <div class="market-order-type-tabs">
+            <div class="market-ticket-grid">
+              <div class="market-ticket-col market-ticket-col--buy">
+                <div class="market-ticket-avail">
+                  <span>可用</span>
+                  <strong class="font-mono">{{ formatNumber(quoteBalance.free, 2) }} {{ marketQuote }}</strong>
+                </div>
+                <label class="market-field" :class="{ 'market-field--muted': !isLimitTicket }">
+                  <span class="market-field-label">价格</span>
+                  <input
+                    :value="isLimitTicket ? buyTicket.price : ''"
+                    type="number"
+                    inputmode="decimal"
+                    :step="priceTickSize"
+                    :disabled="!isLimitTicket"
+                    :placeholder="isLimitTicket ? '限价' : '市价'"
+                    class="market-field-input"
+                    @input="buyTicket.price = $event.target.value; onTicketPriceInput('BUY')"
+                  />
+                  <button v-if="isLimitTicket" type="button" class="market-field-suffix" @click="fillTicketPrice('BUY')">最新</button>
+                  <span v-else class="market-field-unit">{{ marketQuote }}</span>
+                </label>
+                <label class="market-field">
+                  <span class="market-field-label">数量</span>
+                  <input
+                    v-model="buyTicket.quantity"
+                    type="number"
+                    inputmode="decimal"
+                    :step="quantityStepSize"
+                    :disabled="!isLimitTicket"
+                    :placeholder="isLimitTicket ? '数量' : '按成交额自动计算'"
+                    class="market-field-input"
+                    @input="onTicketQuantityInput('BUY')"
+                  />
+                  <span class="market-field-unit">{{ marketBaseAsset }}</span>
+                </label>
+                <label class="market-field">
+                  <span class="market-field-label">成交额</span>
+                  <input
+                    v-model="buyTicket.amount"
+                    type="number"
+                    inputmode="decimal"
+                    :step="quoteAmountStep"
+                    :placeholder="isLimitTicket ? '价格 × 数量' : '买入金额'"
+                    class="market-field-input"
+                    @input="onTicketAmountInput('BUY')"
+                  />
+                  <span class="market-field-unit">{{ marketQuote }}</span>
+                </label>
+                <div class="market-percent-row">
                   <button
-                    v-for="item in orderTicketTypes"
-                    :key="`buy-${item.id}`"
-                    class="market-order-type-tab"
-                    :class="buyTicketType === item.id ? 'market-order-type-tab--active' : ''"
-                    @click="buyTicketType = item.id"
+                    v-for="mark in orderTicketMarks"
+                    :key="`buy-mark-${mark}`"
+                    type="button"
+                    class="market-percent-chip"
+                    :class="{ 'market-percent-chip--active': buyTicket.percent === mark && mark > 0 }"
+                    @click="applyTicketPercent('BUY', mark)"
                   >
-                    {{ item.label }}
+                    {{ mark }}%
                   </button>
                 </div>
-                <div class="market-input-row"><span>价格</span><strong>{{ formatPrice(marketPrice) }} {{ marketQuote }}</strong></div>
-                <div class="market-input-row"><span>成交额</span><strong>{{ formatNumber(buyQuoteAmount, 4) }} {{ marketQuote }}</strong></div>
-                <div class="market-input-row"><span>预计数量</span><strong>{{ formatNumber(buyBaseQuantity, 8) }} {{ marketBaseAsset }}</strong></div>
-                <div class="market-ticket-slider">
-                  <input v-model.number="buyTicketPercent" type="range" min="0" max="100" step="25" class="market-range" />
-                  <div class="market-slider-marks">
-                    <button
-                      v-for="mark in orderTicketMarks"
-                      :key="`buy-mark-${mark}`"
-                      class="market-slider-mark"
-                      @click="buyTicketPercent = mark"
-                    >
-                      {{ mark }}%
-                    </button>
-                  </div>
-                </div>
-                <div class="grid gap-1 text-xs text-slate-500">
-                  <div class="flex justify-between"><span>可用</span><strong class="font-mono text-slate-700">{{ formatNumber(quoteBalance.free, quoteAssetPrecision) }} {{ marketQuote }}</strong></div>
-                  <div class="flex justify-between"><span>冻结</span><strong class="font-mono text-slate-700">{{ formatNumber(quoteBalance.locked, 8) }} {{ marketQuote }}</strong></div>
-                  <div class="flex justify-between"><span>最小成交额</span><strong class="font-mono text-slate-700">{{ formatNumber(minOrderNotional, 4) }} {{ marketQuote }}</strong></div>
+                <div class="market-ticket-estimate">
+                  <span>预计</span>
+                  <span class="font-mono">{{ formatNumber(buyOrderQuantity, 8) }} {{ marketBaseAsset }} · {{ formatNumber(buyOrderAmount, 2) }} {{ marketQuote }}</span>
                 </div>
                 <button
-                  class="h-12 w-full bg-emerald-500 font-semibold text-white disabled:cursor-not-allowed disabled:opacity-45"
+                  class="market-submit market-submit--buy"
                   :disabled="loading.order || !quickBuyReady"
+                  :title="quickBuyReady ? '' : buyValidation.reason"
                   @click="placeQuickDemoOrder('BUY')"
                 >
-                  {{ loading.order ? '处理中...' : `买入${marketBaseAsset}` }}
+                  {{ loading.order ? '处理中...' : `买入 ${marketBaseAsset}` }}
                 </button>
+                <div class="market-submit-hint" :class="{ 'is-warning': !quickBuyReady }">
+                  {{ quickBuyReady ? '可提交 Demo 订单' : buyValidation.reason }}
+                </div>
               </div>
-              <div class="space-y-3">
-                <div class="market-order-type-tabs">
+
+              <div class="market-ticket-col market-ticket-col--sell">
+                <div class="market-ticket-avail">
+                  <span>可用</span>
+                  <strong class="font-mono">{{ formatNumber(baseBalance.free, baseAssetPrecision) }} {{ marketBaseAsset }}</strong>
+                </div>
+                <label class="market-field" :class="{ 'market-field--muted': !isLimitTicket }">
+                  <span class="market-field-label">价格</span>
+                  <input
+                    :value="isLimitTicket ? sellTicket.price : ''"
+                    type="number"
+                    inputmode="decimal"
+                    :step="priceTickSize"
+                    :disabled="!isLimitTicket"
+                    :placeholder="isLimitTicket ? '限价' : '市价'"
+                    class="market-field-input"
+                    @input="sellTicket.price = $event.target.value; onTicketPriceInput('SELL')"
+                  />
+                  <button v-if="isLimitTicket" type="button" class="market-field-suffix" @click="fillTicketPrice('SELL')">最新</button>
+                  <span v-else class="market-field-unit">{{ marketQuote }}</span>
+                </label>
+                <label class="market-field">
+                  <span class="market-field-label">数量</span>
+                  <input
+                    v-model="sellTicket.quantity"
+                    type="number"
+                    inputmode="decimal"
+                    :step="quantityStepSize"
+                    placeholder="卖出数量"
+                    class="market-field-input"
+                    @input="onTicketQuantityInput('SELL')"
+                  />
+                  <span class="market-field-unit">{{ marketBaseAsset }}</span>
+                </label>
+                <label class="market-field market-field--muted">
+                  <span class="market-field-label">成交额</span>
+                  <input
+                    :value="formatNumber(sellOrderAmount, 2)"
+                    type="text"
+                    readonly
+                    class="market-field-input"
+                  />
+                  <span class="market-field-unit">{{ marketQuote }}</span>
+                </label>
+                <div class="market-percent-row">
                   <button
-                    v-for="item in orderTicketTypes"
-                    :key="`sell-${item.id}`"
-                    class="market-order-type-tab"
-                    :class="sellTicketType === item.id ? 'market-order-type-tab--active' : ''"
-                    @click="sellTicketType = item.id"
+                    v-for="mark in orderTicketMarks"
+                    :key="`sell-mark-${mark}`"
+                    type="button"
+                    class="market-percent-chip"
+                    :class="{ 'market-percent-chip--active': sellTicket.percent === mark && mark > 0 }"
+                    @click="applyTicketPercent('SELL', mark)"
                   >
-                    {{ item.label }}
+                    {{ mark }}%
                   </button>
                 </div>
-                <div class="market-input-row"><span>价格</span><strong>{{ formatPrice(marketPrice) }} {{ marketQuote }}</strong></div>
-                <div class="market-input-row"><span>数量</span><strong>{{ formatNumber(sellBaseQuantity, 8) }} {{ marketBaseAsset }}</strong></div>
-                <div class="market-input-row"><span>预计成交额</span><strong>{{ formatNumber(sellQuoteAmount, 4) }} {{ marketQuote }}</strong></div>
-                <div class="market-ticket-slider">
-                  <input v-model.number="sellTicketPercent" type="range" min="0" max="100" step="25" class="market-range" />
-                  <div class="market-slider-marks">
-                    <button
-                      v-for="mark in orderTicketMarks"
-                      :key="`sell-mark-${mark}`"
-                      class="market-slider-mark"
-                      @click="sellTicketPercent = mark"
-                    >
-                      {{ mark }}%
-                    </button>
-                  </div>
-                </div>
-                <div class="grid gap-1 text-xs text-slate-500">
-                  <div class="flex justify-between"><span>可用</span><strong class="font-mono text-slate-700">{{ formatNumber(baseBalance.free, baseAssetPrecision) }} {{ marketBaseAsset }}</strong></div>
-                  <div class="flex justify-between"><span>冻结</span><strong class="font-mono text-slate-700">{{ formatNumber(baseBalance.locked, 8) }} {{ marketBaseAsset }}</strong></div>
-                  <div class="flex justify-between"><span>最小数量</span><strong class="font-mono text-slate-700">{{ formatNumber(minOrderQuantity, baseAssetPrecision) }} {{ marketBaseAsset }}</strong></div>
+                <div class="market-ticket-estimate">
+                  <span>预计</span>
+                  <span class="font-mono">{{ formatNumber(sellOrderQuantity, 8) }} {{ marketBaseAsset }} · {{ formatNumber(sellOrderAmount, 2) }} {{ marketQuote }}</span>
                 </div>
                 <button
-                  class="h-12 w-full bg-rose-500 font-semibold text-white disabled:cursor-not-allowed disabled:opacity-45"
+                  class="market-submit market-submit--sell"
                   :disabled="loading.order || !quickSellReady"
+                  :title="quickSellReady ? '' : sellValidation.reason"
                   @click="placeQuickDemoOrder('SELL')"
                 >
-                  {{ loading.order ? '处理中...' : `卖出${marketBaseAsset}` }}
+                  {{ loading.order ? '处理中...' : `卖出 ${marketBaseAsset}` }}
                 </button>
+                <div class="market-submit-hint" :class="{ 'is-warning': !quickSellReady }">
+                  {{ quickSellReady ? '可提交 Demo 订单' : sellValidation.reason }}
+                </div>
               </div>
             </div>
           </section>
@@ -2104,6 +2374,10 @@ function applyInitialViewFromUrl() {
 
         <section v-if="activeView === 'backtests'">
           <BacktestWorkbench />
+        </section>
+
+        <section v-if="activeView === 'futures'">
+          <FuturesWorkbench />
         </section>
 
         <section v-if="activeView === 'orders'" class="grid gap-4 xl:grid-cols-[420px_minmax(0,1fr)]">
@@ -2510,8 +2784,8 @@ function applyInitialViewFromUrl() {
                 class="market-trade-row"
                 :class="{ 'market-placeholder-row': trade.placeholder }"
               >
-                <span class="font-mono" :class="trade.isBuyerMaker ? 'text-rose-500' : 'text-emerald-500'">{{ trade.placeholder ? '' : formatPrice(trade.price) }}</span>
-                <span class="text-right font-mono text-slate-700">{{ trade.placeholder ? '' : formatNumber(trade.quantity, 5) }}</span>
+                <span class="font-mono" :class="trade.isBuyerMaker ? 'text-rose-500' : 'text-emerald-500'">{{ trade.placeholder ? '' : formatPrice(trade.price, priceDisplayDigits) }}</span>
+                <span class="text-right font-mono text-slate-700">{{ trade.placeholder ? '' : formatQuantity(trade.quantity, quantityDisplayDigits) }}</span>
                 <span class="text-right text-slate-500">{{ trade.placeholder ? '' : formatClock(trade.time) }}</span>
               </div>
               <div v-if="!marketTradeHasRows" class="market-empty-overlay">{{ marketTradeEmptyText }}</div>

@@ -1,6 +1,7 @@
 import asyncio
 import json
 import time
+import urllib.error
 import urllib.request
 import zipfile
 from datetime import date, datetime, timezone
@@ -12,6 +13,38 @@ from spot_mvp.network import ensure_binance_no_proxy
 BINANCE_REST_BASE_URL = "https://api.binance.com"
 BINANCE_PUBLIC_DATA_BASE_URL = "https://data.binance.vision/data/spot"
 BINANCE_WS_BASE_URL = "wss://stream.binance.com:9443/stream"
+
+BINANCE_RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
+BINANCE_MAX_RETRY_ATTEMPTS = 3
+BINANCE_RETRY_BACKOFF_SECONDS = 1.0
+
+
+def _parse_retry_after_seconds(value: str | None) -> float | None:
+    if not value:
+        return None
+    try:
+        return max(0.0, float(value))
+    except ValueError:
+        return None
+
+
+def _urlopen_with_retry(request: urllib.request.Request, *, timeout: float):
+    for attempt in range(BINANCE_MAX_RETRY_ATTEMPTS):
+        is_last_attempt = attempt == BINANCE_MAX_RETRY_ATTEMPTS - 1
+        try:
+            return urllib.request.urlopen(request, timeout=timeout)
+        except urllib.error.HTTPError as exc:
+            if exc.code not in BINANCE_RETRYABLE_STATUS_CODES or is_last_attempt:
+                raise
+            delay = _parse_retry_after_seconds(exc.headers.get("Retry-After") if exc.headers else None)
+            if delay is None:
+                delay = BINANCE_RETRY_BACKOFF_SECONDS * (2**attempt)
+        except urllib.error.URLError:
+            if is_last_attempt:
+                raise
+            delay = BINANCE_RETRY_BACKOFF_SECONDS * (2**attempt)
+        time.sleep(delay)
+    raise AssertionError("unreachable")  # pragma: no cover
 
 
 def utc_date(value: str) -> date:
@@ -32,7 +65,7 @@ def date_range(start: date, end: date) -> list[date]:
 def fetch_json(url: str) -> Any:
     ensure_binance_no_proxy()
     request = urllib.request.Request(url, headers={"User-Agent": "spot-mvp/0.1"})
-    with urllib.request.urlopen(request, timeout=30) as response:
+    with _urlopen_with_retry(request, timeout=30) as response:
         return json.loads(response.read().decode("utf-8"))
 
 
@@ -69,7 +102,7 @@ def download_public_zip(
     ensure_binance_no_proxy()
     path = output_dir / name
     request = urllib.request.Request(url, headers={"User-Agent": "spot-mvp/0.1"})
-    with urllib.request.urlopen(request, timeout=60) as response:
+    with _urlopen_with_retry(request, timeout=60) as response:
         path.write_bytes(response.read())
     return path
 

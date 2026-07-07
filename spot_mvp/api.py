@@ -1,5 +1,6 @@
 import asyncio
 import json
+import math
 import re
 import time
 import uuid
@@ -8,7 +9,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import httpx
-from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
@@ -23,6 +24,13 @@ from binance_sdk_spot.rest_api.models import (
     OrderTestTypeEnum,
 )
 
+from binance_sdk_derivatives_trading_usds_futures.rest_api.models import (
+    ChangeMarginTypeMarginTypeEnum,
+    NewOrderPositionSideEnum,
+    NewOrderSideEnum as FuturesNewOrderSideEnum,
+    NewOrderTimeInForceEnum as FuturesNewOrderTimeInForceEnum,
+)
+
 from .binance_gateway import BINANCE_INTERFACE_COVERAGE, public_rest_gateway
 from .cli import (
     API_KEY_ENV,
@@ -31,6 +39,13 @@ from .cli import (
     build_client,
     response_payload,
     to_jsonable,
+)
+from .futures_gateway import (
+    FUTURES_DEMO_REST_BASE_URL,
+    FUTURES_PUBLIC_WS_BASE_URLS,
+    build_futures_client,
+    futures_public_rest_gateway,
+    futures_response_payload,
 )
 from .network import ensure_binance_no_proxy
 
@@ -68,6 +83,9 @@ MARKET_BASE_PRIORITY = [
 SYMBOL_RE = re.compile(r"^[A-Z0-9]{3,20}$")
 ASSET_RE = re.compile(r"^[A-Z0-9]{1,20}$")
 BACKTEST_TASKS: dict[str, dict[str, Any]] = {}
+BACKTEST_TASK_TERMINAL_STATUSES = {"completed", "failed", "cancelled"}
+BACKTEST_TASK_TTL_SECONDS = 3600
+BACKTEST_TASK_MAX_COUNT = 200
 
 app = FastAPI(title="Liang Trading Workbench API", version="0.1.0")
 app.add_middleware(
@@ -107,6 +125,47 @@ class OrderRequest(BaseModel):
 class CancelAllOrdersRequest(BaseModel):
     symbol: str = "BTCUSDT"
     recv_window: float = Field(default=5000, alias="recvWindow")
+    confirm: bool = False
+
+
+class FuturesOrderRequest(BaseModel):
+    symbol: str = "BTCUSDT"
+    side: Literal["BUY", "SELL"]
+    position_side: Literal["BOTH", "LONG", "SHORT"] = Field(
+        default="BOTH", alias="positionSide"
+    )
+    type: Literal["MARKET", "LIMIT"] = "MARKET"
+    quantity: float | None = None
+    price: float | None = None
+    time_in_force: Literal["GTC", "IOC", "FOK", "GTX"] | None = Field(
+        default=None, alias="timeInForce"
+    )
+    reduce_only: bool = Field(default=False, alias="reduceOnly")
+    recv_window: int = Field(default=5000, alias="recvWindow")
+    confirm: bool = False
+
+
+class FuturesCancelAllRequest(BaseModel):
+    symbol: str = "BTCUSDT"
+    recv_window: int = Field(default=5000, alias="recvWindow")
+    confirm: bool = False
+
+
+class FuturesLeverageRequest(BaseModel):
+    symbol: str = "BTCUSDT"
+    leverage: int = Field(default=20, ge=1, le=125)
+    recv_window: int = Field(default=5000, alias="recvWindow")
+
+
+class FuturesMarginTypeRequest(BaseModel):
+    symbol: str = "BTCUSDT"
+    margin_type: Literal["ISOLATED", "CROSSED"] = Field(alias="marginType")
+    recv_window: int = Field(default=5000, alias="recvWindow")
+
+
+class FuturesPositionModeRequest(BaseModel):
+    dual_side_position: bool = Field(alias="dualSidePosition")
+    recv_window: int = Field(default=5000, alias="recvWindow")
     confirm: bool = False
 
 
@@ -848,6 +907,557 @@ def cancel_all_orders(request: CancelAllOrdersRequest) -> dict[str, Any]:
         raise _http_error(exc)
 
 
+# ---------------------------------------------------------------------------
+# USD-M Futures (合约) — public market data from fapi.binance.com, signed
+# account/order calls against demo-fapi.binance.com. Hedge (dual-side) mode.
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/futures/klines")
+async def futures_klines(
+    symbol: str = "BTCUSDT",
+    interval: str = "1m",
+    limit: int = Query(default=500, ge=1, le=1000),
+) -> dict[str, Any]:
+    try:
+        symbol = _market_symbol(symbol)
+        _market_interval(interval)
+        klines = await futures_public_rest_gateway().klines(symbol=symbol, interval=interval, limit=limit)
+        return {
+            "symbol": symbol,
+            "interval": interval,
+            "klines": [normalize_kline_row(item, symbol=symbol, interval=interval) for item in klines],
+        }
+    except (httpx.HTTPError, ValueError) as exc:
+        raise _http_error(exc)
+
+
+@app.get("/api/futures/ticker24")
+async def futures_ticker24(symbol: str = "BTCUSDT") -> dict[str, Any]:
+    try:
+        symbol = _market_symbol(symbol)
+        payload = await futures_public_rest_gateway().ticker_24hr(symbol=symbol)
+        return normalize_ticker24(payload)
+    except (httpx.HTTPError, ValueError) as exc:
+        raise _http_error(exc)
+
+
+@app.get("/api/futures/depth")
+async def futures_depth(
+    symbol: str = "BTCUSDT",
+    limit: int = Query(default=100, ge=5, le=1000),
+) -> dict[str, Any]:
+    try:
+        symbol = _market_symbol(symbol)
+        payload = await futures_public_rest_gateway().depth(symbol=symbol, limit=_market_depth_limit(limit))
+        return normalize_depth_snapshot(payload, symbol=symbol)
+    except (httpx.HTTPError, ValueError) as exc:
+        raise _http_error(exc)
+
+
+@app.get("/api/futures/recent-trades")
+async def futures_recent_trades(
+    symbol: str = "BTCUSDT",
+    limit: int = Query(default=40, ge=1, le=1000),
+) -> dict[str, Any]:
+    try:
+        symbol = _market_symbol(symbol)
+        payload = await futures_public_rest_gateway().agg_trades(symbol=symbol, limit=limit)
+        return {
+            "symbol": symbol,
+            "trades": [normalize_agg_trade(item, symbol=symbol) for item in payload],
+        }
+    except (httpx.HTTPError, ValueError) as exc:
+        raise _http_error(exc)
+
+
+@app.get("/api/futures/mark-price")
+async def futures_mark_price(symbol: str = "BTCUSDT") -> dict[str, Any]:
+    try:
+        symbol = _market_symbol(symbol)
+        payload = await futures_public_rest_gateway().premium_index(symbol=symbol)
+        return normalize_futures_mark_price(payload)
+    except (httpx.HTTPError, ValueError) as exc:
+        raise _http_error(exc)
+
+
+@app.get("/api/futures/symbols")
+async def futures_symbols(
+    quote_asset: str = Query(default="USDT", alias="quoteAsset"),
+    limit: int = Query(default=300, ge=1, le=2000),
+) -> dict[str, Any]:
+    try:
+        quote_asset = _market_asset(quote_asset)
+        symbols = await fetch_futures_symbols(quote_asset=quote_asset, limit=limit)
+        return {"quoteAsset": quote_asset, "symbols": symbols}
+    except (httpx.HTTPError, ValueError) as exc:
+        raise _http_error(exc)
+
+
+@app.get("/api/futures/symbol-info")
+async def futures_symbol_info(symbol: str = "BTCUSDT") -> dict[str, Any]:
+    try:
+        symbol = _market_symbol(symbol)
+        payload = await futures_public_rest_gateway().exchange_info()
+        items = payload.get("symbols", [])
+        match = next((item for item in items if item.get("symbol") == symbol), None)
+        if match is None:
+            raise ValueError(f"Symbol not found: {symbol}")
+        return normalize_futures_symbol_rules(match)
+    except (httpx.HTTPError, ValueError) as exc:
+        raise _http_error(exc)
+
+
+@app.get("/api/futures/account")
+def futures_account() -> dict[str, Any]:
+    try:
+        client = build_futures_client(require_credentials=True)
+        account = to_jsonable(client.rest_api.account_information_v3().data())
+        return normalize_futures_account(account)
+    except (BinanceSDKError, RuntimeError, ValueError) as exc:
+        raise _http_error(exc)
+
+
+@app.get("/api/futures/positions")
+def futures_positions(symbol: str | None = None) -> dict[str, Any]:
+    try:
+        client = build_futures_client(require_credentials=True)
+        kwargs = {"symbol": _market_symbol(symbol)} if symbol else {}
+        rows = to_jsonable(client.rest_api.position_information_v3(**kwargs).data())
+        if not isinstance(rows, list):
+            rows = []
+        positions = [normalize_futures_position(item) for item in rows]
+        positions = [item for item in positions if item["positionAmt"] != 0]
+        return {"baseUrl": FUTURES_DEMO_REST_BASE_URL, "positions": positions}
+    except (BinanceSDKError, RuntimeError, ValueError) as exc:
+        raise _http_error(exc)
+
+
+@app.get("/api/futures/position-mode")
+def futures_position_mode() -> dict[str, Any]:
+    try:
+        client = build_futures_client(require_credentials=True)
+        data = to_jsonable(client.rest_api.get_current_position_mode().data())
+        return {"dualSidePosition": bool(data.get("dualSidePosition"))}
+    except (BinanceSDKError, RuntimeError, ValueError) as exc:
+        raise _http_error(exc)
+
+
+@app.get("/api/futures/orders/open")
+def futures_open_orders(symbol: str = "BTCUSDT") -> dict[str, Any]:
+    try:
+        symbol = _market_symbol(symbol)
+        client = build_futures_client(require_credentials=True)
+        rows = to_jsonable(client.rest_api.current_all_open_orders(symbol=symbol).data())
+        if not isinstance(rows, list):
+            rows = []
+        return {
+            "baseUrl": FUTURES_DEMO_REST_BASE_URL,
+            "data": [normalize_futures_order(item) for item in rows],
+        }
+    except (BinanceSDKError, RuntimeError, ValueError) as exc:
+        raise _http_error(exc)
+
+
+@app.get("/api/futures/orders/history")
+def futures_order_history(
+    symbol: str = "BTCUSDT",
+    limit: int = Query(default=100, ge=1, le=1000),
+) -> dict[str, Any]:
+    try:
+        symbol = _market_symbol(symbol)
+        client = build_futures_client(require_credentials=True)
+        rows = to_jsonable(client.rest_api.all_orders(symbol=symbol, limit=limit).data())
+        if not isinstance(rows, list):
+            rows = []
+        return {
+            "baseUrl": FUTURES_DEMO_REST_BASE_URL,
+            "data": [normalize_futures_order(item) for item in rows],
+        }
+    except (BinanceSDKError, RuntimeError, ValueError) as exc:
+        raise _http_error(exc)
+
+
+@app.post("/api/futures/orders/place")
+def futures_place_order(order: FuturesOrderRequest) -> dict[str, Any]:
+    if not order.confirm:
+        raise HTTPException(
+            status_code=400,
+            detail="Demo futures order refused without confirm=true.",
+        )
+    try:
+        client = build_futures_client(require_credentials=True)
+        return futures_response_payload(
+            client.rest_api.new_order(
+                symbol=_market_symbol(order.symbol),
+                side=FuturesNewOrderSideEnum(order.side),
+                type=order.type,
+                position_side=NewOrderPositionSideEnum(order.position_side),
+                time_in_force=(
+                    FuturesNewOrderTimeInForceEnum(order.time_in_force)
+                    if order.time_in_force
+                    else None
+                ),
+                quantity=order.quantity,
+                price=order.price,
+                reduce_only=("true" if order.reduce_only else None),
+                recv_window=order.recv_window,
+            )
+        )
+    except (BinanceSDKError, RuntimeError, ValueError) as exc:
+        raise _http_error(exc)
+
+
+@app.post("/api/futures/orders/cancel-all")
+def futures_cancel_all(request: FuturesCancelAllRequest) -> dict[str, Any]:
+    if not request.confirm:
+        raise HTTPException(
+            status_code=400,
+            detail="Demo futures cancel-all refused without confirm=true.",
+        )
+    try:
+        client = build_futures_client(require_credentials=True)
+        return futures_response_payload(
+            client.rest_api.cancel_all_open_orders(
+                symbol=_market_symbol(request.symbol),
+                recv_window=request.recv_window,
+            )
+        )
+    except (BinanceSDKError, RuntimeError, ValueError) as exc:
+        raise _http_error(exc)
+
+
+@app.post("/api/futures/leverage")
+def futures_change_leverage(request: FuturesLeverageRequest) -> dict[str, Any]:
+    try:
+        client = build_futures_client(require_credentials=True)
+        return futures_response_payload(
+            client.rest_api.change_initial_leverage(
+                symbol=_market_symbol(request.symbol),
+                leverage=request.leverage,
+                recv_window=request.recv_window,
+            )
+        )
+    except (BinanceSDKError, RuntimeError, ValueError) as exc:
+        raise _http_error(exc)
+
+
+@app.post("/api/futures/margin-type")
+def futures_change_margin_type(request: FuturesMarginTypeRequest) -> dict[str, Any]:
+    try:
+        client = build_futures_client(require_credentials=True)
+        return futures_response_payload(
+            client.rest_api.change_margin_type(
+                symbol=_market_symbol(request.symbol),
+                margin_type=ChangeMarginTypeMarginTypeEnum(request.margin_type),
+                recv_window=request.recv_window,
+            )
+        )
+    except (BinanceSDKError, RuntimeError, ValueError) as exc:
+        raise _http_error(exc)
+
+
+@app.post("/api/futures/position-mode")
+def futures_set_position_mode(request: FuturesPositionModeRequest) -> dict[str, Any]:
+    if not request.confirm:
+        raise HTTPException(
+            status_code=400,
+            detail="Demo futures position-mode change refused without confirm=true.",
+        )
+    try:
+        client = build_futures_client(require_credentials=True)
+        return futures_response_payload(
+            client.rest_api.change_position_mode(
+                dual_side_position=("true" if request.dual_side_position else "false"),
+                recv_window=request.recv_window,
+            )
+        )
+    except (BinanceSDKError, RuntimeError, ValueError) as exc:
+        raise _http_error(exc)
+
+
+@app.websocket("/ws/futures")
+async def futures_ws(
+    websocket: WebSocket,
+    symbol: str = "BTCUSDT",
+    interval: str = "1m",
+    depth: int = 20,
+    includeDepth: bool = True,
+    includeKline: bool = True,
+    includeTrades: bool = True,
+    includeMarkPrice: bool = False,
+) -> None:
+    await websocket.accept()
+    try:
+        symbol = _market_symbol(symbol)
+        if includeKline:
+            _market_interval(interval)
+        if includeDepth:
+            _market_depth(depth)
+        streams = build_futures_stream_names(
+            symbol,
+            interval,
+            depth,
+            include_depth=includeDepth,
+            include_kline=includeKline,
+            include_trades=includeTrades,
+            include_mark_price=includeMarkPrice,
+        )
+    except ValueError as exc:
+        await websocket.send_json({"type": "error", "message": str(exc)})
+        await websocket.close(code=1008)
+        return
+
+    await websocket.send_json(
+        {"type": "status", "status": "connecting", "symbol": symbol, "interval": interval}
+    )
+
+    try:
+        ensure_binance_no_proxy()
+        async with connect_public_futures_stream(streams) as upstream:
+            await websocket.send_json(
+                {"type": "status", "status": "live", "symbol": symbol, "interval": interval}
+            )
+            while True:
+                message = await upstream.recv()
+                event = normalize_market_stream_message(message)
+                if event:
+                    await websocket.send_json(event)
+                await asyncio.sleep(0)
+    except WebSocketDisconnect:
+        return
+    except Exception as exc:
+        try:
+            await websocket.send_json({"type": "error", "message": str(exc)})
+        except RuntimeError:
+            return
+        await websocket.close()
+
+
+@asynccontextmanager
+async def connect_public_futures_stream(streams: str):
+    import websockets
+
+    last_error = None
+    for base_url in FUTURES_PUBLIC_WS_BASE_URLS:
+        url = f"{base_url}?streams={streams}"
+        try:
+            async with websockets.connect(
+                url,
+                ping_interval=20,
+                ping_timeout=20,
+                proxy=None,
+            ) as upstream:
+                yield upstream
+                return
+        except Exception as exc:  # pragma: no cover - network fallback path
+            last_error = exc
+    if last_error is None:
+        raise RuntimeError("No Binance futures public market stream endpoints configured.")
+    raise last_error
+
+
+def build_futures_stream_names(
+    symbol: str,
+    interval: str,
+    depth: int,
+    *,
+    include_depth: bool = True,
+    include_kline: bool = True,
+    include_trades: bool = True,
+    include_mark_price: bool = False,
+) -> str:
+    lower_symbol = symbol.lower()
+    streams: list[str] = []
+    if include_depth:
+        streams.append(f"{lower_symbol}@depth{depth}@100ms")
+    if include_kline:
+        streams.append(f"{lower_symbol}@kline_{interval}")
+    if include_trades:
+        streams.append(f"{lower_symbol}@aggTrade")
+    if include_mark_price:
+        streams.append(f"{lower_symbol}@markPrice@1s")
+    if not streams:
+        raise ValueError("At least one futures market stream must be enabled.")
+    return "/".join(streams)
+
+
+async def fetch_futures_symbols(quote_asset: str, limit: int) -> list[dict[str, Any]]:
+    gateway = futures_public_rest_gateway()
+    payload = await gateway.exchange_info()
+    ticker_payload = await gateway.ticker_24hr()
+    items = payload.get("symbols", [])
+    if not isinstance(items, list):
+        raise ValueError("Unexpected Binance futures exchangeInfo response.")
+    tickers: dict[str, dict[str, Any]] = {}
+    if isinstance(ticker_payload, list):
+        tickers = {
+            item.get("symbol"): normalize_ticker24(item)
+            for item in ticker_payload
+            if isinstance(item, dict) and item.get("symbol")
+        }
+    symbols = [
+        normalize_market_symbol_listing(
+            {
+                "symbol": item.get("symbol"),
+                "baseAsset": item.get("baseAsset"),
+                "quoteAsset": item.get("quoteAsset"),
+                "status": item.get("status"),
+            },
+            tickers.get(item.get("symbol")),
+        )
+        for item in items
+        if item.get("status") == "TRADING"
+        and item.get("contractType") == "PERPETUAL"
+        and item.get("quoteAsset") == quote_asset
+    ]
+    priority = {asset: index for index, asset in enumerate(MARKET_BASE_PRIORITY)}
+    symbols.sort(key=lambda item: (priority.get(item["baseAsset"], 999), item["baseAsset"]))
+    return symbols[:limit]
+
+
+def normalize_futures_mark_price(data: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "symbol": data.get("symbol"),
+        "markPrice": _optional_float(data.get("markPrice")) or 0.0,
+        "indexPrice": _optional_float(data.get("indexPrice")) or 0.0,
+        "estimatedSettlePrice": _optional_float(data.get("estimatedSettlePrice")),
+        "lastFundingRate": _optional_float(data.get("lastFundingRate")) or 0.0,
+        "interestRate": _optional_float(data.get("interestRate")),
+        "nextFundingTime": data.get("nextFundingTime"),
+        "time": data.get("time"),
+    }
+
+
+def normalize_futures_symbol_rules(data: dict[str, Any]) -> dict[str, Any]:
+    filters = {item.get("filterType"): item for item in data.get("filters", []) if isinstance(item, dict)}
+    price_filter = filters.get("PRICE_FILTER", {})
+    lot_size = filters.get("LOT_SIZE", {})
+    market_lot_size = filters.get("MARKET_LOT_SIZE", {})
+    min_notional = filters.get("MIN_NOTIONAL", {})
+    return {
+        "symbol": data.get("symbol"),
+        "baseAsset": data.get("baseAsset"),
+        "quoteAsset": data.get("quoteAsset"),
+        "marginAsset": data.get("marginAsset"),
+        "status": data.get("status"),
+        "contractType": data.get("contractType"),
+        "pricePrecision": data.get("pricePrecision"),
+        "quantityPrecision": data.get("quantityPrecision"),
+        "baseAssetPrecision": data.get("baseAssetPrecision"),
+        "quoteAssetPrecision": data.get("quotePrecision"),
+        "priceFilter": {
+            "minPrice": _optional_float(price_filter.get("minPrice")) or 0.0,
+            "maxPrice": _optional_float(price_filter.get("maxPrice")) or 0.0,
+            "tickSize": _optional_float(price_filter.get("tickSize")) or 0.0,
+        },
+        "lotSize": {
+            "minQty": _optional_float(lot_size.get("minQty")) or 0.0,
+            "maxQty": _optional_float(lot_size.get("maxQty")) or 0.0,
+            "stepSize": _optional_float(lot_size.get("stepSize")) or 0.0,
+        },
+        "marketLotSize": {
+            "minQty": _optional_float(market_lot_size.get("minQty")) or 0.0,
+            "maxQty": _optional_float(market_lot_size.get("maxQty")) or 0.0,
+            "stepSize": _optional_float(market_lot_size.get("stepSize")) or 0.0,
+        },
+        "notional": {
+            "minNotional": _optional_float(min_notional.get("notional")) or 0.0,
+        },
+    }
+
+
+def normalize_futures_account(data: dict[str, Any]) -> dict[str, Any]:
+    assets = data.get("assets", []) if isinstance(data.get("assets"), list) else []
+    return {
+        "baseUrl": FUTURES_DEMO_REST_BASE_URL,
+        "totalWalletBalance": _optional_float(data.get("totalWalletBalance")) or 0.0,
+        "totalMarginBalance": _optional_float(data.get("totalMarginBalance")) or 0.0,
+        "totalUnrealizedProfit": _optional_float(data.get("totalUnrealizedProfit")) or 0.0,
+        "availableBalance": _optional_float(data.get("availableBalance")) or 0.0,
+        "totalInitialMargin": _optional_float(data.get("totalInitialMargin")) or 0.0,
+        "totalMaintMargin": _optional_float(data.get("totalMaintMargin")) or 0.0,
+        "totalPositionInitialMargin": _optional_float(data.get("totalPositionInitialMargin")) or 0.0,
+        "totalOpenOrderInitialMargin": _optional_float(data.get("totalOpenOrderInitialMargin")) or 0.0,
+        "maxWithdrawAmount": _optional_float(data.get("maxWithdrawAmount")) or 0.0,
+        "assets": [
+            {
+                "asset": item.get("asset"),
+                "walletBalance": _optional_float(item.get("walletBalance")) or 0.0,
+                "marginBalance": _optional_float(item.get("marginBalance")) or 0.0,
+                "availableBalance": _optional_float(item.get("availableBalance")) or 0.0,
+                "unrealizedProfit": _optional_float(item.get("unrealizedProfit")) or 0.0,
+            }
+            for item in assets
+            if (_optional_float(item.get("walletBalance")) or 0.0) != 0.0
+            or (_optional_float(item.get("marginBalance")) or 0.0) != 0.0
+        ],
+    }
+
+
+def normalize_futures_position(data: dict[str, Any]) -> dict[str, Any]:
+    position_amt = _optional_float(data.get("positionAmt")) or 0.0
+    entry_price = _optional_float(data.get("entryPrice")) or 0.0
+    mark_price = _optional_float(data.get("markPrice")) or 0.0
+    unrealized = _optional_float(data.get("unRealizedProfit", data.get("unrealizedProfit"))) or 0.0
+    notional = _optional_float(data.get("notional")) or abs(position_amt) * mark_price
+    leverage = _optional_float(data.get("leverage")) or 0.0
+    initial_margin = _optional_float(data.get("initialMargin")) or (
+        abs(notional) / leverage if leverage else 0.0
+    )
+    roe = None
+    if initial_margin:
+        roe = unrealized / initial_margin
+    return {
+        "symbol": data.get("symbol"),
+        "positionSide": data.get("positionSide", "BOTH"),
+        "positionAmt": position_amt,
+        "entryPrice": entry_price,
+        "markPrice": mark_price,
+        "liquidationPrice": _optional_float(data.get("liquidationPrice")) or 0.0,
+        "unrealizedProfit": unrealized,
+        "notional": notional,
+        "leverage": leverage,
+        "marginType": data.get("marginType"),
+        "isolatedMargin": _optional_float(data.get("isolatedMargin")),
+        "initialMargin": initial_margin,
+        "maintMargin": _optional_float(data.get("maintMargin")),
+        "roe": roe,
+        "updateTime": data.get("updateTime"),
+        "raw": data,
+    }
+
+
+def normalize_futures_order(data: dict[str, Any]) -> dict[str, Any]:
+    quantity = _optional_float(data.get("origQty")) or 0.0
+    executed = _optional_float(data.get("executedQty")) or 0.0
+    avg_price = _optional_float(data.get("avgPrice")) or 0.0
+    price = _optional_float(data.get("price")) or 0.0
+    filled_percent = None
+    if quantity > 0:
+        filled_percent = min(100.0, executed / quantity * 100.0)
+    return {
+        "orderId": data.get("orderId"),
+        "clientOrderId": data.get("clientOrderId"),
+        "date": data.get("time") or data.get("updateTime"),
+        "updateTime": data.get("updateTime"),
+        "symbol": data.get("symbol"),
+        "type": data.get("type"),
+        "side": data.get("side"),
+        "positionSide": data.get("positionSide", "BOTH"),
+        "status": data.get("status"),
+        "price": price,
+        "avgPrice": avg_price,
+        "quantity": quantity,
+        "executedQuantity": executed,
+        "filledPercent": filled_percent,
+        "reduceOnly": bool(data.get("reduceOnly")),
+        "timeInForce": data.get("timeInForce"),
+        "stopPrice": _optional_float(data.get("stopPrice")),
+        "raw": data,
+    }
+
+
 @app.get("/api/fund-pool")
 def get_fund_pool() -> dict[str, Any]:
     payload = _load_fund_pool()
@@ -930,16 +1540,32 @@ def run_tiny_maker(request: TinyMakerRequest) -> dict[str, Any]:
 
 
 @app.post("/api/backtests")
-def create_backtest(request: BacktestCreateRequest) -> dict[str, Any]:
+async def create_backtest(request: BacktestCreateRequest) -> dict[str, Any]:
+    _validate_backtest_request(request)
+    _evict_stale_backtest_tasks()
     task_id = f"bt_{uuid.uuid4().hex[:12]}"
-    task = build_backtest_task(task_id=task_id, request=request)
+    task: dict[str, Any] = {
+        "status": "queued",
+        "progress": 0,
+        "message": "queued: 回测任务已创建",
+        "processedBars": 0,
+        "totalBars": 0,
+        "createdAt": int(time.time()),
+        "configSnapshotId": "",
+        "reportPath": "",
+        "reportFile": "",
+        "events": [],
+        "queue": asyncio.Queue(),
+    }
     BACKTEST_TASKS[task_id] = task
+    _emit_backtest_event(task, task_id, "progress", progress=0, processedBars=0, totalBars=0, message=task["message"])
+    task["runner"] = asyncio.create_task(run_backtest_task(task_id=task_id, request=request))
     return {
         "backtestId": task_id,
         "configSnapshotId": task["configSnapshotId"],
         "status": task["status"],
         "progress": task["progress"],
-        "reportPath": task.get("reportPath", ""),
+        "reportPath": task["reportPath"],
     }
 
 
@@ -975,14 +1601,27 @@ def backtest_status(backtest_id: str) -> dict[str, Any]:
 
 
 @app.get("/api/backtests/{backtest_id}/stream")
-async def backtest_stream(backtest_id: str) -> StreamingResponse:
+async def backtest_stream(backtest_id: str, request: Request) -> StreamingResponse:
     task = require_backtest_task(backtest_id)
 
     async def event_source():
-        for event in task["events"]:
+        for event in list(task["events"]):
             yield f"event: {event['type']}\n"
             yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
-            await asyncio.sleep(0)
+        if task["status"] in BACKTEST_TASK_TERMINAL_STATUSES:
+            return
+        queue: asyncio.Queue = task["queue"]
+        while True:
+            if await request.is_disconnected():
+                return
+            try:
+                event = await asyncio.wait_for(queue.get(), timeout=1.0)
+            except asyncio.TimeoutError:
+                continue
+            yield f"event: {event['type']}\n"
+            yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+            if event["type"] in ("completed", "error"):
+                return
 
     return StreamingResponse(event_source(), media_type="text/event-stream")
 
@@ -1001,6 +1640,24 @@ def backtest_result(backtest_id: str) -> dict[str, Any]:
         return load_analysis_report(Path(report_path))
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         raise _http_error(exc)
+
+
+@app.post("/api/backtests/{backtest_id}/cancel")
+def cancel_backtest(backtest_id: str) -> dict[str, Any]:
+    task = require_backtest_task(backtest_id)
+    if task["status"] in BACKTEST_TASK_TERMINAL_STATUSES:
+        raise HTTPException(status_code=409, detail=f"Backtest is already {task['status']}.")
+    task["runner"].cancel()
+    return {"backtestId": backtest_id, "status": task["status"]}
+
+
+@app.delete("/api/backtests/{backtest_id}")
+def delete_backtest(backtest_id: str) -> dict[str, Any]:
+    task = require_backtest_task(backtest_id)
+    if task["status"] not in BACKTEST_TASK_TERMINAL_STATUSES:
+        raise HTTPException(status_code=409, detail="Cannot delete a backtest task that is still running.")
+    del BACKTEST_TASKS[backtest_id]
+    return {"backtestId": backtest_id, "deleted": True}
 
 
 @app.get("/api/backtests/analysis/runs")
@@ -1190,10 +1847,21 @@ def export_analysis(
     )
 
 
-def build_backtest_task(*, task_id: str, request: BacktestCreateRequest) -> dict[str, Any]:
+def _emit_backtest_event(task: dict[str, Any], task_id: str, event_type: str, **payload: Any) -> None:
+    event = {
+        "type": event_type,
+        "backtestId": task_id,
+        "timestamp": _iso_utc(int(time.time())),
+        **payload,
+    }
+    task["events"].append(event)
+    task["queue"].put_nowait(event)
+
+
+async def run_backtest_task(*, task_id: str, request: BacktestCreateRequest) -> None:
     from .backtest.analysis import generate_analysis_bundle, load_analysis_report
 
-    created_at = int(time.time())
+    task = BACKTEST_TASKS[task_id]
     snapshot = request.config_snapshot or {}
     strategy_snapshot = snapshot.get("strategy") or {}
     dataset_snapshot = snapshot.get("dataset") or {}
@@ -1206,28 +1874,22 @@ def build_backtest_task(*, task_id: str, request: BacktestCreateRequest) -> dict
     end_date = _date_only(dataset_snapshot.get("endTime") or dataset_snapshot.get("dataEndTime") or "2026-06-27")
     data_source = str(dataset_snapshot.get("dataSource") or "mock")
     initial_capital = float(capital_snapshot.get("initialBalance") or 10_000.0)
-    events: list[dict[str, Any]] = []
 
-    def add_event(event_type: str, **payload: Any) -> None:
-        events.append(
-            {
-                "type": event_type,
-                "backtestId": task_id,
-                "timestamp": _iso_utc(created_at + len(events)),
-                **payload,
-            }
+    def update_task(**fields: Any) -> None:
+        task.update(fields)
+
+    try:
+        update_task(status="loading", message=f"loading: 正在加载 {symbol} {interval} 行情数据")
+        _emit_backtest_event(
+            task,
+            task_id,
+            "log",
+            level="info",
+            message=f"Loading dataset: {symbol} {interval}",
         )
 
-    add_event(
-        "progress",
-        progress=2,
-        processedBars=0,
-        totalBars=0,
-        message="queued: 回测任务已创建",
-    )
-    add_event("log", level="info", message=f"Loading dataset: {symbol} {interval}")
-    try:
-        result = generate_analysis_bundle(
+        result = await asyncio.to_thread(
+            generate_analysis_bundle,
             symbol=symbol,
             interval=interval,
             start_date=start_date,
@@ -1242,20 +1904,43 @@ def build_backtest_task(*, task_id: str, request: BacktestCreateRequest) -> dict
         if not created:
             raise ValueError("Backtest did not create any report.")
         report_file = Path(created[0]["path"])
-        report = load_analysis_report(report_file)
+        report = await asyncio.to_thread(load_analysis_report, report_file)
         total_bars = len(report.get("series", {}).get("price") or [])
         report_path = _path_for_client(report_file, ANALYSIS_REPORTS_ROOT)
-        add_event(
+
+        update_task(
+            status="simulating",
+            progress=50,
+            processedBars=total_bars,
+            totalBars=total_bars,
+            message="simulating: 正在回放策略信号",
+        )
+        _emit_backtest_event(
+            task,
+            task_id,
+            "progress",
+            progress=50,
+            processedBars=total_bars,
+            totalBars=total_bars,
+            message="simulating: 正在回放策略信号",
+        )
+        _emit_backtest_event(
+            task,
+            task_id,
             "log",
             level="info",
             message=f"Data quality check passed: {report['configSnapshot']['dataset']['dataQualityScore']:.1f}%",
         )
-        add_event(
+        _emit_backtest_event(
+            task,
+            task_id,
             "log",
             level="info",
             message=f"Strategy snapshot locked: {report['configSnapshot']['id']}",
         )
-        add_event(
+        _emit_backtest_event(
+            task,
+            task_id,
             "log",
             level="info",
             message=(
@@ -1263,16 +1948,10 @@ def build_backtest_task(*, task_id: str, request: BacktestCreateRequest) -> dict
                 f"fees {report['summary']['fees']:.6f}, slippage {report['summary']['slippage']:.6f}"
             ),
         )
-        add_event(
-            "progress",
-            progress=35,
-            processedBars=max(1, total_bars // 3),
-            totalBars=total_bars,
-            message="running: 正在处理行情数据",
-        )
-        if report.get("trades"):
-            trade = report["trades"][0]
-            add_event(
+        for trade in report.get("trades") or []:
+            _emit_backtest_event(
+                task,
+                task_id,
                 "trade",
                 side="buy",
                 symbol=symbol,
@@ -1282,7 +1961,9 @@ def build_backtest_task(*, task_id: str, request: BacktestCreateRequest) -> dict
                 fee=round(float(trade.get("fees", 0.0)) / 2, 6),
                 slippageCost=round(float(trade.get("slippage", 0.0)) / 2, 6),
             )
-        add_event(
+        _emit_backtest_event(
+            task,
+            task_id,
             "metric",
             equity=report["summary"]["finalCapital"],
             returnPercent=report["summary"]["totalReturn"],
@@ -1292,39 +1973,42 @@ def build_backtest_task(*, task_id: str, request: BacktestCreateRequest) -> dict
             totalSlippageCost=report["summary"]["slippage"],
             costToProfitRatio=report["summary"]["costToProfitRatio"],
         )
-        add_event(
+        update_task(
+            status="completed",
+            progress=100,
+            processedBars=total_bars,
+            totalBars=total_bars,
+            message="completed: 回测报告已生成",
+            configSnapshotId=report["configSnapshot"]["id"],
+            reportPath=report_path,
+            reportFile=str(report_file),
+        )
+        _emit_backtest_event(
+            task,
+            task_id,
             "progress",
             progress=100,
             processedBars=total_bars,
             totalBars=total_bars,
             message="completed: 回测报告已生成",
         )
-        add_event("completed", reportId=report["reportId"], reportPath=report_path)
-        return {
-            "status": "completed",
-            "progress": 100,
-            "message": "Backtest completed",
-            "processedBars": total_bars,
-            "totalBars": total_bars,
-            "createdAt": created_at,
-            "configSnapshotId": report["configSnapshot"]["id"],
-            "reportPath": report_path,
-            "reportFile": str(report_file),
-            "events": events,
-        }
-    except (OSError, RuntimeError, ValueError, json.JSONDecodeError) as exc:
-        add_event("log", level="error", message=str(exc))
-        add_event("error", message=str(exc))
-        return {
-            "status": "failed",
-            "progress": 0,
-            "message": str(exc),
-            "processedBars": 0,
-            "totalBars": 0,
-            "createdAt": created_at,
-            "configSnapshotId": "",
-            "events": events,
-        }
+        _emit_backtest_event(
+            task,
+            task_id,
+            "completed",
+            reportId=report["reportId"],
+            reportPath=report_path,
+        )
+    except asyncio.CancelledError:
+        update_task(status="cancelled", message="cancelled: 回测任务已取消")
+        _emit_backtest_event(task, task_id, "log", level="warning", message="Backtest cancelled")
+        _emit_backtest_event(task, task_id, "error", message="Backtest cancelled")
+        raise
+    except Exception as exc:  # noqa: BLE001 - any failure must resolve the task, never hang it
+        message = f"{type(exc).__name__}: {exc}"
+        update_task(status="failed", progress=0, message=message)
+        _emit_backtest_event(task, task_id, "log", level="error", message=message)
+        _emit_backtest_event(task, task_id, "error", message=message)
 
 
 def require_backtest_task(backtest_id: str) -> dict[str, Any]:
@@ -1332,6 +2016,46 @@ def require_backtest_task(backtest_id: str) -> dict[str, Any]:
     if not task:
         raise HTTPException(status_code=404, detail="Backtest task not found.")
     return task
+
+
+def _evict_stale_backtest_tasks() -> None:
+    now = int(time.time())
+    for task_id, task in list(BACKTEST_TASKS.items()):
+        if task["status"] in BACKTEST_TASK_TERMINAL_STATUSES and now - task["createdAt"] > BACKTEST_TASK_TTL_SECONDS:
+            del BACKTEST_TASKS[task_id]
+
+    overflow = len(BACKTEST_TASKS) - BACKTEST_TASK_MAX_COUNT
+    if overflow <= 0:
+        return
+    terminal_tasks = sorted(
+        (item for item in BACKTEST_TASKS.items() if item[1]["status"] in BACKTEST_TASK_TERMINAL_STATUSES),
+        key=lambda item: item[1]["createdAt"],
+    )
+    for task_id, _task in terminal_tasks[:overflow]:
+        del BACKTEST_TASKS[task_id]
+
+
+def _validate_backtest_request(request: BacktestCreateRequest) -> None:
+    from .backtest.analysis import STRATEGY_PRESETS
+
+    snapshot = request.config_snapshot or {}
+    strategy_snapshot = snapshot.get("strategy") or {}
+    capital_snapshot = snapshot.get("capital") or {}
+
+    strategy_id = strategy_snapshot.get("strategyId")
+    if strategy_id not in (None, "", "all"):
+        valid_ids = {preset["id"] for preset in STRATEGY_PRESETS}
+        if strategy_id not in valid_ids:
+            raise HTTPException(status_code=400, detail=f"Unknown strategyId: {strategy_id!r}")
+
+    initial_balance = capital_snapshot.get("initialBalance")
+    if initial_balance is not None:
+        try:
+            initial_balance = float(initial_balance)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="capital.initialBalance must be a number.") from None
+        if not math.isfinite(initial_balance) or initial_balance <= 0:
+            raise HTTPException(status_code=400, detail="capital.initialBalance must be a positive number.")
 
 
 def _date_only(value: Any) -> str:

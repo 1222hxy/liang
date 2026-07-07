@@ -159,6 +159,7 @@ function formatDateTime(value) {
         <select v-model="controls.direction" class="trade-table__input">
           <option value="all">全部方向</option>
           <option value="LONG">做多</option>
+          <option value="SHORT">做空</option>
         </select>
         <select v-model="controls.exitReason" class="trade-table__input">
           <option value="all">全部离场原因</option>
@@ -201,7 +202,7 @@ function formatDateTime(value) {
             <tr class="trade-row" @click="toggleTrade(trade.tradeId)">
               <td>{{ formatDateTime(trade.time || trade.exitTime) }}</td>
               <td class="font-mono">{{ trade.symbol || '--' }}</td>
-              <td>{{ displayDirection(String(trade.side || trade.direction || '').toUpperCase()) }}</td>
+              <td>{{ displayDirection(String(trade.direction || trade.side || '').toUpperCase()) }}</td>
               <td>{{ trade.orderType || 'market' }}</td>
               <td class="font-mono">{{ formatNumber(trade.signalPrice, 2) }}</td>
               <td class="font-mono">{{ formatNumber(trade.expectedFillPrice, 2) }}</td>

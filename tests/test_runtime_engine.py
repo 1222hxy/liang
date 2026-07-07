@@ -1,0 +1,208 @@
+"""Tests for the imperative ctx.orders runtime engine.
+
+Covers the plan's phase-0/1/2 acceptance: frozen types, read-only providers that
+agree with the underlying account, the order lifecycle state machine (incl. the
+UNKNOWN reconcile contract), and an end-to-end strategy that trades purely
+through ``ctx.data / ctx.account / ctx.positions / ctx.orders``. Zero-regression
+of the spot / declarative-futures engines is guarded by their own test modules.
+"""
+
+from __future__ import annotations
+
+from copy import deepcopy
+
+from spot_mvp.backtest.engine.broker import Broker, CostModel, ExchangeRules, Fill
+from spot_mvp.backtest.engine.futures import FuturesEngineConfig
+from spot_mvp.backtest.engine.futures.position import FuturesAccount
+from spot_mvp.backtest.engine.runtime import run_runtime_backtest
+from spot_mvp.backtest.engine.runtime.orders import BacktestOrderGateway
+from spot_mvp.backtest.engine.runtime.providers import AccountProvider, PositionProvider
+from spot_mvp.backtest.engine.runtime.types import OrderIntent, OrderStatus
+from spot_mvp.backtest.engine.strategy import create_strategy
+
+
+def _bars(closes, *, start=1_700_000_000, step=3600, spread=0.5, volume=1000.0):
+    bars = []
+    for i, close in enumerate(closes):
+        open_price = closes[i - 1] if i > 0 else close
+        high = max(open_price, close) + spread
+        low = min(open_price, close) - spread
+        bars.append({
+            "time": start + i * step,
+            "open": round(open_price, 4),
+            "high": round(high, 4),
+            "low": round(low, 4),
+            "close": round(close, 4),
+            "volume": volume,
+            "interval": "1h",
+        })
+    return bars
+
+
+def _no_cost_broker():
+    return Broker(ExchangeRules(0.0001, 0.00001, 0.0), CostModel(0.0, 0.0, "percent", 0.0))
+
+
+def _fill(side, price, qty):
+    return Fill(side=side, signal_price=price, fill_price=price, requested_quantity=qty,
+                quantity=qty, notional=price * qty, fee=0.0, slippage_cost=0.0,
+                precision_loss=0.0, is_maker=False)
+
+
+# --- frozen types ------------------------------------------------------------
+
+def test_order_status_active_and_terminal_partitions():
+    assert OrderStatus.WORKING.is_active and not OrderStatus.WORKING.is_terminal
+    assert OrderStatus.FILLED.is_terminal and not OrderStatus.FILLED.is_active
+    assert OrderStatus.UNKNOWN.is_active is False and OrderStatus.UNKNOWN.is_terminal is False
+
+
+def test_order_intent_defaults():
+    intent = OrderIntent(symbol="BTCUSDT", side="BUY")
+    assert intent.type == "MARKET"
+    assert intent.reduce_only is False and intent.tags == []
+
+
+# --- providers agree with the account ---------------------------------------
+
+def test_account_and_position_providers_match_account():
+    acc = FuturesAccount(initial_capital=10_000, leverage=4, max_position_fraction=1,
+                         max_total_exposure=4)
+    acc.open(_fill("BUY", 100.0, 20.0), side_sign=1, time=0, index=0, reason="t",
+             leverage=4, mark_price=100.0, stop=None, take=None, trail=None)
+    ap = AccountProvider(acc, CostModel(0.0002, 0.0004, "percent", 0.0))
+    ap._advance(mark_price=110.0)
+    assert abs(ap.equity - acc.equity(110.0)) < 1e-9
+    assert abs(ap.unrealized_pnl - 200.0) < 1e-9        # (110-100)*20
+    assert ap.fee_taker == 0.0004
+    # equity 10200, initial margin = 2000/... notional 2000/lev4 = 500
+    assert abs(ap.available_balance - (ap.equity - 500.0)) < 1e-9
+
+    pp = PositionProvider(acc, "BTCUSDT")
+    pp._advance(mark_price=110.0, time=123)
+    view = pp.get("BTCUSDT")
+    assert view is not None and view.qty == 20.0 and view.position_side == "LONG"
+    assert abs(pp.net_exposure() - 20.0 * 110.0) < 1e-9
+
+
+# --- order lifecycle state machine ------------------------------------------
+
+def _gateway():
+    acc = FuturesAccount(initial_capital=10_000, leverage=1, max_position_fraction=1,
+                         max_total_exposure=1)
+    return acc, BacktestOrderGateway("BTCUSDT", acc, leverage=1), _no_cost_broker()
+
+
+def test_market_order_fills_at_next_open():
+    acc, gw, broker = _gateway()
+    b0, b1 = _bars([100, 100])
+    gw.place(OrderIntent(symbol="BTCUSDT", side="BUY", type="MARKET", quantity=1.0),
+             now=b0["time"])
+    gw.match(b1, broker, 1)
+    assert acc.position is not None and acc.position.side == "LONG"
+    assert any(e.event_type == "FILLED" for e in gw.events)
+    assert gw.open_order_count() == 0
+
+
+def test_limit_order_works_then_fills_when_crossed():
+    acc, gw, broker = _gateway()
+    b0, b1, b2 = _bars([100, 100, 94])  # b1 low ~99.5 won't hit 95; b2 dips through
+    cid = gw.place(OrderIntent(symbol="BTCUSDT", side="BUY", type="LIMIT", price=95.0,
+                               quantity=1.0), now=b0["time"]).client_order_id
+    gw.match(b1, broker, 1)
+    assert gw.get(cid).status == OrderStatus.WORKING
+    assert gw.open_order_count() == 1
+    gw.match(b2, broker, 2)
+    assert gw.get(cid).status == OrderStatus.FILLED
+    assert acc.position is not None and abs(acc.position.entry_price - 95.0) < 1e-9
+
+
+def test_cancel_removes_working_order():
+    acc, gw, broker = _gateway()
+    b0, b1 = _bars([100, 100])
+    cid = gw.place(OrderIntent(symbol="BTCUSDT", side="BUY", type="LIMIT", price=90.0,
+                               quantity=1.0), now=b0["time"]).client_order_id
+    gw.match(b1, broker, 1)
+    assert gw.cancel(cid, now=b1["time"]) is True
+    assert gw.get(cid).status == OrderStatus.CANCELED
+    assert gw.open_order_count() == 0
+
+
+def test_post_only_rejected_when_marketable():
+    acc, gw, broker = _gateway()
+    b0, b1 = _bars([100, 100])
+    # BUY limit above the open would immediately take -> post-only reject.
+    cid = gw.place(OrderIntent(symbol="BTCUSDT", side="BUY", type="LIMIT", price=105.0,
+                               quantity=1.0, post_only=True), now=b0["time"]).client_order_id
+    gw.match(b1, broker, 1)
+    view = gw.get(cid)
+    assert view.status == OrderStatus.REJECTED and view.reject_reason == "post-only-would-take"
+
+
+def test_reduce_only_without_position_rejected():
+    acc, gw, broker = _gateway()
+    b0, b1 = _bars([100, 100])
+    cid = gw.place(OrderIntent(symbol="BTCUSDT", side="SELL", type="MARKET", quantity=1.0,
+                               reduce_only=True), now=b0["time"]).client_order_id
+    gw.match(b1, broker, 1)
+    assert gw.get(cid).status == OrderStatus.REJECTED
+    assert acc.position is None
+
+
+def test_unknown_state_is_reachable_and_reconciles():
+    """A backtest never times out, but the UNKNOWN->reconcile contract must hold."""
+    acc, gw, broker = _gateway()
+    b0, _ = _bars([100, 100])
+    cid = gw.place(OrderIntent(symbol="BTCUSDT", side="BUY", type="MARKET", quantity=1.0),
+                   now=b0["time"]).client_order_id
+    assert gw.mark_unknown(cid, now=b0["time"]) is True
+    assert gw.get(cid).status == OrderStatus.UNKNOWN
+    assert gw.reconcile(cid, OrderStatus.FILLED, now=b0["time"]) is True
+    assert gw.get(cid).status == OrderStatus.FILLED
+    kinds = [e.event_type for e in gw.events]
+    assert "UNKNOWN" in kinds and "RECONCILED_FILLED" in kinds
+
+
+# --- end-to-end strategy through ctx.* --------------------------------------
+
+def test_runtime_strategy_trades_through_ctx():
+    # Rising then falling trend so the EMA cross opens long then flips short.
+    closes = [100 + i for i in range(15)] + [115 - 2 * i for i in range(15)]
+    bars = _bars(closes)
+    cfg = FuturesEngineConfig(
+        initial_capital=10_000, rules=ExchangeRules(0.0001, 0.00001, 0.0),
+        cost=CostModel(0.0, 0.0, "percent", 0.0), leverage=3,
+        max_position_fraction=1.0, max_total_exposure=3,
+    )
+    strat = create_strategy("runtime-ema-cross",
+                            {"emaFast": 3, "emaSlow": 6, "capitalFraction": 0.5, "leverage": 3})
+    runtime = run_runtime_backtest(bars, strat, cfg, symbol="BTCUSDT")
+    res = runtime.result
+    assert len(res.equity_series) == len(bars)
+    assert runtime.order_events, "strategy should have placed orders via ctx.orders"
+    assert res.trades, "at least one round-trip trade expected"
+    assert res.futures["market"] == "futures"
+    # Flat at the end (final bar liquidates).
+    assert res.exposure_series[-1]["value"] == 0.0
+
+
+def test_runtime_report_has_lifecycle_and_futures_fields():
+    from spot_mvp.backtest.analysis import (
+        STRATEGY_PRESETS,
+        build_analysis_report,
+        build_mock_price_bars,
+    )
+
+    bars = build_mock_price_bars(symbol="BTCUSDT", interval="1h",
+                                 start_date="2025-01-01", end_date="2025-01-15")
+    preset = next(p for p in STRATEGY_PRESETS if p["id"] == "runtime-ema-cross")
+    report = build_analysis_report(bars=bars, strategy=deepcopy(preset), symbol="BTCUSDT",
+                                   interval="1h", initial_capital=10_000.0, data_files=[],
+                                   source_mode="mock")
+    assert report["meta"]["engine"] == "futures-runtime-engine"
+    assert report["strategy"]["market"] == "futures"
+    assert report["configSnapshot"]["dataset"]["marketType"] == "futures"
+    assert "orderLifecycle" in report
+    assert "leverage" in report["series"]
+    directions = {t["direction"] for t in report["trades"]}
+    assert directions <= {"LONG", "SHORT"}
