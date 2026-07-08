@@ -189,6 +189,36 @@ STRATEGY_PRESETS: list[dict[str, Any]] = [
 ]
 
 
+def normalize_custom_strategy(raw: dict[str, Any]) -> dict[str, Any]:
+    """Fill a user-supplied script strategy dict out to the preset shape.
+
+    ``build_analysis_report`` expects the six preset keys (id/name/description/
+    parameterSetId/parameterLabel/parameters); a hand-authored script strategy
+    only needs to carry its ``.py`` source, so we default the rest. Requires the
+    source (``sourceCode`` / ``strategyFile``) to be present, and forces the
+    ``script`` interface + ``futures`` market so the runtime engine + futures
+    report augmentation fire.
+    """
+    params = dict(raw.get("parameters") or {})
+    if raw.get("sourceCode") and not params.get("sourceCode"):
+        params["sourceCode"] = raw["sourceCode"]
+    if raw.get("strategyFile") and not params.get("strategyFile"):
+        params["strategyFile"] = raw["strategyFile"]
+    if not (params.get("sourceCode") or params.get("strategyFile")):
+        raise ValueError("custom script strategy requires 'sourceCode' or 'strategyFile'")
+    return {
+        "id": str(raw.get("id") or "script-strategy"),
+        "name": raw.get("name") or "脚本策略",
+        "description": raw.get("description") or "用户脚本策略（initialize / handle_data）",
+        "parameterSetId": str(raw.get("parameterSetId") or "custom"),
+        "parameterLabel": raw.get("parameterLabel") or "Custom",
+        "market": raw.get("market") or "futures",
+        "interface": raw.get("interface") or "script",
+        "parameters": params,
+        "behavior": raw.get("behavior") or "custom",
+    }
+
+
 def generate_analysis_bundle(
     *,
     symbol: str,
@@ -200,6 +230,7 @@ def generate_analysis_bundle(
     data_root: Path,
     use_binance_data: bool = True,
     strategies: list[str] | None = None,
+    custom_strategies: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     bars, data_files, mode, fallback_reason = load_price_bars(
         symbol=symbol,
@@ -210,7 +241,12 @@ def generate_analysis_bundle(
         use_binance_data=use_binance_data,
     )
     reports_root.mkdir(parents=True, exist_ok=True)
-    selected = [preset for preset in STRATEGY_PRESETS if strategies is None or preset["id"] in strategies]
+    # Custom (user-authored) strategies bypass the preset registry entirely.
+    if custom_strategies:
+        selected = [normalize_custom_strategy(raw) for raw in custom_strategies]
+    else:
+        selected = [preset for preset in STRATEGY_PRESETS
+                    if strategies is None or preset["id"] in strategies]
     created: list[dict[str, Any]] = []
     for preset in selected:
         report = build_analysis_report(
@@ -1197,6 +1233,7 @@ def _augment_futures_report(
             "maker-taker-fees",
         ]
         report["orderLifecycle"] = simulation.get("orderLifecycle", [])
+        report["orderFills"] = simulation.get("orderFills", [])
 
 
 def build_analysis_report_from_hft_records(
@@ -1972,7 +2009,13 @@ def _simulate_script_strategy(
     interval = strategy.get("_interval") or bars[0].get("interval") or "1h"
     symbol = strategy.get("_symbol") or ""
     source, filename = _load_script_source(strategy, params)
-    engine_strategy = load_script_strategy(source=source, filename=filename, params=params)
+    # Compile/exec errors (syntax, forbidden import, missing initialize/handle_data)
+    # are the user's, not the engine's — surface them as a clean ValueError so the
+    # API returns a 400 with the reason, never a 500.
+    try:
+        engine_strategy = load_script_strategy(source=source, filename=filename, params=params)
+    except (SyntaxError, ImportError, ValueError, TypeError, NameError) as exc:
+        raise ValueError(f"策略脚本加载失败：{exc}") from exc
 
     rules = ExchangeRules(
         tick_size=float(params.get("tickSize", 0.01)),
@@ -1998,7 +2041,13 @@ def _simulate_script_strategy(
         max_hold_bars=params.get("maxHoldBars"),
     )
 
-    runtime = run_runtime_backtest(bars, engine_strategy, config, symbol=symbol)
+    # A crash inside the user's initialize/handle_data must not 500 the API.
+    try:
+        runtime = run_runtime_backtest(bars, engine_strategy, config, symbol=symbol)
+    except ValueError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - user script code can raise anything
+        raise ValueError(f"策略脚本运行出错：{exc}") from exc
     result = runtime.result
 
     return {

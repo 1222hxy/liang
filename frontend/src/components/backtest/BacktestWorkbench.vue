@@ -28,6 +28,9 @@ const form = reactive({
   useBinanceData: true,
   strategyId: 'all',
   parameterSetId: 'all',
+  scriptName: '我的脚本策略',
+  scriptLeverage: 2,
+  scriptSource: '',
   dataPath: '',
   hftStrategy: 'aggressive-replay',
   tickSize: 0.01,
@@ -47,7 +50,27 @@ const loading = reactive({
   hft: false,
   runner: false,
   csv: false,
+  script: false,
 })
+
+const SCRIPT_TEMPLATE = `# 手写脚本策略：定义 initialize(context) 与 handle_data(context, data)
+# 通过 order_target_value / order_target_percent 等下单，单标的现货/合约回测。
+def initialize(context):
+    context.g.fast = 12
+    context.g.slow = 26
+    set_universe("BTCUSDT")
+
+def handle_data(context, data):
+    closes = history("BTCUSDT", context.g.slow + 1, "close")
+    if len(closes) < context.g.slow:
+        return
+    fast = sum(closes[-context.g.fast:]) / context.g.fast
+    slow = sum(closes[-context.g.slow:]) / context.g.slow
+    if fast > slow:
+        order_target_percent("BTCUSDT", 0.8)
+    else:
+        order_target_percent("BTCUSDT", 0.0)
+`
 const error = ref('')
 const dataStatus = ref('')
 const runs = ref([])
@@ -109,6 +132,11 @@ const workflowTabs = computed(() => [
     meta: '策略 · 数据 · 风控',
   },
   {
+    id: 'script',
+    label: '脚本',
+    meta: '手写 .py 策略',
+  },
+  {
     id: 'runner',
     label: '执行',
     meta: runnerTask.value ? `${runnerTask.value.status} · ${runnerTask.value.progress || 0}%` : '等待任务',
@@ -132,7 +160,7 @@ const workflowTabs = computed(() => [
 
 function initialBacktestSection() {
   const requested = new URLSearchParams(window.location.search).get('backtestSection')
-  return ['new', 'runner', 'report', 'data', 'history'].includes(requested) ? requested : 'new'
+  return ['new', 'script', 'runner', 'report', 'data', 'history'].includes(requested) ? requested : 'new'
 }
 
 async function loadRuns(preferredPath = '') {
@@ -203,6 +231,43 @@ async function generateRuns() {
   } finally {
     loading.generate = false
   }
+}
+
+async function runScriptStrategy() {
+  const source = (form.scriptSource || '').trim()
+  if (!source) {
+    error.value = '请先填写策略脚本（initialize / handle_data）。'
+    return
+  }
+  loading.script = true
+  error.value = ''
+  try {
+    const payload = await apiPost('/api/backtests/analysis/generate-sample', {
+      symbol: form.symbol,
+      interval: form.interval,
+      startDate: form.startDate,
+      endDate: form.endDate,
+      initialCapital: form.initialCapital,
+      useBinanceData: form.useBinanceData,
+      customStrategy: {
+        id: 'script-strategy',
+        name: form.scriptName || '脚本策略',
+        sourceCode: source,
+        parameters: { leverage: Number(form.scriptLeverage) || 1 },
+      },
+    })
+    const preferred = payload.created?.[0]?.path || ''
+    await loadRuns(preferred)
+    if (report.value) openReportSection()
+  } catch (exc) {
+    error.value = friendlyError(exc)
+  } finally {
+    loading.script = false
+  }
+}
+
+function resetScriptTemplate() {
+  form.scriptSource = SCRIPT_TEMPLATE
 }
 
 async function runWizardBacktest(configSnapshot) {
@@ -497,6 +562,51 @@ function friendlyError(exc) {
       :running="loading.runner"
       @run="runWizardBacktest"
     />
+
+    <section v-else-if="activeSection === 'script'" class="backtest-workbench__section">
+      <div class="backtest-workbench__section-head">
+        <div>
+          <h3>脚本策略</h3>
+          <p>用 <code>initialize</code> / <code>handle_data</code> 手写策略，通过 <code>order_target_percent</code> 等下单。单标的，Demo/回测环境，禁止导入交易所 SDK。</p>
+        </div>
+        <div class="backtest-workbench__title-actions">
+          <button class="backtest-workbench__icon-pill" @click="resetScriptTemplate">载入示例</button>
+          <button
+            class="backtest-workbench__icon-pill backtest-workbench__icon-pill--primary"
+            :disabled="loading.script"
+            @click="runScriptStrategy"
+          >
+            {{ loading.script ? '运行中...' : '运行脚本回测' }}
+          </button>
+        </div>
+      </div>
+
+      <div class="backtest-workbench__script-grid">
+        <label class="backtest-workbench__script-field">
+          <span>策略名称</span>
+          <input v-model="form.scriptName" type="text" placeholder="我的脚本策略" />
+        </label>
+        <label class="backtest-workbench__script-field">
+          <span>标的</span>
+          <input v-model="form.symbol" type="text" placeholder="BTCUSDT" />
+        </label>
+        <label class="backtest-workbench__script-field">
+          <span>周期</span>
+          <input v-model="form.interval" type="text" placeholder="1h" />
+        </label>
+        <label class="backtest-workbench__script-field">
+          <span>杠杆</span>
+          <input v-model.number="form.scriptLeverage" type="number" min="1" step="1" />
+        </label>
+      </div>
+
+      <textarea
+        v-model="form.scriptSource"
+        class="backtest-workbench__script-editor"
+        spellcheck="false"
+        placeholder="# 点击“载入示例”获取一个双均线模板，或直接粘贴你的 initialize / handle_data。"
+      ></textarea>
+    </section>
 
     <section v-else-if="activeSection === 'runner'" class="backtest-workbench__section">
       <BacktestRunnerPanel
@@ -836,6 +946,50 @@ function friendlyError(exc) {
 .backtest-workbench__icon-pill--danger {
   border-color: #fecdd3;
   color: var(--bt-red, #be123c);
+}
+
+.backtest-workbench__icon-pill--primary {
+  border-color: var(--bt-accent, #2563eb);
+  background: var(--bt-accent, #2563eb);
+  color: #fff;
+}
+
+.backtest-workbench__script-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.backtest-workbench__script-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--bt-muted, #64748b);
+}
+
+.backtest-workbench__script-field input {
+  border: 1px solid var(--bt-line);
+  background: var(--bt-panel);
+  padding: 8px 10px;
+  color: var(--bt-text);
+  font-size: 13px;
+}
+
+.backtest-workbench__script-editor {
+  width: 100%;
+  min-height: 340px;
+  border: 1px solid var(--bt-line);
+  background: var(--bt-panel);
+  padding: 12px;
+  color: var(--bt-text);
+  font-family: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  font-size: 13px;
+  line-height: 1.5;
+  tab-size: 4;
+  resize: vertical;
 }
 
 .backtest-workbench__facts {

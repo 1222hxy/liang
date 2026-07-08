@@ -203,6 +203,9 @@ class BacktestAnalysisGenerateRequest(BaseModel):
     initial_capital: float = Field(default=10_000.0, alias="initialCapital")
     use_binance_data: bool = Field(default=True, alias="useBinanceData")
     strategies: list[str] = Field(default_factory=list)
+    # A user-authored script strategy (initialize/handle_data .py source). When
+    # present it is run instead of the preset ids in ``strategies``.
+    custom_strategy: dict[str, Any] | None = Field(default=None, alias="customStrategy")
 
 
 class BacktestDataPrepareRequest(BaseModel):
@@ -1715,6 +1718,7 @@ def generate_analysis_sample(request: BacktestAnalysisGenerateRequest) -> dict[s
             data_root=DATA_ROOT,
             use_binance_data=request.use_binance_data,
             strategies=request.strategies or None,
+            custom_strategies=[request.custom_strategy] if request.custom_strategy else None,
         )
     except (OSError, RuntimeError, ValueError) as exc:
         raise _http_error(exc)
