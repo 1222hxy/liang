@@ -305,10 +305,12 @@ async function runWizardBacktest(configSnapshot) {
       appendRunnerEvent(data)
     })
     const result = await apiGet(`/api/backtests/${encodeURIComponent(task.backtestId)}/result`)
+    // Refresh the history list first, then set the fresh report authoritatively
+    // (loadRuns/selectRun would otherwise clobber report.value), and jump to it.
+    await loadRuns(task.reportPath || '')
     report.value = result
     selectedRunPath.value = task.reportPath || selectedRunPath.value
-    await loadRuns(task.reportPath || '')
-    activeSection.value = 'runner'
+    activeSection.value = 'report'
   } catch (exc) {
     error.value = friendlyError(exc)
     runnerTask.value = {
