@@ -24,10 +24,11 @@ from .providers import AccountProvider, DataProvider, PositionProvider
 
 @dataclass
 class RuntimeEngineResult:
-    """Futures engine result plus the order-lifecycle audit trail."""
+    """Futures engine result plus the order-lifecycle audit trail and fills."""
 
     result: FuturesEngineResult
     order_events: list[dict[str, Any]]
+    order_fills: list[dict[str, Any]]
 
 
 def run_runtime_backtest(bars: list[dict[str, Any]], strategy: Any, config: FuturesEngineConfig,
@@ -49,7 +50,7 @@ def run_runtime_backtest(bars: list[dict[str, Any]], strategy: Any, config: Futu
         max_position_fraction=config.max_position_fraction,
         max_total_exposure=config.max_total_exposure,
     )
-    gateway = BacktestOrderGateway(symbol, account, config.leverage)
+    gateway = BacktestOrderGateway(symbol, account, config.leverage, broker=broker)
     data = DataProvider(bars, symbol, "usdm_futures")
     account_prov = AccountProvider(account, config.cost)
     pos_prov = PositionProvider(account, symbol)
@@ -82,7 +83,7 @@ def run_runtime_backtest(bars: list[dict[str, Any]], strategy: Any, config: Futu
         data._advance(index, close, 0.0)
         account_prov._advance(close, gateway.reserved_margin())
         pos_prov._advance(close, time)
-        orders_facade._advance(time)
+        orders_facade._advance(time, close)
 
         # 4) Strategy decides on THIS close (orders queued for next open); the
         #    final bar liquidates so equity reflects a flat book.
@@ -112,6 +113,7 @@ def run_runtime_backtest(bars: list[dict[str, Any]], strategy: Any, config: Futu
     return RuntimeEngineResult(
         result=result,
         order_events=[event.to_dict() for event in gateway.events],
+        order_fills=[fill.to_dict() for fill in gateway.fill_records],
     )
 
 

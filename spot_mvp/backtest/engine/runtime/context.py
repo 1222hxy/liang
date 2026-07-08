@@ -13,8 +13,8 @@ from dataclasses import dataclass
 from typing import Any
 
 from .orders import BacktestOrderGateway
+from .types import FillView, OrderEstimate, OrderIntent, OrderTicket, OrderView
 from .providers import AccountProvider, DataProvider, PositionProvider
-from .types import OrderIntent, OrderView
 
 
 class OrdersFacade:
@@ -23,11 +23,14 @@ class OrdersFacade:
     def __init__(self, gateway: BacktestOrderGateway) -> None:
         self._gateway = gateway
         self._now = 0
+        self._last_close = 0.0
 
-    def _advance(self, now: int) -> None:
+    def _advance(self, now: int, close: float = 0.0) -> None:
         self._now = now
+        self._last_close = close
 
-    def place(self, intent: OrderIntent | dict[str, Any]) -> OrderView:
+    def place(self, intent: OrderIntent | dict[str, Any]) -> OrderTicket:
+        """Submit an order; returns a tracking ``OrderTicket`` (final state via ``get``)."""
         return self._gateway.place(_coerce_intent(intent), now=self._now)
 
     def cancel(self, client_order_id: str) -> bool:
@@ -44,6 +47,16 @@ class OrdersFacade:
 
     def get(self, client_order_id: str) -> OrderView | None:
         return self._gateway.get(client_order_id)
+
+    def fills(self, client_order_id: str | None = None) -> list[FillView]:
+        """Executions so far (optionally for one order's client id)."""
+        return self._gateway.fills(client_order_id)
+
+    def estimate(self, intent: OrderIntent | dict[str, Any], *, price: float | None = None,
+                 is_maker: bool = False) -> OrderEstimate:
+        """Dry-run an order's cost at ``price`` (defaults to the current close)."""
+        ref = price if price is not None else self._last_close
+        return self._gateway.estimate(_coerce_intent(intent), ref, is_maker=is_maker)
 
     def next_client_order_id(self) -> str:
         return self._gateway.next_client_order_id()

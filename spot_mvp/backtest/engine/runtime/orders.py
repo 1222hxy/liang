@@ -27,10 +27,13 @@ from typing import Any
 from ..broker import Broker, Side
 from ..futures.position import FuturesAccount
 from .types import (
-    ClientOrderIdGenerator,
+    FillView,
+    OrderEstimate,
     OrderEvent,
+    OrderIdGenerator,
     OrderIntent,
     OrderStatus,
+    OrderTicket,
     OrderView,
 )
 
@@ -49,23 +52,36 @@ class _LiveOrder:
 class BacktestOrderGateway:
     """Order book + lifecycle state machine + bar matcher for one symbol."""
 
-    def __init__(self, symbol: str, account: FuturesAccount, leverage: float) -> None:
+    def __init__(self, symbol: str, account: FuturesAccount, leverage: float,
+                 *, broker: Broker | None = None) -> None:
         self._symbol = symbol
         self._account = account
         self._leverage = leverage if leverage > 0 else 1.0
-        self._ids = ClientOrderIdGenerator()
-        self._orders: dict[str, _LiveOrder] = {}
+        self._broker = broker                          # stored so estimate() can dry-run
+        self._eids = OrderIdGenerator("eng")           # engine ids (internal primary key)
+        self._cids = OrderIdGenerator("rt")            # client-order-ids (sent to a venue)
+        self._fids = OrderIdGenerator("fill")          # fill ids
+        self._orders: dict[str, _LiveOrder] = {}       # keyed by engine_order_id
+        self._cid_index: dict[str, str] = {}           # client_order_id -> engine_order_id
         self._bar_index = 0
         self.events: list[OrderEvent] = []
         self.order_records: list[dict[str, Any]] = []
+        self.fill_records: list[FillView] = []
         self.markers: list[dict[str, Any]] = []
 
     # --- strategy-facing API --------------------------------------------
     def next_client_order_id(self) -> str:
-        return self._ids.next()
+        return self._cids.next()
 
-    def place(self, intent: OrderIntent, *, now: int) -> OrderView:
-        """Register a new order. It is matched at the next bar's open."""
+    def place(self, intent: OrderIntent, *, now: int) -> OrderTicket:
+        """Register a new order and return a tracking ticket (not a fill).
+
+        The order is matched at the next bar's open; its final state is read back
+        via ``get(client_order_id)`` / the event stream, never inferred from the
+        ticket. All three ids are assigned here (venue id stays ``None`` in a
+        backtest).
+        """
+        eid = self._eids.next()
         cid = intent.client_order_id or self.next_client_order_id()
         qty = self._intended_quantity(intent)
         view = OrderView(
@@ -79,19 +95,35 @@ class BacktestOrderGateway:
             reduce_only=intent.reduce_only,
             close_position=intent.close_position,
             position_side=intent.position_side,
+            engine_order_id=eid,
             created_at=now,
             updated_at=now,
             tags=list(intent.tags),
         )
         live = _LiveOrder(view, intent)
-        self._orders[cid] = live
+        self._orders[eid] = live
+        self._cid_index[cid] = eid
         self._emit(live, "SUBMITTED", OrderStatus.SUBMITTING, now, reason="place")
         # A backtest place() is synchronously accepted (no network round-trip).
         self._transition(live, OrderStatus.ACCEPTED, "ACCEPTED", now, reason="accept")
-        return live.view
+        return self._ticket(live)
+
+    def _ticket(self, live: _LiveOrder) -> OrderTicket:
+        v = live.view
+        return OrderTicket(
+            engine_order_id=v.engine_order_id, client_order_id=v.client_order_id,
+            symbol=v.symbol, side=v.side, type=v.type, status=v.status,
+            accepted=v.status in (OrderStatus.ACCEPTED, OrderStatus.WORKING, OrderStatus.FILLED),
+            created_at=v.created_at, venue_order_id=v.venue_order_id,
+            reject_reason=v.reject_reason,
+        )
+
+    def _live_by_cid(self, client_order_id: str) -> _LiveOrder | None:
+        eid = self._cid_index.get(client_order_id)
+        return self._orders.get(eid) if eid is not None else None
 
     def cancel(self, client_order_id: str, *, now: int) -> bool:
-        live = self._orders.get(client_order_id)
+        live = self._live_by_cid(client_order_id)
         if live is None or not live.view.status.is_active:
             return False
         self._transition(live, OrderStatus.CANCELED, "CANCELED", now, reason="user-cancel")
@@ -118,8 +150,34 @@ class BacktestOrderGateway:
         return len(self.open_orders(symbol))
 
     def get(self, client_order_id: str) -> OrderView | None:
-        live = self._orders.get(client_order_id)
+        live = self._live_by_cid(client_order_id)
         return live.view if live is not None else None
+
+    def get_by_engine_id(self, engine_order_id: str) -> OrderView | None:
+        live = self._orders.get(engine_order_id)
+        return live.view if live is not None else None
+
+    def fills(self, client_order_id: str | None = None) -> list[FillView]:
+        """Every fill (optionally filtered to one order's client id)."""
+        if client_order_id is None:
+            return list(self.fill_records)
+        return [f for f in self.fill_records if f.client_order_id == client_order_id]
+
+    def estimate(self, intent: OrderIntent, reference_price: float,
+                 *, is_maker: bool = False) -> OrderEstimate:
+        """Dry-run an order at ``reference_price`` — no state change, no fill booked."""
+        if self._broker is None:
+            raise RuntimeError("estimate() requires a broker; construct the gateway with broker=")
+        side: Side = intent.side
+        qty = self._intended_quantity(intent)
+        fill = self._broker.build_fill(side=side, reference_price=reference_price,
+                                       requested_quantity=qty, bar_volume=0.0, is_maker=is_maker)
+        return OrderEstimate(
+            symbol=intent.symbol or self._symbol, side=side, reference_price=reference_price,
+            expected_fill_price=fill.fill_price, quantity=fill.quantity, notional=fill.notional,
+            fee=fill.fee, slippage=fill.slippage_cost, is_maker=is_maker,
+            rejected=fill.rejected, reject_reason=fill.reject_reason,
+        )
 
     # --- reserved margin (for ctx.account.available_balance) -------------
     def reserved_margin(self) -> float:
@@ -188,20 +246,22 @@ class BacktestOrderGateway:
         fill = broker.build_fill(side=order_side, reference_price=reference_price,
                                  requested_quantity=qty, bar_volume=volume, is_maker=False)
         cid = self.next_client_order_id()
+        eid = self._eids.next()
         synthetic = OrderView(client_order_id=cid, symbol=self._symbol, side=order_side,
                               type="MARKET", status=OrderStatus.SUBMITTING, orig_qty=qty,
-                              created_at=now, updated_at=now, tags=[reason])
+                              engine_order_id=eid, created_at=now, updated_at=now, tags=[reason])
         self._record_order(synthetic, order_side, reference_price, fill)
         if fill.rejected:
             return
         self._account.close(fill, time=now, index=index, exit_reason=reason)
         synthetic.status = OrderStatus.FILLED
+        self._record_fill(synthetic, fill, "close", now)
         self.markers.append({"time": now, "price": fill.fill_price,
                              "label": f"X{len(self._account.trades)}",
                              "action": "exit", "side": order_side, "direction": direction})
         self.events.append(OrderEvent(
-            time=now, client_order_id=cid, event_type="FILLED", status=OrderStatus.FILLED,
-            symbol=self._symbol, side=order_side, order_type="MARKET",
+            time=now, client_order_id=cid, engine_order_id=eid, event_type="FILLED",
+            status=OrderStatus.FILLED, symbol=self._symbol, side=order_side, order_type="MARKET",
             price=fill.fill_price, quantity=fill.quantity, reason=reason))
 
     # --- lifecycle for the UNKNOWN reconcile contract (adapter-facing) ---
@@ -211,7 +271,7 @@ class BacktestOrderGateway:
         Backtests never reach this, but the transition and its reconcile path are
         defined here so the future demo adapter has exactly one contract.
         """
-        live = self._orders.get(client_order_id)
+        live = self._live_by_cid(client_order_id)
         if live is None or live.view.status not in (OrderStatus.SUBMITTING, OrderStatus.ACCEPTED):
             return False
         self._transition(live, OrderStatus.UNKNOWN, "UNKNOWN", now, reason=reason)
@@ -219,7 +279,7 @@ class BacktestOrderGateway:
 
     def reconcile(self, client_order_id: str, resolved: OrderStatus, *, now: int) -> bool:
         """Resolve an ``UNKNOWN`` order once the venue's truth is known."""
-        live = self._orders.get(client_order_id)
+        live = self._live_by_cid(client_order_id)
         if live is None or live.view.status != OrderStatus.UNKNOWN:
             return False
         if resolved not in (OrderStatus.FILLED, OrderStatus.CANCELED, OrderStatus.REJECTED):
@@ -314,6 +374,7 @@ class BacktestOrderGateway:
                            leverage=self._leverage, mark_price=reference_price,
                            stop=None, take=None, trail=None)
         view.executed_qty = fill.quantity
+        self._record_fill(view, fill, "open", now)
         direction = "LONG" if side_sign > 0 else "SHORT"
         self.markers.append({"time": now, "price": fill.fill_price,
                              "label": f"{direction[0]}{len(self._account.trades) + 1}",
@@ -339,6 +400,7 @@ class BacktestOrderGateway:
         trade = self._account.close(fill, time=now, index=self._bar_index,
                                     exit_reason=(view.tags[0] if view.tags else "signal"))
         view.executed_qty = fill.quantity
+        self._record_fill(view, fill, "close", now)
         if trade is not None:
             self.markers.append({"time": now, "price": fill.fill_price,
                                  "label": f"X{len(self._account.trades)}",
@@ -363,6 +425,7 @@ class BacktestOrderGateway:
         self._account.add_to_position(fill, side_sign=side_sign, time=now, index=self._bar_index,
                                       leverage=self._leverage, mark_price=reference_price)
         view.executed_qty += fill.quantity
+        self._record_fill(view, fill, "add", now)
         direction = "LONG" if side_sign > 0 else "SHORT"
         self.markers.append({"time": now, "price": fill.fill_price,
                              "label": f"{direction[0]}+",
@@ -395,6 +458,7 @@ class BacktestOrderGateway:
             trade = self._account.reduce_position(fill, time=now, index=self._bar_index,
                                                   exit_reason=(view.tags[0] if view.tags else "signal"))
         view.executed_qty += fill.quantity
+        self._record_fill(view, fill, "reduce", now)
         if trade is not None:
             self.markers.append({"time": now, "price": fill.fill_price,
                                  "label": f"X{len(self._account.trades)}",
@@ -428,6 +492,7 @@ class BacktestOrderGateway:
             self._reject(live, now, close_fill.reject_reason or "fill-rejected")
             return
         self._account.close(close_fill, time=now, index=self._bar_index, exit_reason=reason)
+        self._record_fill(view, close_fill, "flip-close", now)
         self.markers.append({"time": now, "price": close_fill.fill_price,
                              "label": f"X{len(self._account.trades)}",
                              "action": "exit", "side": close_side, "direction": close_direction})
@@ -444,6 +509,7 @@ class BacktestOrderGateway:
             self._account.open(open_fill, side_sign=order_sign, time=now, index=self._bar_index,
                                reason=reason, leverage=self._leverage, mark_price=reference_price,
                                stop=None, take=None, trail=None)
+            self._record_fill(view, open_fill, "flip-open", now)
             new_dir = "LONG" if order_sign > 0 else "SHORT"
             self.markers.append({"time": now, "price": open_fill.fill_price,
                                  "label": f"{new_dir[0]}{len(self._account.trades) + 1}",
@@ -470,6 +536,7 @@ class BacktestOrderGateway:
         self.events.append(OrderEvent(
             time=now,
             client_order_id=live.view.client_order_id,
+            engine_order_id=live.view.engine_order_id,
             event_type=event_type,
             status=status,
             symbol=live.view.symbol,
@@ -480,10 +547,30 @@ class BacktestOrderGateway:
             reason=reason,
         ))
 
+    def _record_fill(self, view: OrderView, fill: Any, role: str, now: int) -> None:
+        """Append a ``FillView`` linking this execution back to its order (by both ids)."""
+        self.fill_records.append(FillView(
+            fill_id=self._fids.next(),
+            engine_order_id=view.engine_order_id,
+            client_order_id=view.client_order_id,
+            symbol=view.symbol,
+            side=fill.side,
+            price=fill.fill_price,
+            quantity=fill.quantity,
+            fee=fill.fee,
+            slippage=fill.slippage_cost,
+            precision_loss=fill.precision_loss,
+            notional=fill.notional,
+            is_maker=fill.is_maker,
+            time=now,
+            role=role,
+        ))
+
     def _record_order(self, view: OrderView, side: Side, signal_price: float, fill) -> None:
         """Emit a report-compatible order record (same shape as the engines)."""
         entry: dict[str, Any] = {
             "time": view.updated_at,
+            "engineOrderId": view.engine_order_id,
             "clientOrderId": view.client_order_id,
             "side": side,
             "orderType": view.type,

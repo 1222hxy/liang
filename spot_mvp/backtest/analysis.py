@@ -1933,6 +1933,7 @@ def _simulate_runtime_strategy(
         "metrics": result.metrics,
         "futuresSummary": result.futures,
         "orderLifecycle": runtime.order_events,
+        "orderFills": runtime.order_fills,
         "_engineTag": "futures-runtime-engine",
     }
 
@@ -2016,6 +2017,7 @@ def _simulate_script_strategy(
         "metrics": result.metrics,
         "futuresSummary": result.futures,
         "orderLifecycle": runtime.order_events,
+        "orderFills": runtime.order_fills,
         "_engineTag": "futures-runtime-engine",
     }
 

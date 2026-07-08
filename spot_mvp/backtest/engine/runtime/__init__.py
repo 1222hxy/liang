@@ -16,9 +16,13 @@ from .context import RuntimeContext
 from .runner import RuntimeEngineResult, run_runtime_backtest
 from .types import (
     AccountView,
+    FillView,
+    OrderEstimate,
     OrderEvent,
     OrderIntent,
+    OrderRequest,
     OrderStatus,
+    OrderTicket,
     OrderView,
     PositionView,
 )
@@ -29,7 +33,11 @@ __all__ = [
     "RuntimeEngineResult",
     "run_runtime_backtest",
     "OrderIntent",
+    "OrderRequest",
     "OrderView",
+    "OrderTicket",
+    "FillView",
+    "OrderEstimate",
     "OrderEvent",
     "OrderStatus",
     "AccountView",

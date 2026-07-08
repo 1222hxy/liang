@@ -96,6 +96,11 @@ class OrderIntent:
     tags: list[str] = field(default_factory=list)
 
 
+# ``OrderRequest`` is the doc-09 name for a strategy's normalized order command;
+# ``OrderIntent`` already fills that role, so it is the canonical request object.
+OrderRequest = OrderIntent
+
+
 @dataclass
 class OrderView:
     """Read-only snapshot of an order's current lifecycle state."""
@@ -111,11 +116,123 @@ class OrderView:
     reduce_only: bool = False
     close_position: bool = False
     position_side: PositionSideT = "BOTH"
-    venue_order_id: str | None = None          # None in backtest
+    engine_order_id: str = ""                   # engine-generated internal primary key
+    venue_order_id: str | None = None          # exchange id (None in backtest)
     created_at: int = 0
     updated_at: int = 0
     reject_reason: str = ""
     tags: list[str] = field(default_factory=list)
+
+
+@dataclass
+class OrderTicket:
+    """Returned the instant an order is submitted — a *tracking handle*, not a fill.
+
+    A ticket says "the engine accepted your command and assigned it these ids";
+    the order's final state must still be read from the event stream / ``OrderView``
+    (``ctx.orders.get``), never inferred from the ticket. Carries all three ids so
+    the caller can correlate across the engine, the client-order-id sent to a venue,
+    and the venue's own id once an adapter fills it in.
+    """
+
+    engine_order_id: str
+    client_order_id: str
+    symbol: str
+    side: OrderSide
+    type: OrderType
+    status: OrderStatus
+    accepted: bool
+    created_at: int = 0
+    venue_order_id: str | None = None
+    reject_reason: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "engineOrderId": self.engine_order_id,
+            "clientOrderId": self.client_order_id,
+            "venueOrderId": self.venue_order_id,
+            "symbol": self.symbol,
+            "side": self.side,
+            "orderType": self.type,
+            "status": self.status.value,
+            "accepted": self.accepted,
+            "rejectReason": self.reject_reason,
+        }
+
+
+@dataclass
+class FillView:
+    """One execution against an order — the leaf the audit trail bottoms out at.
+
+    Every fill links back to its order by ``engine_order_id`` (primary) and
+    ``client_order_id``, so a ticket can be traced to each fill and each fill to
+    its cost. A flip books two fills (close leg + open leg) under one order id.
+    """
+
+    fill_id: str
+    engine_order_id: str
+    client_order_id: str
+    symbol: str
+    side: OrderSide
+    price: float
+    quantity: float
+    fee: float
+    slippage: float
+    precision_loss: float
+    notional: float
+    is_maker: bool
+    time: int
+    role: str = "fill"                         # open|add|reduce|close|flip-close|flip-open
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "fillId": self.fill_id,
+            "engineOrderId": self.engine_order_id,
+            "clientOrderId": self.client_order_id,
+            "symbol": self.symbol,
+            "side": self.side,
+            "price": round(self.price, 8),
+            "quantity": round(self.quantity, 10),
+            "fee": round(self.fee, 8),
+            "slippage": round(self.slippage, 8),
+            "precisionLoss": round(self.precision_loss, 8),
+            "notional": round(self.notional, 8),
+            "isMaker": self.is_maker,
+            "time": self.time,
+            "role": self.role,
+        }
+
+
+@dataclass
+class OrderEstimate:
+    """A dry-run of an order at a reference price — no state change, no fill booked."""
+
+    symbol: str
+    side: OrderSide
+    reference_price: float
+    expected_fill_price: float
+    quantity: float
+    notional: float
+    fee: float
+    slippage: float
+    is_maker: bool
+    rejected: bool = False
+    reject_reason: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "symbol": self.symbol,
+            "side": self.side,
+            "referencePrice": round(self.reference_price, 8),
+            "expectedFillPrice": round(self.expected_fill_price, 8),
+            "quantity": round(self.quantity, 10),
+            "notional": round(self.notional, 8),
+            "fee": round(self.fee, 8),
+            "slippage": round(self.slippage, 8),
+            "isMaker": self.is_maker,
+            "rejected": self.rejected,
+            "rejectReason": self.reject_reason,
+        }
 
 
 @dataclass
@@ -132,10 +249,12 @@ class OrderEvent:
     price: float | None = None
     quantity: float = 0.0
     reason: str = ""
+    engine_order_id: str = ""                   # internal primary key (event-log / recovery)
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "time": self.time,
+            "engineOrderId": self.engine_order_id,
             "clientOrderId": self.client_order_id,
             "eventType": self.event_type,
             "status": self.status.value,
@@ -195,12 +314,13 @@ class PositionView:
     updated_at: int = 0
 
 
-class ClientOrderIdGenerator:
-    """Deterministic, reproducible client-order-id source for a single run.
+class OrderIdGenerator:
+    """Deterministic, reproducible order-id source for a single run.
 
     Backtests must be replayable, so ids are a monotonic counter over a fixed
-    prefix — no wall clock, no randomness. The prefix keeps ids unique across
-    concurrently-run strategies within a report.
+    prefix — no wall clock, no randomness. Used for both engine ids (``eng-``)
+    and client-order-ids (``rt-``); the prefix keeps the two id spaces distinct
+    and unique across concurrently-run strategies within a report.
     """
 
     def __init__(self, prefix: str = "rt") -> None:
@@ -210,3 +330,7 @@ class ClientOrderIdGenerator:
     def next(self) -> str:
         self._counter += 1
         return f"{self._prefix}-{self._counter:06d}"
+
+
+# Back-compat alias: the generator used to be client-specific.
+ClientOrderIdGenerator = OrderIdGenerator
