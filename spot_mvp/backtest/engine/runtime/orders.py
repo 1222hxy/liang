@@ -7,15 +7,17 @@ open; LIMIT orders rest as ``WORKING`` and fill when a later bar's intrabar
 high/low crosses the limit price. Every state change is recorded as an
 ``OrderEvent`` so the report carries a full audit trail.
 
-Single-lot model (minimal increment, matching the plan): the account holds one
-signed position and the gateway supports one working order at a time cleanly.
-Opposite-side orders **close** the position (all-or-nothing); pyramiding and
-partial reduces are rejected with an explicit reason rather than silently
-mismodelled — the fields are kept so a later increment can add them without a
-breaking change.
+Net-position model: the account holds one signed position and the gateway routes
+each fill by side-vs-position and size — open (from flat), **add** (same side,
+weighted-average entry), **reduce** (opposite side, partial, realizes PnL on the
+slice), close (opposite side, full), or **flip** (opposite side through zero =
+close-then-open). This is the complete single-symbol position model behind the
+script-style ``order_target_*`` façade.
 
-Fills are applied through the existing ``FuturesAccount.open/close`` and priced
-through the existing ``Broker`` — this gateway never reimplements accounting.
+Fills are applied through ``FuturesAccount.open/close/add_to_position/reduce_position``
+and priced through the existing ``Broker`` — this gateway never reimplements
+accounting; each leg builds a fill for the delta quantity only, so fees/slippage
+are charged on the traded delta and never on the resting position.
 """
 
 from __future__ import annotations
@@ -266,26 +268,33 @@ class BacktestOrderGateway:
         pos = self._account.position
         pos_sign = pos.sign if pos else 0
 
-        # Decide open vs close vs reject under the single-lot contract.
+        # Route by side-vs-position and size: open / add / reduce / close / flip.
         if pos_sign == 0:
             if view.reduce_only or view.close_position:
                 self._reject(live, now, "reduce-only-no-position")
                 return
-            qty = view.orig_qty
-            self._do_open(live, bar, broker, order_sign, reference_price, qty, volume, now, is_maker)
+            self._do_open(live, bar, broker, order_sign, reference_price, view.orig_qty,
+                          volume, now, is_maker)
             return
         if order_sign == pos_sign:
             if view.reduce_only or view.close_position:
                 self._reject(live, now, "reduce-only-wrong-side")
                 return
-            self._reject(live, now, "pyramiding-unsupported")
+            self._do_add(live, bar, broker, order_sign, reference_price, view.orig_qty,
+                         volume, now, is_maker)
             return
-        # Opposite side -> close the position (all-or-nothing).
+        # Opposite side: reduce/close/flip. reduce_only|close_position never flip.
         pos_qty = abs(pos.quantity)
-        if not view.close_position and view.orig_qty + 1e-12 < pos_qty:
-            self._reject(live, now, "partial-reduce-unsupported")
-            return
-        self._do_close(live, bar, broker, reference_price, pos_qty, volume, now, is_maker)
+        dq = view.orig_qty
+        if view.reduce_only or view.close_position:
+            dq = min(dq, pos_qty)
+        if dq + 1e-12 < pos_qty:
+            self._do_reduce(live, bar, broker, reference_price, dq, volume, now, is_maker)
+        elif dq <= pos_qty + 1e-12:
+            self._do_close(live, bar, broker, reference_price, pos_qty, volume, now, is_maker)
+        else:
+            self._do_flip(live, bar, broker, order_sign, reference_price, pos_qty, dq,
+                          volume, now, is_maker)
 
     def _do_open(self, live: _LiveOrder, bar: dict[str, Any], broker: Broker, side_sign: int,
                  reference_price: float, qty: float, volume: float, now: int, is_maker: bool) -> None:
@@ -336,6 +345,114 @@ class BacktestOrderGateway:
                                  "action": "exit", "side": order_side, "direction": direction})
         self._transition(live, OrderStatus.FILLED, "FILLED", now, reason="fill",
                          price=fill.fill_price, qty=fill.quantity)
+
+    def _do_add(self, live: _LiveOrder, bar: dict[str, Any], broker: Broker, side_sign: int,
+                reference_price: float, qty: float, volume: float, now: int, is_maker: bool) -> None:
+        """Grow the position on the same side (pyramiding) via ``add_to_position``."""
+        view = live.view
+        order_side: Side = "BUY" if side_sign > 0 else "SELL"
+        if qty <= 0:
+            self._reject(live, now, "missing-quantity")
+            return
+        fill = broker.build_fill(side=order_side, reference_price=reference_price,
+                                 requested_quantity=qty, bar_volume=volume, is_maker=is_maker)
+        self._record_order(view, order_side, reference_price, fill)
+        if fill.rejected:
+            self._reject(live, now, fill.reject_reason or "fill-rejected")
+            return
+        self._account.add_to_position(fill, side_sign=side_sign, time=now, index=self._bar_index,
+                                      leverage=self._leverage, mark_price=reference_price)
+        view.executed_qty += fill.quantity
+        direction = "LONG" if side_sign > 0 else "SHORT"
+        self.markers.append({"time": now, "price": fill.fill_price,
+                             "label": f"{direction[0]}+",
+                             "action": "entry", "side": order_side, "direction": direction})
+        self._transition(live, OrderStatus.FILLED, "FILLED", now, reason="fill",
+                         price=fill.fill_price, qty=fill.quantity)
+
+    def _do_reduce(self, live: _LiveOrder, bar: dict[str, Any], broker: Broker,
+                   reference_price: float, qty: float, volume: float, now: int, is_maker: bool) -> None:
+        """Partially close the position (dq < |qty|) via ``reduce_position``."""
+        view = live.view
+        pos = self._account.position
+        if pos is None:
+            self._reject(live, now, "reduce-only-no-position")
+            return
+        order_side: Side = "SELL" if pos.sign > 0 else "BUY"
+        direction = pos.side
+        fill = broker.build_fill(side=order_side, reference_price=reference_price,
+                                 requested_quantity=qty, bar_volume=volume, is_maker=is_maker)
+        self._record_order(view, order_side, reference_price, fill)
+        if fill.rejected:
+            self._reject(live, now, fill.reject_reason or "fill-rejected")
+            return
+        # Flooring can only shrink the fill, so it stays a partial reduce; the
+        # full-close branch is a defensive guard for the boundary case.
+        if fill.quantity >= abs(pos.quantity):
+            trade = self._account.close(fill, time=now, index=self._bar_index,
+                                        exit_reason=(view.tags[0] if view.tags else "signal"))
+        else:
+            trade = self._account.reduce_position(fill, time=now, index=self._bar_index,
+                                                  exit_reason=(view.tags[0] if view.tags else "signal"))
+        view.executed_qty += fill.quantity
+        if trade is not None:
+            self.markers.append({"time": now, "price": fill.fill_price,
+                                 "label": f"X{len(self._account.trades)}",
+                                 "action": "exit", "side": order_side, "direction": direction})
+        self._transition(live, OrderStatus.FILLED, "FILLED", now, reason="fill",
+                         price=fill.fill_price, qty=fill.quantity)
+
+    def _do_flip(self, live: _LiveOrder, bar: dict[str, Any], broker: Broker, order_sign: int,
+                 reference_price: float, pos_qty: float, dq: float, volume: float, now: int,
+                 is_maker: bool) -> None:
+        """Reverse through zero: close the whole lot, then open the remainder.
+
+        Two independent broker fills at the same reference price (so lot/notional
+        flooring is correct per leg) and two order records under one clientOrderId;
+        a single ``FILLED`` event is emitted for the order.
+        """
+        view = live.view
+        pos = self._account.position
+        if pos is None:
+            self._reject(live, now, "reduce-only-no-position")
+            return
+        close_side: Side = "SELL" if pos.sign > 0 else "BUY"
+        close_direction = pos.side
+        reason = view.tags[0] if view.tags else "signal"
+
+        # Leg 1: close the existing lot in full.
+        close_fill = broker.build_fill(side=close_side, reference_price=reference_price,
+                                       requested_quantity=pos_qty, bar_volume=volume, is_maker=is_maker)
+        self._record_order(view, close_side, reference_price, close_fill)
+        if close_fill.rejected:
+            self._reject(live, now, close_fill.reject_reason or "fill-rejected")
+            return
+        self._account.close(close_fill, time=now, index=self._bar_index, exit_reason=reason)
+        self.markers.append({"time": now, "price": close_fill.fill_price,
+                             "label": f"X{len(self._account.trades)}",
+                             "action": "exit", "side": close_side, "direction": close_direction})
+        filled_qty = close_fill.quantity
+
+        # Leg 2: open the reversed remainder (may be rejected by min-notional/lot,
+        # in which case the net effect is a full close — still a FILLED order).
+        open_side: Side = "BUY" if order_sign > 0 else "SELL"
+        open_fill = broker.build_fill(side=open_side, reference_price=reference_price,
+                                      requested_quantity=dq - pos_qty, bar_volume=volume, is_maker=is_maker)
+        self._record_order(view, open_side, reference_price, open_fill)
+        last_price = close_fill.fill_price
+        if not open_fill.rejected:
+            self._account.open(open_fill, side_sign=order_sign, time=now, index=self._bar_index,
+                               reason=reason, leverage=self._leverage, mark_price=reference_price,
+                               stop=None, take=None, trail=None)
+            new_dir = "LONG" if order_sign > 0 else "SHORT"
+            self.markers.append({"time": now, "price": open_fill.fill_price,
+                                 "label": f"{new_dir[0]}{len(self._account.trades) + 1}",
+                                 "action": "entry", "side": open_side, "direction": new_dir})
+            filled_qty += open_fill.quantity
+            last_price = open_fill.fill_price
+        view.executed_qty += filled_qty
+        self._transition(live, OrderStatus.FILLED, "FILLED", now, reason="fill",
+                         price=last_price, qty=filled_qty)
 
     def _reject(self, live: _LiveOrder, now: int, reason: str) -> None:
         self._transition(live, OrderStatus.REJECTED, "REJECTED", now, reason=reason)

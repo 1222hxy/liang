@@ -1747,6 +1747,10 @@ def simulate_strategy(
         return _simulate_runtime_strategy(
             bars=bars, strategy=strategy, initial_capital=initial_capital
         )
+    if interface == "script":
+        return _simulate_script_strategy(
+            bars=bars, strategy=strategy, initial_capital=initial_capital
+        )
 
     market = strategy.get("market") or strategy.get("parameters", {}).get("market") or "spot"
     if market == "futures":
@@ -1885,6 +1889,89 @@ def _simulate_runtime_strategy(
     interval = strategy.get("_interval") or bars[0].get("interval") or "1h"
     symbol = strategy.get("_symbol") or ""
     engine_strategy = create_strategy(strategy["id"], params)
+
+    rules = ExchangeRules(
+        tick_size=float(params.get("tickSize", 0.01)),
+        step_size=float(params.get("stepSize", 0.00001)),
+        min_notional=float(params.get("minNotional", 0.0)),
+    )
+    cost = CostModel(
+        maker_fee=float(params.get("makerFee", params.get("feeRate", 0.0002))),
+        taker_fee=float(params.get("takerFee", params.get("feeRate", 0.0004))),
+        slippage_model=str(params.get("slippageModel", "percent")),
+        slippage_rate=float(params.get("slippageRate", 0.0005)),
+        volume_impact=float(params.get("volumeImpact", 0.5)),
+    )
+    config = FuturesEngineConfig(
+        initial_capital=float(initial_capital),
+        interval_seconds=float(interval_seconds(interval)),
+        rules=rules,
+        cost=cost,
+        leverage=float(params.get("leverage", 1.0)),
+        margin_mode=str(params.get("marginMode", "isolated")),
+        max_position_fraction=float(params.get("capitalFraction", 1.0)),
+        max_total_exposure=float(params.get("maxTotalExposure", float(params.get("leverage", 1.0)))),
+        max_hold_bars=params.get("maxHoldBars"),
+    )
+
+    runtime = run_runtime_backtest(bars, engine_strategy, config, symbol=symbol)
+    result = runtime.result
+
+    return {
+        "finalCapital": result.final_capital,
+        "equitySeries": result.equity_series,
+        "drawdownSeries": result.drawdown_series,
+        "exposureSeries": result.exposure_series,
+        "leverageSeries": result.leverage_series,
+        "markers": result.markers,
+        "trades": result.trades,
+        "engineOrders": result.orders,
+        "indicatorSeries": result.indicator_series,
+        "totalFees": result.total_fees,
+        "totalSlippage": result.total_slippage,
+        "totalPrecisionLoss": result.total_precision_loss,
+        "metrics": result.metrics,
+        "futuresSummary": result.futures,
+        "orderLifecycle": runtime.order_events,
+        "_engineTag": "futures-runtime-engine",
+    }
+
+
+def _load_script_source(strategy: dict[str, Any], params: dict[str, Any]) -> tuple[str, str]:
+    """Resolve the strategy .py source text + a filename for a script strategy."""
+    source = params.get("sourceCode") or strategy.get("sourceCode")
+    if source:
+        return str(source), str(strategy.get("id") or "strategy")
+    path = params.get("strategyFile") or strategy.get("strategyFile")
+    if not path:
+        raise ValueError("script strategy requires 'sourceCode' or 'strategyFile'")
+    return Path(path).read_text(encoding="utf-8"), Path(path).name
+
+
+def _simulate_script_strategy(
+    *,
+    bars: list[dict[str, Any]],
+    strategy: dict[str, Any],
+    initial_capital: float,
+) -> dict[str, Any]:
+    """Run a script-style ``.py`` strategy through the ctx.orders runtime.
+
+    Same output shape as ``_simulate_runtime_strategy`` (it reuses the runtime
+    engine and its report augmentation); the only difference is the strategy is
+    loaded from a user ``.py`` file via the façade loader instead of the built-in
+    registry. The gateway's native resize routing (add/reduce/flip) makes the
+    ``order_target_*`` façade behave as authors expect.
+    """
+    from .engine.broker import CostModel, ExchangeRules
+    from .engine.futures import FuturesEngineConfig
+    from .engine.runtime import run_runtime_backtest
+    from .engine.runtime.facade import load_script_strategy
+
+    params = strategy["parameters"]
+    interval = strategy.get("_interval") or bars[0].get("interval") or "1h"
+    symbol = strategy.get("_symbol") or ""
+    source, filename = _load_script_source(strategy, params)
+    engine_strategy = load_script_strategy(source=source, filename=filename, params=params)
 
     rules = ExchangeRules(
         tick_size=float(params.get("tickSize", 0.01)),

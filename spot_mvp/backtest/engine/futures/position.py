@@ -217,6 +217,131 @@ class FuturesAccount:
         self.position = None
         return trade
 
+    def add_to_position(self, fill: Fill, *, side_sign: int, time: int, index: int,
+                        leverage: float, mark_price: float) -> None:
+        """Grow the existing lot on the **same** side (pyramiding).
+
+        No realized PnL: only the blended (notional-weighted) entry price, the
+        added initial margin and the accumulated entry costs change. The caller
+        (gateway) guarantees ``self.position`` exists and ``side_sign`` matches
+        the position's sign. Entry fee/slippage are accumulated onto the lot so a
+        later reduce/close attributes them proportionally, mirroring ``open``.
+        """
+        pos = self.position
+        if pos is None or fill.quantity <= 0 or side_sign != pos.sign:
+            return
+        self.wallet_balance -= fill.fee
+        self.total_fees += fill.fee
+        self.total_slippage += fill.slippage_cost
+        self.total_precision_loss += fill.precision_loss
+
+        old_abs = abs(pos.quantity)
+        add_abs = fill.quantity
+        new_abs = old_abs + add_abs
+        # Notional-weighted average entry (VWAP of the two entries).
+        pos.entry_price = (old_abs * pos.entry_price + add_abs * fill.fill_price) / new_abs
+        pos.quantity += side_sign * add_abs
+        added_notional = fill.fill_price * add_abs
+        pos.initial_margin += added_notional / leverage if leverage > 0 else added_notional
+        pos.entry_fee += fill.fee
+        pos.entry_slippage += fill.slippage_cost
+        # entry_time/entry_index and excursion trackers stay at the first open:
+        # holding time and MFE/MAE are measured from when the lot was first held.
+        self.max_leverage_used = max(self.max_leverage_used, self.leverage_used(mark_price))
+
+    def reduce_position(self, fill: Fill, *, time: int, index: int,
+                        exit_reason: str) -> dict[str, Any] | None:
+        """Partially close the lot (fill on the **opposite** side, dq < |qty|).
+
+        Realizes PnL on the closed slice only, attributes a proportional share of
+        the still-open entry costs to it, appends a closed-trade record (same
+        schema as ``close`` plus ``"partial": True``), then shrinks the surviving
+        lot in place — entry price unchanged, quantity/margin/entry-costs scaled
+        down so ``realized + remaining == original`` (conservation). The caller
+        guarantees ``0 < fill.quantity < abs(pos.quantity)``.
+        """
+        pos = self.position
+        if pos is None or fill.quantity <= 0:
+            return None
+        closed_abs = fill.quantity
+        pos_abs = abs(pos.quantity)
+        if closed_abs >= pos_abs:
+            return None
+        frac = closed_abs / pos_abs
+        closed_signed = pos.sign * closed_abs
+
+        self.wallet_balance -= fill.fee
+        self.total_fees += fill.fee
+        self.total_slippage += fill.slippage_cost
+        self.total_precision_loss += fill.precision_loss
+
+        # Realized PnL on the closed slice; short (sign<0) profits when exit<entry.
+        gross_pnl = (fill.fill_price - pos.entry_price) * closed_signed
+        self.wallet_balance += gross_pnl
+        # Entry costs were debited in full at open; attribute a share to this slice
+        # for the trade record only (do NOT re-debit — same convention as close).
+        entry_fee_portion = pos.entry_fee * frac
+        entry_slip_portion = pos.entry_slippage * frac
+        total_fee = entry_fee_portion + fill.fee
+        total_slip = entry_slip_portion + fill.slippage_cost
+        net_pnl = gross_pnl - total_fee
+        entry_notional = pos.entry_price * closed_abs
+        return_pct = net_pnl / entry_notional if entry_notional else 0.0
+
+        side = pos.side
+        sign = pos.sign
+        if sign > 0:
+            mfe_pct = (pos.highest_price / pos.entry_price - 1) if pos.entry_price else 0.0
+            mae_pct = (pos.lowest_price / pos.entry_price - 1) if pos.entry_price else 0.0
+        else:
+            mfe_pct = (1 - pos.lowest_price / pos.entry_price) if pos.entry_price else 0.0
+            mae_pct = (1 - pos.highest_price / pos.entry_price) if pos.entry_price else 0.0
+
+        risk_per_unit = abs(pos.entry_price - pos.stop_price) if pos.stop_price else 0.0
+        r_multiple = 0.0
+        if risk_per_unit > 0:
+            r_multiple = ((fill.fill_price - pos.entry_price) * sign) / risk_per_unit
+
+        trade = {
+            "tradeId": f"T{len(self.trades) + 1:03d}",
+            "direction": side,
+            "positionSide": side,
+            "marginMode": self.margin_mode,
+            "leverage": round(pos.leverage, 4),
+            "fundingPaid": 0.0,
+            "liquidation": False,
+            "partial": True,
+            "entryTime": pos.entry_time,
+            "exitTime": time,
+            "entryIndex": pos.entry_index,
+            "exitIndex": index,
+            "entryPrice": round(pos.entry_price, 8),
+            "exitPrice": round(fill.fill_price, 8),
+            "quantity": round(closed_abs, 10),
+            "fees": round(total_fee, 8),
+            "slippage": round(total_slip, 8),
+            "grossPnl": round(gross_pnl, 8),
+            "pnl": round(net_pnl, 8),
+            "returnPct": round(return_pct, 8),
+            "holdingMinutes": round((time - pos.entry_time) / 60, 2),
+            "barsHeld": index - pos.entry_index,
+            "entryReason": pos.entry_reason,
+            "exitReason": exit_reason,
+            "status": "WIN" if net_pnl >= 0 else "LOSS",
+            "maePct": round(mae_pct, 8),
+            "mfePct": round(mfe_pct, 8),
+            "rMultiple": round(r_multiple, 4),
+            "netCapitalAfterTrade": round(self.wallet_balance, 8),
+        }
+        self.trades.append(trade)
+
+        # Shrink the surviving lot in place (entry price unchanged).
+        pos.quantity -= closed_signed
+        pos.initial_margin *= (1 - frac)
+        pos.entry_fee -= entry_fee_portion
+        pos.entry_slippage -= entry_slip_portion
+        return trade
+
     def update_excursions(self, high: float, low: float) -> None:
         if self.position is None:
             return
