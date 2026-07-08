@@ -11,7 +11,7 @@ No branch in this loop ever reads a bar at index > the one being processed.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Callable
 
 from .broker import Broker, CostModel, ExchangeRules, Side
 from .metrics import (
@@ -57,7 +57,8 @@ class EngineResult:
     metrics: dict[str, Any]
 
 
-def run_backtest(bars: list[dict[str, Any]], strategy: Strategy, config: EngineConfig) -> EngineResult:
+def run_backtest(bars: list[dict[str, Any]], strategy: Strategy, config: EngineConfig,
+                 on_progress: Callable[[int, int], None] | None = None) -> EngineResult:
     if len(bars) < 2:
         raise ValueError("Need at least 2 bars to run the engine.")
     strategy.prepare(bars)
@@ -79,6 +80,8 @@ def run_backtest(bars: list[dict[str, Any]], strategy: Strategy, config: EngineC
 
     pending: Decision | None = None       # decision from previous bar, to execute at this open
     pending_from_index = -1
+    total = len(bars)
+    progress_step = max(1, total // 100)
 
     for index, bar in enumerate(bars):
         open_price = float(bar["open"])
@@ -131,6 +134,9 @@ def run_backtest(bars: list[dict[str, Any]], strategy: Strategy, config: EngineC
             "amount": round(equity - peak_equity, 6),
         })
         exposure_series.append({"time": time, "value": round(portfolio.exposure(close), 6)})
+
+        if on_progress is not None and (index % progress_step == 0 or index == total - 1):
+            on_progress(index + 1, total)
 
     return _finalize(bars, portfolio, config, equity_series, drawdown_series,
                      exposure_series, markers, orders, indicator_accum)

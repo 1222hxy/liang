@@ -1727,6 +1727,29 @@ def generate_analysis_sample(request: BacktestAnalysisGenerateRequest) -> dict[s
     return {**result, "created": created}
 
 
+@app.get("/api/backtests/strategies")
+def list_backtest_strategies() -> dict[str, Any]:
+    """All selectable preset strategies (spot + futures + runtime), for the picker."""
+    from .backtest.analysis import STRATEGY_PRESETS
+
+    seen: set[str] = set()
+    items: list[dict[str, Any]] = []
+    for preset in STRATEGY_PRESETS:
+        if preset["id"] in seen:
+            continue
+        seen.add(preset["id"])
+        items.append({
+            "id": preset["id"],
+            "name": preset.get("name", preset["id"]),
+            "description": preset.get("description", ""),
+            "market": preset.get("market", "spot"),
+            "interface": preset.get("interface", ""),
+            "parameterSetId": preset.get("parameterSetId", ""),
+            "parameterLabel": preset.get("parameterLabel", ""),
+        })
+    return {"strategies": items}
+
+
 @app.get("/api/backtests/analysis/datasets")
 def analysis_datasets() -> dict[str, Any]:
     from .backtest.analysis import dataset_inventory
@@ -1872,6 +1895,20 @@ async def run_backtest_task(*, task_id: str, request: BacktestCreateRequest) -> 
     capital_snapshot = snapshot.get("capital") or {}
     strategy_id = str(strategy_snapshot.get("strategyId") or "trend-follow")
     strategies = [strategy_id] if strategy_id not in {"all", ""} else None
+    # A script strategy carries its .py source in the snapshot (fresh run or a
+    # rerun of a saved script report). Route it as a custom strategy, bypassing
+    # the preset registry — same streaming path as presets.
+    strategy_params = strategy_snapshot.get("params") or {}
+    script_source = strategy_params.get("sourceCode") or strategy_snapshot.get("sourceCode")
+    custom_strategies = None
+    if script_source:
+        custom_strategies = [{
+            "id": strategy_id if strategy_id not in {"all", ""} else "script-strategy",
+            "name": strategy_snapshot.get("strategyName") or "脚本策略",
+            "sourceCode": script_source,
+            "parameters": strategy_params,
+        }]
+        strategies = None
     symbol = _market_symbol(str(dataset_snapshot.get("symbol") or "BTCUSDT"))
     interval = _market_interval(str(dataset_snapshot.get("timeframe") or dataset_snapshot.get("interval") or "1h"))
     start_date = _date_only(dataset_snapshot.get("startTime") or dataset_snapshot.get("dataStartTime") or "2026-06-20")
@@ -1892,6 +1929,22 @@ async def run_backtest_task(*, task_id: str, request: BacktestCreateRequest) -> 
             message=f"Loading dataset: {symbol} {interval}",
         )
 
+        # Real per-bar progress: the engine (running in a worker thread) calls
+        # on_progress ~100 times; we bounce each onto the event loop thread to
+        # push a real SSE progress event. 10%..90% maps to the bar sweep.
+        loop = asyncio.get_running_loop()
+
+        def _emit_progress(done: int, total: int) -> None:
+            pct = 10 + int(80 * done / max(total, 1))
+            update_task(status="simulating", progress=pct, processedBars=done,
+                        totalBars=total, message=f"simulating: 回放 {done}/{total} 根 K 线")
+            _emit_backtest_event(task, task_id, "progress", progress=pct,
+                                 processedBars=done, totalBars=total,
+                                 message=f"simulating: 回放 {done}/{total} 根 K 线")
+
+        def on_progress(done: int, total: int) -> None:
+            loop.call_soon_threadsafe(_emit_progress, done, total)
+
         result = await asyncio.to_thread(
             generate_analysis_bundle,
             symbol=symbol,
@@ -1903,6 +1956,8 @@ async def run_backtest_task(*, task_id: str, request: BacktestCreateRequest) -> 
             data_root=DATA_ROOT,
             use_binance_data=data_source == "binance-download",
             strategies=strategies,
+            custom_strategies=custom_strategies,
+            on_progress=on_progress,
         )
         created = result["created"]
         if not created:
@@ -1913,20 +1968,20 @@ async def run_backtest_task(*, task_id: str, request: BacktestCreateRequest) -> 
         report_path = _path_for_client(report_file, ANALYSIS_REPORTS_ROOT)
 
         update_task(
-            status="simulating",
-            progress=50,
+            status="finalizing",
+            progress=95,
             processedBars=total_bars,
             totalBars=total_bars,
-            message="simulating: 正在回放策略信号",
+            message="finalizing: 正在生成报告与指标",
         )
         _emit_backtest_event(
             task,
             task_id,
             "progress",
-            progress=50,
+            progress=95,
             processedBars=total_bars,
             totalBars=total_bars,
-            message="simulating: 正在回放策略信号",
+            message="finalizing: 正在生成报告与指标",
         )
         _emit_backtest_event(
             task,
@@ -2046,8 +2101,13 @@ def _validate_backtest_request(request: BacktestCreateRequest) -> None:
     strategy_snapshot = snapshot.get("strategy") or {}
     capital_snapshot = snapshot.get("capital") or {}
 
+    # A script strategy is validated by the engine (compile/guard), not the
+    # preset registry — skip the preset-id check when source is present.
+    strategy_params = strategy_snapshot.get("params") or {}
+    is_script = bool(strategy_params.get("sourceCode") or strategy_snapshot.get("sourceCode")
+                     or strategy_snapshot.get("interface") == "script")
     strategy_id = strategy_snapshot.get("strategyId")
-    if strategy_id not in (None, "", "all"):
+    if not is_script and strategy_id not in (None, "", "all"):
         valid_ids = {preset["id"] for preset in STRATEGY_PRESETS}
         if strategy_id not in valid_ids:
             raise HTTPException(status_code=400, detail=f"Unknown strategyId: {strategy_id!r}")

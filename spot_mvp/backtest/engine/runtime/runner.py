@@ -12,7 +12,7 @@ machine. The declarative runner is left completely untouched (zero regression).
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
 
 from ..broker import Broker
 from ..futures.position import FuturesAccount
@@ -32,7 +32,8 @@ class RuntimeEngineResult:
 
 
 def run_runtime_backtest(bars: list[dict[str, Any]], strategy: Any, config: FuturesEngineConfig,
-                         *, symbol: str = "") -> RuntimeEngineResult:
+                         *, symbol: str = "",
+                         on_progress: Callable[[int, int], None] | None = None) -> RuntimeEngineResult:
     """Run an imperative ``on_bar(ctx)`` strategy over the bar series.
 
     ``strategy`` must expose ``prepare(bars)`` and ``on_bar(ctx)`` (see
@@ -65,6 +66,8 @@ def run_runtime_backtest(bars: list[dict[str, Any]], strategy: Any, config: Futu
     exposure_series: list[dict[str, Any]] = []
     leverage_series: list[dict[str, Any]] = []
     peak_equity = config.initial_capital
+    total = len(bars)
+    progress_step = max(1, total // 100)          # ~100 progress ticks, not one per bar
 
     for index, bar in enumerate(bars):
         close = float(bar["close"])
@@ -106,6 +109,9 @@ def run_runtime_backtest(bars: list[dict[str, Any]], strategy: Any, config: Futu
         })
         exposure_series.append({"time": time, "value": round(account.exposure(close), 6)})
         leverage_series.append({"time": time, "value": round(account.leverage_used(close), 6)})
+
+        if on_progress is not None and (index % progress_step == 0 or index == total - 1):
+            on_progress(index + 1, total)
 
     indicator_accum = _build_indicator_series(strategy, bars)
     result = _finalize(account, config, equity_series, drawdown_series, exposure_series,

@@ -12,7 +12,7 @@ reserved). Reuses ``broker`` (fees/slippage/quantization) and ``metrics``.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Callable
 
 from ..broker import Broker, CostModel, ExchangeRules, Side
 from ..metrics import (
@@ -64,7 +64,8 @@ class FuturesEngineResult:
 
 
 def run_futures_backtest(bars: list[dict[str, Any]], strategy: Strategy,
-                         config: FuturesEngineConfig) -> FuturesEngineResult:
+                         config: FuturesEngineConfig,
+                         on_progress: Callable[[int, int], None] | None = None) -> FuturesEngineResult:
     if len(bars) < 2:
         raise ValueError("Need at least 2 bars to run the engine.")
     strategy.prepare(bars)
@@ -85,6 +86,8 @@ def run_futures_backtest(bars: list[dict[str, Any]], strategy: Strategy,
     orders: list[dict[str, Any]] = []
     indicator_accum: dict[str, list[dict[str, Any]]] = {}
     peak_equity = config.initial_capital
+    total = len(bars)
+    progress_step = max(1, total // 100)
 
     pending: TargetPosition | None = None
 
@@ -145,6 +148,9 @@ def run_futures_backtest(bars: list[dict[str, Any]], strategy: Strategy,
         })
         exposure_series.append({"time": time, "value": round(account.exposure(close), 6)})
         leverage_series.append({"time": time, "value": round(account.leverage_used(close), 6)})
+
+        if on_progress is not None and (index % progress_step == 0 or index == total - 1):
+            on_progress(index + 1, total)
 
     return _finalize(account, config, equity_series, drawdown_series, exposure_series,
                      leverage_series, markers, orders, indicator_accum)

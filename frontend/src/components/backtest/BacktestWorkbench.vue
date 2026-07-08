@@ -50,7 +50,6 @@ const loading = reactive({
   hft: false,
   runner: false,
   csv: false,
-  script: false,
 })
 
 const SCRIPT_TEMPLATE = `# 手写脚本策略：定义 initialize(context) 与 handle_data(context, data)
@@ -75,6 +74,7 @@ const error = ref('')
 const dataStatus = ref('')
 const runs = ref([])
 const datasets = ref([])
+const presets = ref([])
 const datasetInventory = ref({ hftDatasets: [], rawFeeds: [], binanceKlines: [], csvKlines: [] })
 const report = ref(null)
 const selectedRunPath = ref('')
@@ -85,8 +85,17 @@ const csvImportResult = ref(null)
 const pendingDelete = ref(null)
 
 onMounted(async () => {
-  await Promise.all([loadRuns(), loadDatasets()])
+  await Promise.all([loadRuns(), loadDatasets(), loadPresets()])
 })
+
+async function loadPresets() {
+  try {
+    const payload = await apiGet('/api/backtests/strategies')
+    presets.value = payload.strategies || []
+  } catch (exc) {
+    presets.value = []
+  }
+}
 
 const strategyOptions = computed(() =>
   [...new Map(runs.value.map((item) => [item.strategyId, item.strategyName])).entries()].map(([value, label]) => ({
@@ -233,37 +242,39 @@ async function generateRuns() {
   }
 }
 
-async function runScriptStrategy() {
+function buildScriptSnapshot() {
   const source = (form.scriptSource || '').trim()
-  if (!source) {
+  return {
+    strategy: {
+      strategyId: 'script-strategy',
+      strategyName: form.scriptName || '脚本策略',
+      strategyVersion: 'v1',
+      interface: 'script',
+      params: {
+        sourceCode: source,
+        leverage: Number(form.scriptLeverage) || 1,
+        interface: 'script',
+      },
+    },
+    dataset: {
+      symbol: form.symbol,
+      timeframe: form.interval,
+      startTime: form.startDate,
+      endTime: form.endDate,
+      dataSource: form.useBinanceData ? 'binance-download' : 'mock',
+    },
+    capital: { initialBalance: Number(form.initialCapital) || 10000 },
+  }
+}
+
+async function runScriptStrategy() {
+  if (!(form.scriptSource || '').trim()) {
     error.value = '请先填写策略脚本（initialize / handle_data）。'
     return
   }
-  loading.script = true
-  error.value = ''
-  try {
-    const payload = await apiPost('/api/backtests/analysis/generate-sample', {
-      symbol: form.symbol,
-      interval: form.interval,
-      startDate: form.startDate,
-      endDate: form.endDate,
-      initialCapital: form.initialCapital,
-      useBinanceData: form.useBinanceData,
-      customStrategy: {
-        id: 'script-strategy',
-        name: form.scriptName || '脚本策略',
-        sourceCode: source,
-        parameters: { leverage: Number(form.scriptLeverage) || 1 },
-      },
-    })
-    const preferred = payload.created?.[0]?.path || ''
-    await loadRuns(preferred)
-    if (report.value) openReportSection()
-  } catch (exc) {
-    error.value = friendlyError(exc)
-  } finally {
-    loading.script = false
-  }
+  // Same streaming run path as presets: one engine path, live progress, and the
+  // saved report's snapshot carries the source so it can be rerun from history.
+  await runWizardBacktest(buildScriptSnapshot())
 }
 
 function resetScriptTemplate() {
@@ -558,6 +569,7 @@ function friendlyError(exc) {
       v-if="activeSection === 'new'"
       v-model:form="form"
       :strategies="strategyOptions"
+      :presets="presets"
       :datasets="datasets"
       :running="loading.runner"
       @run="runWizardBacktest"
@@ -573,10 +585,10 @@ function friendlyError(exc) {
           <button class="backtest-workbench__icon-pill" @click="resetScriptTemplate">载入示例</button>
           <button
             class="backtest-workbench__icon-pill backtest-workbench__icon-pill--primary"
-            :disabled="loading.script"
+            :disabled="loading.runner"
             @click="runScriptStrategy"
           >
-            {{ loading.script ? '运行中...' : '运行脚本回测' }}
+            {{ loading.runner ? '运行中...' : '运行脚本回测（流式）' }}
           </button>
         </div>
       </div>

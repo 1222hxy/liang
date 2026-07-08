@@ -6,8 +6,26 @@ const form = defineModel('form', { type: Object, required: true })
 
 const props = defineProps({
   strategies: { type: Array, default: () => [] },
+  presets: { type: Array, default: () => [] },
   datasets: { type: Array, default: () => [] },
   running: Boolean,
+})
+
+const FALLBACK_CARDS = [
+  { value: 'trend-follow', label: '趋势跟随', market: 'spot' },
+  { value: 'mean-reversion', label: '均值回归', market: 'spot' },
+  { value: 'breakout-swing', label: '突破波段', market: 'spot' },
+  { value: 'macd-momentum', label: 'MACD 动量', market: 'spot' },
+]
+
+const strategyCards = computed(() => {
+  if (!props.presets.length) return FALLBACK_CARDS
+  return props.presets.map((p) => ({
+    value: p.id,
+    label: p.name || p.id,
+    market: p.market || 'spot',
+    interface: p.interface || '',
+  }))
 })
 
 const emit = defineEmits(['run'])
@@ -183,14 +201,14 @@ function runBacktest() {
         <h4>策略</h4>
         <div class="wizard__cards">
           <button
-            v-for="item in [{ value: 'trend-follow', label: '趋势跟随' }, { value: 'mean-reversion', label: '均值回归' }, { value: 'breakout-swing', label: '突破波段' }, { value: 'macd-momentum', label: 'MACD 动量' }]"
+            v-for="item in strategyCards"
             :key="item.value"
             class="wizard__card"
             :class="selectedStrategy === item.value ? 'wizard__card--active' : ''"
             @click="form.strategyId = item.value"
           >
             <strong>{{ item.label }}</strong>
-            <span>Spot · v1 · 参数集 {{ form.parameterSetId === 'all' ? '默认' : form.parameterSetId }}</span>
+            <span>{{ (item.market || 'spot') === 'futures' ? '合约' : '现货' }}{{ item.interface ? ' · ' + item.interface : '' }} · 参数集 {{ form.parameterSetId === 'all' ? '默认' : form.parameterSetId }}</span>
           </button>
         </div>
         <label class="wizard__field">

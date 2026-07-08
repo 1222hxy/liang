@@ -10,7 +10,7 @@ import uuid
 from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from zipfile import ZipFile
 
 from .binance_data import date_range, download_public_zip, utc_date
@@ -231,6 +231,7 @@ def generate_analysis_bundle(
     use_binance_data: bool = True,
     strategies: list[str] | None = None,
     custom_strategies: list[dict[str, Any]] | None = None,
+    on_progress: Callable[[int, int], None] | None = None,
 ) -> dict[str, Any]:
     bars, data_files, mode, fallback_reason = load_price_bars(
         symbol=symbol,
@@ -258,6 +259,7 @@ def generate_analysis_bundle(
             data_files=data_files,
             source_mode=mode,
             fallback_reason=fallback_reason,
+            on_progress=on_progress,
         )
         path = reports_root / report_filename(report, unique_suffix=uuid.uuid4().hex[:8])
         path.write_text(json.dumps(report, indent=2, ensure_ascii=True), encoding="utf-8")
@@ -1032,6 +1034,7 @@ def build_analysis_report(
     data_files: list[str],
     source_mode: str,
     fallback_reason: str | None = None,
+    on_progress: Callable[[int, int], None] | None = None,
 ) -> dict[str, Any]:
     if len(bars) < 12:
         raise ValueError("Need at least 12 price bars to build a backtest analysis report.")
@@ -1039,6 +1042,7 @@ def build_analysis_report(
         bars=bars,
         strategy={**strategy, "_interval": interval, "_symbol": symbol},
         initial_capital=initial_capital,
+        on_progress=on_progress,
     )
     first = bars[0]["time"]
     last = bars[-1]["time"]
@@ -1767,6 +1771,7 @@ def simulate_strategy(
     bars: list[dict[str, Any]],
     strategy: dict[str, Any],
     initial_capital: float,
+    on_progress: Callable[[int, int], None] | None = None,
 ) -> dict[str, Any]:
     """Run the professional bar engine and adapt its result to the report shape.
 
@@ -1782,17 +1787,17 @@ def simulate_strategy(
     interface = strategy.get("interface") or strategy.get("parameters", {}).get("interface")
     if interface == "runtime":
         return _simulate_runtime_strategy(
-            bars=bars, strategy=strategy, initial_capital=initial_capital
+            bars=bars, strategy=strategy, initial_capital=initial_capital, on_progress=on_progress
         )
     if interface == "script":
         return _simulate_script_strategy(
-            bars=bars, strategy=strategy, initial_capital=initial_capital
+            bars=bars, strategy=strategy, initial_capital=initial_capital, on_progress=on_progress
         )
 
     market = strategy.get("market") or strategy.get("parameters", {}).get("market") or "spot"
     if market == "futures":
         return _simulate_futures_strategy(
-            bars=bars, strategy=strategy, initial_capital=initial_capital
+            bars=bars, strategy=strategy, initial_capital=initial_capital, on_progress=on_progress
         )
 
     params = strategy["parameters"]
@@ -1822,7 +1827,7 @@ def simulate_strategy(
         max_hold_bars=params.get("maxHoldBars"),
     )
 
-    result = run_backtest(bars, engine_strategy, config)
+    result = run_backtest(bars, engine_strategy, config, on_progress)
 
     return {
         "finalCapital": result.final_capital,
@@ -1845,6 +1850,7 @@ def _simulate_futures_strategy(
     bars: list[dict[str, Any]],
     strategy: dict[str, Any],
     initial_capital: float,
+    on_progress: Callable[[int, int], None] | None = None,
 ) -> dict[str, Any]:
     """Run the bar-level futures engine and adapt it to the report shape.
 
@@ -1884,7 +1890,7 @@ def _simulate_futures_strategy(
         max_hold_bars=params.get("maxHoldBars"),
     )
 
-    result = run_futures_backtest(bars, engine_strategy, config)
+    result = run_futures_backtest(bars, engine_strategy, config, on_progress)
 
     return {
         "finalCapital": result.final_capital,
@@ -1909,6 +1915,7 @@ def _simulate_runtime_strategy(
     bars: list[dict[str, Any]],
     strategy: dict[str, Any],
     initial_capital: float,
+    on_progress: Callable[[int, int], None] | None = None,
 ) -> dict[str, Any]:
     """Run the imperative ctx.orders runtime engine and adapt it to the report.
 
@@ -1951,7 +1958,8 @@ def _simulate_runtime_strategy(
         max_hold_bars=params.get("maxHoldBars"),
     )
 
-    runtime = run_runtime_backtest(bars, engine_strategy, config, symbol=symbol)
+    runtime = run_runtime_backtest(bars, engine_strategy, config, symbol=symbol,
+                                   on_progress=on_progress)
     result = runtime.result
 
     return {
@@ -1991,6 +1999,7 @@ def _simulate_script_strategy(
     bars: list[dict[str, Any]],
     strategy: dict[str, Any],
     initial_capital: float,
+    on_progress: Callable[[int, int], None] | None = None,
 ) -> dict[str, Any]:
     """Run a script-style ``.py`` strategy through the ctx.orders runtime.
 
@@ -2043,7 +2052,8 @@ def _simulate_script_strategy(
 
     # A crash inside the user's initialize/handle_data must not 500 the API.
     try:
-        runtime = run_runtime_backtest(bars, engine_strategy, config, symbol=symbol)
+        runtime = run_runtime_backtest(bars, engine_strategy, config, symbol=symbol,
+                                       on_progress=on_progress)
     except ValueError:
         raise
     except Exception as exc:  # noqa: BLE001 - user script code can raise anything
