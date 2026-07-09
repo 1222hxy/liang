@@ -3,10 +3,14 @@ import zipfile
 from datetime import date
 from pathlib import Path
 
+import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from spot_mvp.api import (
     BACKTEST_TASKS,
+    FuturesOrderRequest,
+    _futures_order_payload,
     app,
     build_futures_stream_names,
     build_market_stream_names,
@@ -22,6 +26,12 @@ from spot_mvp.api import (
     normalize_order_item,
     normalize_trade_event,
     normalize_trade_history_item,
+)
+from spot_mvp.futures_adapter import (
+    normalize_futures_funding_rate,
+    normalize_futures_income,
+    normalize_futures_leverage_bracket,
+    normalize_futures_trade,
 )
 from spot_mvp.network import ensure_binance_no_proxy
 
@@ -216,6 +226,55 @@ def test_create_backtest_task_status_stream_and_result(monkeypatch):
         result = result_response.json()
         assert result["configSnapshot"]["locked"] is True
         assert result["costAudit"]["totalTradingCost"] == result["summary"]["totalTradingCost"]
+
+
+def test_create_backtest_validation_task_status_stream_and_result(monkeypatch):
+    root = Path(".tmp/test-api-backtest-validation-task").resolve()
+    reports_root = root / "reports"
+    analysis_root = reports_root / "backtests"
+    data_root = root / "data"
+    analysis_root.mkdir(parents=True, exist_ok=True)
+    data_root.mkdir(parents=True, exist_ok=True)
+    BACKTEST_TASKS.clear()
+    monkeypatch.setattr("spot_mvp.api.REPORTS_ROOT", reports_root)
+    monkeypatch.setattr("spot_mvp.api.ANALYSIS_REPORTS_ROOT", analysis_root)
+    monkeypatch.setattr("spot_mvp.api.DATA_ROOT", data_root)
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/backtests/validate",
+            json={
+                "name": "validation smoke backtest",
+                "configSnapshot": {
+                    "strategy": {"strategyId": "trend-follow"},
+                    "dataset": {
+                        "symbol": "BTCUSDT",
+                        "timeframe": "1h",
+                        "startTime": "2026-06-20",
+                        "endTime": "2026-06-23",
+                        "dataSource": "mock",
+                    },
+                    "capital": {"initialBalance": 10000},
+                    "validation": {"monteCarloIterations": 5, "pboBlocks": 4},
+                },
+            },
+        )
+
+        assert response.status_code == 200
+        backtest_id = response.json()["backtestId"]
+
+        with client.stream("GET", f"/api/backtests/{backtest_id}/stream") as stream_response:
+            body = "".join(stream_response.iter_text())
+        assert "event: progress" in body
+        assert "event: completed" in body
+        assert "Validation phase" in body
+
+        result_response = client.get(f"/api/backtests/{backtest_id}/result")
+        assert result_response.status_code == 200
+        result = result_response.json()
+        assert "validation" in result
+        assert result["validation"]["trials"] == 9
+        assert "overfitting" in result["validation"]
 
 
 def test_create_backtest_rejects_unknown_strategy_id():
@@ -1183,6 +1242,32 @@ def test_normalize_futures_position_computes_roe_and_keeps_sign():
     # initialMargin = notional / leverage = 3050; roe = 500 / 3050
     assert result["initialMargin"] == 3050.0
     assert abs(result["roe"] - (500.0 / 3050.0)) < 1e-9
+    # breakEvenPrice falls back to entryPrice when Binance omits it.
+    assert result["breakEvenPrice"] == 60000.0
+    # marginRatio is None without a maintenance margin figure.
+    assert result["marginRatio"] is None
+
+
+def test_normalize_futures_position_break_even_and_margin_ratio():
+    result = normalize_futures_position(
+        {
+            "symbol": "ETHUSDT",
+            "positionSide": "SHORT",
+            "positionAmt": "-2",
+            "entryPrice": "3000",
+            "breakEvenPrice": "2995",
+            "markPrice": "2950",
+            "unRealizedProfit": "100",
+            "leverage": "5",
+            "notional": "-5900",
+            "marginType": "isolated",
+            "isolatedMargin": "1180",
+            "maintMargin": "23.6",
+        }
+    )
+    assert result["breakEvenPrice"] == 2995.0
+    # marginRatio = maintMargin / (isolatedMargin + unrealized) = 23.6 / 1280
+    assert abs(result["marginRatio"] - (23.6 / 1280.0)) < 1e-9
 
 
 def test_normalize_futures_account_filters_zero_assets():
@@ -1220,6 +1305,97 @@ def test_normalize_futures_order_reports_filled_percent():
     assert result["orderId"] == 42
     assert result["positionSide"] == "LONG"
     assert result["filledPercent"] == 25.0
+    assert result["closePosition"] is False
+
+
+def test_normalize_futures_order_flags_close_position():
+    result = normalize_futures_order(
+        {
+            "orderId": 99,
+            "symbol": "BTCUSDT",
+            "side": "SELL",
+            "positionSide": "LONG",
+            "type": "TAKE_PROFIT_MARKET",
+            "status": "NEW",
+            "stopPrice": "65000",
+            "closePosition": True,
+            "workingType": "MARK_PRICE",
+        }
+    )
+    assert result["closePosition"] is True
+    assert result["stopPrice"] == 65000.0
+    assert result["workingType"] == "MARK_PRICE"
+
+
+def test_normalize_futures_trade_derives_quote_qty():
+    result = normalize_futures_trade(
+        {
+            "id": 7,
+            "orderId": 3,
+            "symbol": "BTCUSDT",
+            "side": "BUY",
+            "positionSide": "LONG",
+            "price": "60000",
+            "qty": "0.5",
+            "realizedPnl": "12.5",
+            "commission": "0.9",
+            "commissionAsset": "USDT",
+            "maker": False,
+            "time": 1234,
+        }
+    )
+    assert result["quoteQuantity"] == 30000.0  # price * qty when quoteQty absent
+    assert result["realizedPnl"] == 12.5
+    assert result["commissionAsset"] == "USDT"
+    assert result["maker"] is False
+
+
+def test_normalize_futures_income_keeps_type_and_amount():
+    result = normalize_futures_income(
+        {
+            "symbol": "BTCUSDT",
+            "incomeType": "FUNDING_FEE",
+            "income": "-0.0123",
+            "asset": "USDT",
+            "time": 999,
+            "tranId": 42,
+        }
+    )
+    assert result["incomeType"] == "FUNDING_FEE"
+    assert result["income"] == -0.0123
+    assert result["asset"] == "USDT"
+
+
+def test_normalize_futures_leverage_bracket_maps_tiers():
+    result = normalize_futures_leverage_bracket(
+        {
+            "symbol": "BTCUSDT",
+            "brackets": [
+                {
+                    "bracket": 1,
+                    "initialLeverage": "125",
+                    "notionalCap": "50000",
+                    "notionalFloor": "0",
+                    "maintMarginRatio": "0.004",
+                    "cum": "0",
+                },
+            ],
+        }
+    )
+    assert result["symbol"] == "BTCUSDT"
+    tier = result["brackets"][0]
+    assert tier["initialLeverage"] == 125
+    assert tier["maintMarginRatio"] == 0.004
+    assert tier["notionalCap"] == 50000.0
+
+
+def test_normalize_futures_funding_rate_row():
+    result = normalize_futures_funding_rate(
+        {"symbol": "BTCUSDT", "fundingRate": "0.0001", "fundingTime": 1710000000000, "markPrice": "61000"}
+    )
+    assert result["fundingRate"] == 0.0001
+    assert result["fundingTime"] == 1710000000000
+    assert result["markPrice"] == 61000.0
 
 
 def test_normalize_futures_symbol_rules_extracts_filters():
@@ -1242,4 +1418,118 @@ def test_normalize_futures_symbol_rules_extracts_filters():
     )
     assert result["priceFilter"]["tickSize"] == 0.1
     assert result["lotSize"]["stepSize"] == 0.001
+
+
+def _order(**overrides):
+    base = {
+        "symbol": "BTCUSDT",
+        "side": "BUY",
+        "positionSide": "LONG",
+        "type": "MARKET",
+        "quantity": 0.5,
+        "confirm": True,
+    }
+    base.update(overrides)
+    return FuturesOrderRequest.model_validate(base)
+
+
+def test_futures_order_payload_market_has_quantity_no_price():
+    payload = _futures_order_payload(_order(type="MARKET"))
+    assert payload["type"] == "MARKET"
+    assert payload["quantity"] == 0.5
+    assert "price" not in payload
+    assert "stop_price" not in payload
+
+
+def test_futures_order_payload_limit_defaults_time_in_force_gtc():
+    payload = _futures_order_payload(
+        _order(type="LIMIT", price=60000, quantity=1)
+    )
+    assert payload["price"] == 60000
+    assert payload["time_in_force"] == "GTC"
+
+
+def test_futures_order_payload_stop_market_keeps_trigger_and_working_type():
+    payload = _futures_order_payload(
+        _order(type="STOP_MARKET", stopPrice=58000, quantity=0.3, workingType="MARK_PRICE")
+    )
+    assert payload["type"] == "STOP_MARKET"
+    assert payload["stop_price"] == 58000
+    assert payload["working_type"] == "MARK_PRICE"
+    assert "price" not in payload  # market trigger carries no limit price
+    assert payload["quantity"] == 0.3
+
+
+def test_futures_order_payload_stop_limit_carries_price_and_working_type():
+    # The order form emits this exact shape for a conditional (STOP) limit order:
+    # trigger price + limit price + trigger reference.
+    payload = _futures_order_payload(
+        _order(
+            type="STOP",
+            price=59000,
+            stopPrice=58000,
+            quantity=0.3,
+            workingType="CONTRACT_PRICE",
+        )
+    )
+    assert payload["type"] == "STOP"
+    assert payload["price"] == 59000
+    assert payload["time_in_force"] == "GTC"
+    assert payload["stop_price"] == 58000
+    assert payload["working_type"] == "CONTRACT_PRICE"
+
+
+def test_futures_order_payload_close_position_omits_quantity_and_reduce_only():
+    payload = _futures_order_payload(
+        _order(
+            side="SELL",
+            type="TAKE_PROFIT_MARKET",
+            stopPrice=70000,
+            closePosition=True,
+            reduceOnly=True,
+            quantity=None,
+        )
+    )
+    assert payload["close_position"] == "true"
+    assert "quantity" not in payload
+    assert "reduce_only" not in payload
+
+
+def test_futures_order_payload_requires_stop_price_for_trigger():
+    with pytest.raises(HTTPException) as exc:
+        _futures_order_payload(_order(type="STOP_MARKET", quantity=0.3))
+    assert exc.value.status_code == 400
+
+
+def test_futures_order_payload_requires_price_for_limit():
+    with pytest.raises(HTTPException) as exc:
+        _futures_order_payload(_order(type="LIMIT", quantity=0.3))
+    assert exc.value.status_code == 400
+
+
+def test_futures_place_order_rejected_without_confirm():
+    client = TestClient(app)
+    response = client.post(
+        "/api/futures/orders/place",
+        json={"symbol": "BTCUSDT", "side": "BUY", "type": "MARKET", "quantity": 0.1},
+    )
+    assert response.status_code == 400
+
+
+def test_futures_cancel_order_rejected_without_confirm():
+    client = TestClient(app)
+    response = client.post(
+        "/api/futures/orders/cancel",
+        json={"symbol": "BTCUSDT", "orderId": 123},
+    )
+    assert response.status_code == 400
+
+
+def test_normalize_futures_symbol_rules_extracts_min_notional():
+    result = normalize_futures_symbol_rules(
+        {
+            "symbol": "BTCUSDT",
+            "filters": [{"filterType": "MIN_NOTIONAL", "notional": "5"}],
+        }
+    )
     assert result["notional"]["minNotional"] == 5.0

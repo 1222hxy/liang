@@ -66,7 +66,7 @@ Python 3.14/Windows 装 HftBacktest 的变通：`pip install numpy==2.4.6 numba=
 
 ## 硬约束（最高优先级，违反的改动不接受）
 
-1. **只连 Demo / 公共端点**。禁止实盘、主网下单、真实账户接入——除非用户**显式变更项目范围**（`AGENTS.md`）。
+1. **交易环境可切换（demo/live/backtest）+ 交易所适配器化**（2026-07-09 用户显式变更范围）：最终目标服务**实盘**，故交易访问必须经**交易所适配器**边界（币安 = 首个 adapter，后续可加其它所），**禁止把 demo 或币安焊死进上层**。但**默认仍只跑 Demo/公共端点**；实盘（主网 `fapi.binance.com`/真实密钥/真单）**默认关闭**，须**显式配置 + 实盘二次确认 + 安全护栏**方可启用——未经用户显式指示，不得连主网或下真单。
 2. **凭证**只用 `BINANCE_DEMO_API_KEY` / `BINANCE_DEMO_API_SECRET`（老名字 `BINANCE_TESTNET_*` 已废弃）。绝不硬编码/提交/打印密钥；`/api/health` 只回 bool。
 3. **下单二次确认**：`POST /api/orders/place` 与 `/cancel-all` 必须 `confirm=true`，否则 400。前端不得绕过 Demo 确认勾选。
 4. **永不入库**：`.venv/`、`__pycache__/`、`.env`（`.env.example` 除外）、`*.log`、`data/`、`reports/`、各 `node_modules/`、`dist/`、缓存。`.gitignore` 已覆盖，别强加。
@@ -93,7 +93,12 @@ Python 3.14/Windows 装 HftBacktest 的变通：`pip install numpy==2.4.6 numba=
 | `07-futures-strategy-framework.md` | 合约策略框架 + **合约回测实施进度表**（改合约回测先读这张表看做到哪） |
 | `08-backtest-validation-suite.md` | 回测验证套件路线图（walk-forward/过拟合/蒙卡/敏感性）——引擎外层，合约阶段之后做 |
 
-其他：`docs/binance_interface_coverage.md`（接口覆盖）、`docs/backtest-*.md`、`docs/mcp-chrome-devtools.md`。
+`09-gap-analysis.md` | **差距分析**：现有现货(80%)/合约(35%) vs 币安原版 — 布局/功能/设计/架构四维度 + 4 阶段改进路线图
+`09-spot-trading-page-analysis.md` | 现货交易页完整前端逆向：固定flex布局/左右双屏下单/市场选择器/与合约布局差异表
+`09-futures-frontend-design.md` | 币安合约页前端设计逆向：布局/字体/颜色/间距/组件规格/交互动效/CSS变量（附完整复刻指南）
+`09-futures-contract-ui.md` | 合约专属 UI 深度逆向：三种下单Tab/杠杆弹窗/TP-SL/仓位表12列/信息Tab/浮动交易条/复刻清单
+`09-futures-trading-page-analysis.md` | 同上页的后端视角：API 清单/WS 端点/数据结构/认证机制
+`10-futures-frontend-remediation.md` | **合约前端整改施工单**：11处"接空气"交互诊断/后端接口可用性表/逐组件差距/7阶段路线(下单闭环→仓位表→底部tab→InfoTab→盘口虚拟滚动→悬浮条→响应式)/不做清单
 
 ## 省 token 的工作习惯（给用户 + 给我自己）
 

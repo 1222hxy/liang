@@ -274,6 +274,62 @@ def generate_analysis_bundle(
     }
 
 
+def generate_validation_bundle(
+    *,
+    symbol: str,
+    interval: str,
+    start_date: str,
+    end_date: str,
+    initial_capital: float,
+    reports_root: Path,
+    data_root: Path,
+    use_binance_data: bool = True,
+    strategies: list[str] | None = None,
+    custom_strategies: list[dict[str, Any]] | None = None,
+    validation_config: dict[str, Any] | None = None,
+    on_progress: Callable[[str, int], None] | None = None,
+) -> dict[str, Any]:
+    bars, data_files, mode, fallback_reason = load_price_bars(
+        symbol=symbol,
+        interval=interval,
+        start_date=start_date,
+        end_date=end_date,
+        data_root=data_root,
+        use_binance_data=use_binance_data,
+    )
+    reports_root.mkdir(parents=True, exist_ok=True)
+    if custom_strategies:
+        selected = [normalize_custom_strategy(raw) for raw in custom_strategies]
+    else:
+        selected = [preset for preset in STRATEGY_PRESETS
+                    if strategies is None or preset["id"] in strategies]
+    created: list[dict[str, Any]] = []
+    for preset in selected:
+        report = build_validation_report(
+            bars=bars,
+            strategy=deepcopy(preset),
+            symbol=symbol,
+            interval=interval,
+            initial_capital=initial_capital,
+            data_files=data_files,
+            source_mode=mode,
+            fallback_reason=fallback_reason,
+            validation_config=validation_config,
+            on_validation_progress=on_progress,
+        )
+        path = reports_root / report_filename(report, unique_suffix=uuid.uuid4().hex[:8])
+        path.write_text(json.dumps(report, indent=2, ensure_ascii=True), encoding="utf-8")
+        created.append(report_index_item(path, report))
+    return {
+        "created": created,
+        "mode": mode,
+        "symbol": symbol,
+        "interval": interval,
+        "timeRange": {"start": start_date, "end": end_date},
+        "fallbackReason": fallback_reason,
+    }
+
+
 def ensure_mock_reports(reports_root: Path) -> list[dict[str, Any]]:
     reports_root.mkdir(parents=True, exist_ok=True)
     existing = sorted(reports_root.glob("*.json"))
@@ -1181,6 +1237,69 @@ def build_analysis_report(
         _augment_futures_report(report, strategy=strategy, simulation=simulation,
                                 symbol=symbol, interval=interval)
     return report
+
+
+def build_validation_report(
+    *,
+    bars: list[dict[str, Any]],
+    strategy: dict[str, Any],
+    symbol: str,
+    interval: str,
+    initial_capital: float,
+    data_files: list[str],
+    source_mode: str,
+    fallback_reason: str | None = None,
+    validation_config: dict[str, Any] | None = None,
+    on_validation_progress: Callable[[str, int], None] | None = None,
+) -> dict[str, Any]:
+    """Build a normal analysis report plus an additive validation block."""
+    report = build_analysis_report(
+        bars=bars,
+        strategy=strategy,
+        symbol=symbol,
+        interval=interval,
+        initial_capital=initial_capital,
+        data_files=data_files,
+        source_mode=source_mode,
+        fallback_reason=fallback_reason,
+    )
+    from .validation.runner import run_validation
+
+    validation = run_validation(
+        bars=bars,
+        strategy={**strategy, "_interval": interval, "_symbol": symbol},
+        initial_capital=initial_capital,
+        trades=report.get("trades") or [],
+        config=validation_config,
+        on_phase=on_validation_progress,
+    )
+    validation = json_safe(validation)
+    report["validation"] = validation
+    report["logs"].append(
+        {
+            "id": f"{report['reportId']}-validation",
+            "time": report["generatedAt"],
+            "level": "info",
+            "message": (
+                "Validation suite completed: "
+                f"{validation['trials']} parameter trials, "
+                f"PBO {validation['overfitting']['pbo']:.3f}, "
+                f"DSR {validation['overfitting']['deflatedSharpe']:.3f}"
+            ),
+        }
+    )
+    return report
+
+
+def json_safe(value: Any) -> Any:
+    """Convert NaN/Infinity to None before report JSON is written."""
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, list):
+        return [json_safe(item) for item in value]
+    if isinstance(value, dict):
+        return {key: json_safe(item) for key, item in value.items()}
+    return value
 
 
 def _augment_futures_report(

@@ -9,23 +9,25 @@ const props = defineProps({
 
 const activeTab = ref('trades')
 
-const tabs = [
-  { id: 'trades', label: '交易记录' },
-  { id: 'orders', label: '订单明细' },
-  { id: 'positions', label: '持仓变化' },
-  { id: 'cost', label: '成本审计' },
-  { id: 'snapshot', label: '参数快照' },
-  { id: 'logs', label: '回测日志' },
-  { id: 'raw', label: '原始 JSON' },
-]
-
 const costAudit = computed(() => props.report?.costAudit || {})
 const summary = computed(() => props.report?.summary || {})
 const snapshot = computed(() => props.report?.configSnapshot || null)
+const validation = computed(() => props.report?.validation || null)
 const orders = computed(() => props.report?.orders || [])
 const positions = computed(() => props.report?.positions || [])
 const logs = computed(() => props.report?.logs || [])
 const rawJson = computed(() => JSON.stringify(props.report || {}, null, 2))
+
+const tabs = computed(() => [
+  { id: 'trades', label: '交易记录' },
+  { id: 'orders', label: '订单明细' },
+  { id: 'positions', label: '持仓变化' },
+  { id: 'cost', label: '成本审计' },
+  ...(validation.value ? [{ id: 'validation', label: '验证' }] : []),
+  { id: 'snapshot', label: '参数快照' },
+  { id: 'logs', label: '回测日志' },
+  { id: 'raw', label: '原始 JSON' },
+])
 
 const costCards = computed(() => [
   { label: '总手续费', value: formatNumber(costAudit.value.totalFees, 6) },
@@ -42,6 +44,54 @@ const returnRows = computed(() => [
   { label: '扣手续费和滑点后收益', value: formatPercent(costAudit.value.afterFeesAndSlippageReturn) },
   { label: '最终净收益', value: formatPercent(costAudit.value.netReturn) },
 ])
+
+const validationCards = computed(() => {
+  const item = validation.value || {}
+  const overfitting = item.overfitting || {}
+  return [
+    { label: 'PBO', value: formatPercent(overfitting.pbo), danger: Number(overfitting.pbo) > 0.35 },
+    { label: 'DSR', value: formatPercent(overfitting.deflatedSharpe), danger: Number(overfitting.deflatedSharpe) < 0.65 },
+    { label: 'OOS 一致性', value: formatPercent(item.walkForward?.oosConsistency), danger: Number(item.walkForward?.oosConsistency) < 0.5 },
+    { label: 'OOS 衰减', value: formatPercent(item.walkForward?.oosDecay), danger: Number(item.walkForward?.oosDecay) > 0.5 },
+    { label: '高原评分', value: formatNumber(item.paramSensitivity?.plateauScore, 3), danger: Number(item.paramSensitivity?.plateauScore) < 0.5 },
+    { label: '试验次数', value: formatNumber(item.trials, 0) },
+  ]
+})
+
+const heatmapCells = computed(() => {
+  const block = validation.value?.paramSensitivity
+  if (!block?.grid?.length) return []
+  const values = block.grid.map((cell) => Number(cell.value)).filter(Number.isFinite)
+  const min = Math.min(...values)
+  const max = Math.max(...values)
+  const span = max - min || 1
+  return block.grid.map((cell) => {
+    const value = Number(cell.value)
+    const intensity = Number.isFinite(value) ? (value - min) / span : 0
+    return { ...cell, intensity }
+  })
+})
+
+const heatmapStyle = computed(() => {
+  const shape = validation.value?.paramSensitivity?.shape || [1]
+  return {
+    gridTemplateColumns: `repeat(${shape[1] || shape[0] || 1}, minmax(76px, 1fr))`,
+  }
+})
+
+const monteCarloRows = computed(() => {
+  const methods = validation.value?.monteCarlo?.methods || {}
+  const rows = []
+  Object.entries(methods).forEach(([method, payload]) => {
+    Object.entries(payload || {}).forEach(([metric, value]) => {
+      if (metric === 'histograms' || !value || typeof value !== 'object') return
+      rows.push({ method, metric, ...value })
+    })
+  })
+  return rows
+})
+
+const costCurves = computed(() => validation.value?.costSensitivity?.curves || [])
 
 const snapshotGroups = computed(() => {
   if (!snapshot.value) return []
@@ -216,6 +266,80 @@ function formatTime(value) {
       </div>
     </div>
 
+    <div v-else-if="activeTab === 'validation'" class="report-tabs__panel">
+      <div class="report-tabs__header">
+        <h4>验证评分</h4>
+        <p>样本外折、成本扰动、蒙特卡洛分布和过拟合校正汇总。</p>
+      </div>
+      <div class="report-tabs__cards">
+        <article v-for="item in validationCards" :key="item.label" class="report-tabs__card" :class="item.danger ? 'report-tabs__card--danger' : ''">
+          <span>{{ item.label }}</span>
+          <strong>{{ item.value }}</strong>
+        </article>
+      </div>
+
+      <div class="report-tabs__split">
+        <div class="report-tabs__mini">
+          <h5>Walk-forward OOS</h5>
+          <div v-for="fold in validation?.walkForward?.folds || []" :key="fold.foldIndex" class="report-tabs__kv">
+            <span>Fold {{ fold.foldIndex + 1 }}</span>
+            <strong>
+              IS {{ formatNumber(fold.is?.sharpeRatio, 3) }}
+              / OOS {{ formatNumber(fold.oos?.sharpeRatio, 3) }}
+            </strong>
+          </div>
+        </div>
+        <div class="report-tabs__mini">
+          <h5>过拟合校正</h5>
+          <div class="report-tabs__kv">
+            <span>入选参数</span>
+            <strong>{{ JSON.stringify(validation?.overfitting?.selectedParams || {}) }}</strong>
+          </div>
+          <div class="report-tabs__kv">
+            <span>最小记录长度</span>
+            <strong>{{ formatNumber(validation?.overfitting?.minTRL, 2) }}</strong>
+          </div>
+          <div class="report-tabs__kv">
+            <span>验证方法</span>
+            <strong>{{ validation?.method || '--' }}</strong>
+          </div>
+        </div>
+      </div>
+
+      <div class="report-tabs__mini">
+        <h5>参数热图 · {{ validation?.paramSensitivity?.axes?.join(' × ') || '--' }}</h5>
+        <div class="report-tabs__heatmap" :style="heatmapStyle">
+          <div
+            v-for="cell in heatmapCells"
+            :key="JSON.stringify(cell.coords)"
+            class="report-tabs__heat-cell"
+            :style="{ background: `rgba(5, 150, 105, ${0.12 + cell.intensity * 0.68})` }"
+          >
+            <span>{{ JSON.stringify(cell.params) }}</span>
+            <strong>{{ formatNumber(cell.value, 3) }}</strong>
+          </div>
+        </div>
+      </div>
+
+      <div class="report-tabs__split">
+        <div class="report-tabs__mini">
+          <h5>成本敏感性</h5>
+          <div v-for="curve in costCurves" :key="curve.axis" class="report-tabs__curve">
+            <span>{{ curve.axis }}</span>
+            <strong>{{ curve.x.join(' / ') }}</strong>
+            <small>Sharpe: {{ curve.sharpe.map((value) => formatNumber(value, 2)).join(' / ') }}</small>
+          </div>
+        </div>
+        <div class="report-tabs__mini">
+          <h5>蒙特卡洛分布</h5>
+          <div v-for="row in monteCarloRows" :key="`${row.method}-${row.metric}`" class="report-tabs__kv">
+            <span>{{ row.method }} · {{ row.metric }}</span>
+            <strong>{{ formatNumber(row.p05, 3) }} / {{ formatNumber(row.p50, 3) }} / {{ formatNumber(row.p95, 3) }}</strong>
+          </div>
+        </div>
+      </div>
+    </div>
+
     <div v-else-if="activeTab === 'snapshot'" class="report-tabs__panel">
       <div class="report-tabs__header">
         <h4>参数快照</h4>
@@ -357,6 +481,44 @@ function formatTime(value) {
   color: var(--bt-amber, #92400e);
   font-size: 12px;
   font-weight: 700;
+}
+
+.report-tabs__heatmap {
+  display: grid;
+  gap: 6px;
+  margin-top: 10px;
+}
+
+.report-tabs__heat-cell {
+  min-height: 76px;
+  border: 1px solid rgba(4, 120, 87, 0.22);
+  padding: 8px;
+  color: var(--bt-ink, #0f172a);
+}
+
+.report-tabs__heat-cell span,
+.report-tabs__curve span,
+.report-tabs__curve small {
+  display: block;
+  overflow-wrap: anywhere;
+  color: var(--bt-muted, #64748b);
+  font-size: 11px;
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+}
+
+.report-tabs__heat-cell strong,
+.report-tabs__curve strong {
+  display: block;
+  margin-top: 6px;
+  color: var(--bt-ink, #0f172a);
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 15px;
+}
+
+.report-tabs__curve {
+  border-top: 1px solid var(--bt-line-soft, #e2e8f0);
+  margin-top: 8px;
+  padding-top: 8px;
 }
 
 .report-tabs__split {

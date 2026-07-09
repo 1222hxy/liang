@@ -49,6 +49,7 @@ const loading = reactive({
   generate: false,
   hft: false,
   runner: false,
+  validation: false,
   csv: false,
 })
 
@@ -320,6 +321,58 @@ async function runWizardBacktest(configSnapshot) {
     }
   } finally {
     loading.runner = false
+  }
+}
+
+async function runValidationForCurrentReport() {
+  if (!report.value?.configSnapshot) {
+    error.value = '请先选择一个回测报告。'
+    return
+  }
+  loading.validation = true
+  activeSection.value = 'runner'
+  error.value = ''
+  runnerEvents.value = []
+  runnerTask.value = {
+    status: 'queued',
+    progress: 0,
+    message: '验证任务已创建，等待流式输出。',
+    processedBars: 0,
+    totalBars: 0,
+    metric: {},
+  }
+  try {
+    const configSnapshot = {
+      ...report.value.configSnapshot,
+      validation: {
+        folds: 3,
+        monteCarloIterations: 40,
+        monteCarloSeed: 17,
+        pboBlocks: 4,
+      },
+    }
+    const task = await apiPost('/api/backtests/validate', {
+      name: `${report.value.strategy?.name || 'strategy'} validation`,
+      configSnapshot,
+    })
+    runnerTask.value = { ...runnerTask.value, ...task, message: '正在订阅验证运行事件。' }
+    await apiStreamEvents(`/api/backtests/${encodeURIComponent(task.backtestId)}/stream`, ({ data }) => {
+      appendRunnerEvent(data)
+    })
+    const result = await apiGet(`/api/backtests/${encodeURIComponent(task.backtestId)}/result`)
+    await loadRuns(task.reportPath || '')
+    report.value = result
+    selectedRunPath.value = task.reportPath || selectedRunPath.value
+    activeSection.value = 'report'
+  } catch (exc) {
+    error.value = friendlyError(exc)
+    runnerTask.value = {
+      ...(runnerTask.value || {}),
+      status: 'failed',
+      message: error.value,
+    }
+  } finally {
+    loading.validation = false
   }
 }
 
@@ -687,6 +740,14 @@ function friendlyError(exc) {
         <div class="backtest-workbench__icons">
           <span class="backtest-workbench__icon-pill"><CandlestickChart class="h-4 w-4" /> Price / Fill</span>
           <span class="backtest-workbench__icon-pill"><BarChart3 class="h-4 w-4" /> Equity / Risk</span>
+          <button
+            class="backtest-workbench__icon-pill"
+            type="button"
+            :disabled="!report || loading.validation || loading.runner"
+            @click="runValidationForCurrentReport"
+          >
+            <RefreshCw class="h-4 w-4" /> 运行验证
+          </button>
         </div>
       </div>
 

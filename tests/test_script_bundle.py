@@ -9,6 +9,9 @@ rather than a 500.
 
 from __future__ import annotations
 
+import uuid
+from pathlib import Path
+
 import pytest
 
 from spot_mvp.backtest.analysis import (
@@ -72,9 +75,10 @@ def test_bad_script_is_clean_value_error_not_500():
                               initial_capital=10_000.0, data_files=[], source_mode="mock")
 
 
-def test_generate_bundle_accepts_custom_strategy(tmp_path):
-    reports_root = tmp_path / "reports"
-    data_root = tmp_path / "data"
+def test_generate_bundle_accepts_custom_strategy():
+    scratch = Path(".tmp") / "tests" / uuid.uuid4().hex
+    reports_root = scratch / "reports"
+    data_root = scratch / "data"
     bundle = generate_analysis_bundle(
         symbol="BTCUSDT", interval="1h", start_date="2025-01-01", end_date="2025-01-06",
         initial_capital=10_000.0, reports_root=reports_root, data_root=data_root,

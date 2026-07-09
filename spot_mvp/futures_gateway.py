@@ -6,7 +6,9 @@ from typing import Any
 
 import httpx
 from binance_common.configuration import ConfigurationRestAPI
+from binance_common.utils import send_request
 from binance_sdk_derivatives_trading_usds_futures import DerivativesTradingUsdsFutures
+from binance_sdk_derivatives_trading_usds_futures.rest_api.models import NewOrderResponse
 from dotenv import load_dotenv
 
 from .cli import API_KEY_ENV, API_SECRET_ENV, ConfigError
@@ -14,6 +16,15 @@ from .network import ensure_binance_no_proxy
 
 # USD-M futures demo signing endpoint, mirroring the spot demo-api.binance.com pair.
 FUTURES_DEMO_REST_BASE_URL = "https://demo-fapi.binance.com"
+# Live/mainnet signing endpoint. Reserved for the eventual live target; kept behind
+# an explicit environment switch and OFF by default (see CLAUDE.md hard constraint #1).
+FUTURES_LIVE_REST_BASE_URL = "https://fapi.binance.com"
+# Environment → signing base URL. Upper layers pick an environment; the Binance host
+# never gets hardcoded past this adapter boundary.
+FUTURES_REST_BASE_URLS = {
+    "demo": FUTURES_DEMO_REST_BASE_URL,
+    "live": FUTURES_LIVE_REST_BASE_URL,
+}
 # Public futures market data reads from the production fapi host.
 FUTURES_PUBLIC_REST_BASE_URLS = (
     "https://fapi.binance.com",
@@ -91,6 +102,13 @@ class BinanceFuturesPublicRestGateway:
     async def premium_index(self, *, symbol: str | None = None) -> Any:
         return await self.get_json("/fapi/v1/premiumIndex", params={"symbol": symbol} if symbol else None)
 
+    async def funding_rate(self, *, symbol: str, limit: int) -> list[Any]:
+        return await self._list_endpoint(
+            "/fapi/v1/fundingRate",
+            params={"symbol": symbol, "limit": limit},
+            label="funding rate",
+        )
+
     async def _list_endpoint(self, path: str, *, params: dict[str, Any], label: str) -> list[Any]:
         payload = await self.get_json(path, params=params)
         if not isinstance(payload, list):
@@ -102,9 +120,18 @@ def futures_public_rest_gateway() -> BinanceFuturesPublicRestGateway:
     return BinanceFuturesPublicRestGateway()
 
 
-def build_futures_client(require_credentials: bool) -> DerivativesTradingUsdsFutures:
+def build_futures_client(
+    require_credentials: bool, *, environment: str = "demo"
+) -> DerivativesTradingUsdsFutures:
     load_dotenv()
     ensure_binance_no_proxy()
+
+    base_path = FUTURES_REST_BASE_URLS.get(environment)
+    if base_path is None:
+        raise ConfigError(
+            f"Unknown futures environment {environment!r}. "
+            f"Expected one of {sorted(FUTURES_REST_BASE_URLS)}."
+        )
 
     api_key = os.getenv(API_KEY_ENV)
     api_secret = os.getenv(API_SECRET_ENV)
@@ -118,10 +145,37 @@ def build_futures_client(require_credentials: bool) -> DerivativesTradingUsdsFut
     config = ConfigurationRestAPI(
         api_key=api_key,
         api_secret=api_secret,
-        base_path=FUTURES_DEMO_REST_BASE_URL,
+        base_path=base_path,
         timeout=5000,
     )
     return DerivativesTradingUsdsFutures(config_rest_api=config)
+
+
+def place_futures_order(
+    client: DerivativesTradingUsdsFutures, params: dict[str, Any]
+) -> Any:
+    """Place a USD-M futures order with full parameter support.
+
+    The SDK's ``new_order`` wrapper hard-codes its accepted fields and omits
+    ``stopPrice`` / ``closePosition`` / ``workingType`` / ``priceProtect`` — the
+    parameters conditional and TP/SL orders require. We therefore sign and send
+    the request directly through the shared transport, reusing the client's
+    session, configuration and signer. Snake_case keys are converted to
+    camelCase (and the request signed) by the transport before sending.
+    """
+    rest = client.rest_api
+    cleaned = {key: value for key, value in params.items() if value is not None}
+    return send_request(
+        rest._session,
+        rest.configuration,
+        method="POST",
+        path="/fapi/v1/order",
+        payload=cleaned,
+        is_signed=True,
+        signer=rest._signer,
+        response_model=NewOrderResponse,
+        time_unit=getattr(rest.configuration, "time_unit", None),
+    )
 
 
 def futures_response_payload(response: Any) -> dict[str, Any]:

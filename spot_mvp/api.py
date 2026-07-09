@@ -26,9 +26,6 @@ from binance_sdk_spot.rest_api.models import (
 
 from binance_sdk_derivatives_trading_usds_futures.rest_api.models import (
     ChangeMarginTypeMarginTypeEnum,
-    NewOrderPositionSideEnum,
-    NewOrderSideEnum as FuturesNewOrderSideEnum,
-    NewOrderTimeInForceEnum as FuturesNewOrderTimeInForceEnum,
 )
 
 from .binance_gateway import BINANCE_INTERFACE_COVERAGE, public_rest_gateway
@@ -46,6 +43,17 @@ from .futures_gateway import (
     build_futures_client,
     futures_public_rest_gateway,
     futures_response_payload,
+)
+from .futures_adapter import (
+    FuturesExchangeAdapter,
+    normalize_futures_account,
+    normalize_futures_funding_rate,
+    normalize_futures_income,
+    normalize_futures_leverage_bracket,
+    normalize_futures_mark_price,
+    normalize_futures_order,
+    normalize_futures_position,
+    normalize_futures_trade,
 )
 from .network import ensure_binance_no_proxy
 
@@ -134,13 +142,33 @@ class FuturesOrderRequest(BaseModel):
     position_side: Literal["BOTH", "LONG", "SHORT"] = Field(
         default="BOTH", alias="positionSide"
     )
-    type: Literal["MARKET", "LIMIT"] = "MARKET"
+    type: Literal[
+        "MARKET",
+        "LIMIT",
+        "STOP",
+        "STOP_MARKET",
+        "TAKE_PROFIT",
+        "TAKE_PROFIT_MARKET",
+    ] = "MARKET"
     quantity: float | None = None
     price: float | None = None
+    stop_price: float | None = Field(default=None, alias="stopPrice")
+    close_position: bool = Field(default=False, alias="closePosition")
+    working_type: Literal["MARK_PRICE", "CONTRACT_PRICE"] | None = Field(
+        default=None, alias="workingType"
+    )
+    price_protect: bool = Field(default=False, alias="priceProtect")
     time_in_force: Literal["GTC", "IOC", "FOK", "GTX"] | None = Field(
         default=None, alias="timeInForce"
     )
     reduce_only: bool = Field(default=False, alias="reduceOnly")
+    recv_window: int = Field(default=5000, alias="recvWindow")
+    confirm: bool = False
+
+
+class FuturesCancelRequest(BaseModel):
+    symbol: str = "BTCUSDT"
+    order_id: int = Field(alias="orderId")
     recv_window: int = Field(default=5000, alias="recvWindow")
     confirm: bool = False
 
@@ -977,9 +1005,7 @@ async def futures_recent_trades(
 @app.get("/api/futures/mark-price")
 async def futures_mark_price(symbol: str = "BTCUSDT") -> dict[str, Any]:
     try:
-        symbol = _market_symbol(symbol)
-        payload = await futures_public_rest_gateway().premium_index(symbol=symbol)
-        return normalize_futures_mark_price(payload)
+        return await FuturesExchangeAdapter().mark_price(symbol=_market_symbol(symbol))
     except (httpx.HTTPError, ValueError) as exc:
         raise _http_error(exc)
 
@@ -1014,9 +1040,7 @@ async def futures_symbol_info(symbol: str = "BTCUSDT") -> dict[str, Any]:
 @app.get("/api/futures/account")
 def futures_account() -> dict[str, Any]:
     try:
-        client = build_futures_client(require_credentials=True)
-        account = to_jsonable(client.rest_api.account_information_v3().data())
-        return normalize_futures_account(account)
+        return FuturesExchangeAdapter().account()
     except (BinanceSDKError, RuntimeError, ValueError) as exc:
         raise _http_error(exc)
 
@@ -1024,13 +1048,9 @@ def futures_account() -> dict[str, Any]:
 @app.get("/api/futures/positions")
 def futures_positions(symbol: str | None = None) -> dict[str, Any]:
     try:
-        client = build_futures_client(require_credentials=True)
-        kwargs = {"symbol": _market_symbol(symbol)} if symbol else {}
-        rows = to_jsonable(client.rest_api.position_information_v3(**kwargs).data())
-        if not isinstance(rows, list):
-            rows = []
-        positions = [normalize_futures_position(item) for item in rows]
-        positions = [item for item in positions if item["positionAmt"] != 0]
+        positions = FuturesExchangeAdapter().positions(
+            symbol=_market_symbol(symbol) if symbol else None
+        )
         return {"baseUrl": FUTURES_DEMO_REST_BASE_URL, "positions": positions}
     except (BinanceSDKError, RuntimeError, ValueError) as exc:
         raise _http_error(exc)
@@ -1049,15 +1069,8 @@ def futures_position_mode() -> dict[str, Any]:
 @app.get("/api/futures/orders/open")
 def futures_open_orders(symbol: str = "BTCUSDT") -> dict[str, Any]:
     try:
-        symbol = _market_symbol(symbol)
-        client = build_futures_client(require_credentials=True)
-        rows = to_jsonable(client.rest_api.current_all_open_orders(symbol=symbol).data())
-        if not isinstance(rows, list):
-            rows = []
-        return {
-            "baseUrl": FUTURES_DEMO_REST_BASE_URL,
-            "data": [normalize_futures_order(item) for item in rows],
-        }
+        data = FuturesExchangeAdapter().open_orders(symbol=_market_symbol(symbol))
+        return {"baseUrl": FUTURES_DEMO_REST_BASE_URL, "data": data}
     except (BinanceSDKError, RuntimeError, ValueError) as exc:
         raise _http_error(exc)
 
@@ -1081,6 +1094,104 @@ def futures_order_history(
         raise _http_error(exc)
 
 
+@app.get("/api/futures/trades/history")
+def futures_trade_history(
+    symbol: str = "BTCUSDT",
+    limit: int = Query(default=100, ge=1, le=1000),
+) -> dict[str, Any]:
+    try:
+        data = FuturesExchangeAdapter().trades(symbol=_market_symbol(symbol), limit=limit)
+        return {"baseUrl": FUTURES_DEMO_REST_BASE_URL, "data": data}
+    except (BinanceSDKError, RuntimeError, ValueError) as exc:
+        raise _http_error(exc)
+
+
+@app.get("/api/futures/income")
+def futures_income(
+    symbol: str | None = None,
+    income_type: str | None = Query(default=None, alias="incomeType"),
+    limit: int = Query(default=100, ge=1, le=1000),
+) -> dict[str, Any]:
+    try:
+        data = FuturesExchangeAdapter().income(
+            symbol=_market_symbol(symbol) if symbol else None,
+            income_type=income_type,
+            limit=limit,
+        )
+        return {"baseUrl": FUTURES_DEMO_REST_BASE_URL, "data": data}
+    except (BinanceSDKError, RuntimeError, ValueError) as exc:
+        raise _http_error(exc)
+
+
+@app.get("/api/futures/leverage-brackets")
+def futures_leverage_brackets(symbol: str = "BTCUSDT") -> dict[str, Any]:
+    try:
+        data = FuturesExchangeAdapter().leverage_brackets(symbol=_market_symbol(symbol))
+        return {"baseUrl": FUTURES_DEMO_REST_BASE_URL, "data": data}
+    except (BinanceSDKError, RuntimeError, ValueError) as exc:
+        raise _http_error(exc)
+
+
+@app.get("/api/futures/funding-rate-history")
+async def futures_funding_rate_history(
+    symbol: str = "BTCUSDT",
+    limit: int = Query(default=100, ge=1, le=1000),
+) -> dict[str, Any]:
+    try:
+        symbol = _market_symbol(symbol)
+        data = await FuturesExchangeAdapter().funding_rate_history(symbol=symbol, limit=limit)
+        return {"symbol": symbol, "data": data}
+    except (httpx.HTTPError, ValueError) as exc:
+        raise _http_error(exc)
+
+
+def _futures_order_payload(order: FuturesOrderRequest) -> dict[str, Any]:
+    """Build the /fapi/v1/order payload (snake_case keys) from a request DTO.
+
+    Pure + validating so it can be unit-tested without network or credentials.
+    Raises HTTPException(400) on inconsistent field combinations.
+    """
+    is_market = order.type in ("MARKET", "STOP_MARKET", "TAKE_PROFIT_MARKET")
+    needs_trigger = order.type in (
+        "STOP",
+        "STOP_MARKET",
+        "TAKE_PROFIT",
+        "TAKE_PROFIT_MARKET",
+    )
+
+    if needs_trigger and not (order.stop_price and order.stop_price > 0):
+        raise HTTPException(status_code=400, detail="Trigger order requires stopPrice.")
+    if not is_market and not (order.price and order.price > 0):
+        raise HTTPException(status_code=400, detail="Limit order requires price.")
+    if not order.close_position and not (order.quantity and order.quantity > 0):
+        raise HTTPException(status_code=400, detail="Order requires quantity.")
+
+    payload: dict[str, Any] = {
+        "symbol": _market_symbol(order.symbol),
+        "side": order.side,
+        "type": order.type,
+        "position_side": order.position_side,
+        "recv_window": order.recv_window,
+    }
+    if not is_market:
+        payload["price"] = order.price
+        payload["time_in_force"] = order.time_in_force or "GTC"
+    if needs_trigger:
+        payload["stop_price"] = order.stop_price
+        if order.working_type:
+            payload["working_type"] = order.working_type
+        if order.price_protect:
+            payload["price_protect"] = "true"
+    if order.close_position:
+        # closePosition auto-closes the whole position; quantity/reduceOnly are invalid.
+        payload["close_position"] = "true"
+    else:
+        payload["quantity"] = order.quantity
+        if order.reduce_only:
+            payload["reduce_only"] = "true"
+    return payload
+
+
 @app.post("/api/futures/orders/place")
 def futures_place_order(order: FuturesOrderRequest) -> dict[str, Any]:
     if not order.confirm:
@@ -1088,23 +1199,26 @@ def futures_place_order(order: FuturesOrderRequest) -> dict[str, Any]:
             status_code=400,
             detail="Demo futures order refused without confirm=true.",
         )
+    payload = _futures_order_payload(order)
     try:
-        client = build_futures_client(require_credentials=True)
+        return futures_response_payload(FuturesExchangeAdapter().place_order(payload))
+    except (BinanceSDKError, RuntimeError, ValueError) as exc:
+        raise _http_error(exc)
+
+
+@app.post("/api/futures/orders/cancel")
+def futures_cancel_order(request: FuturesCancelRequest) -> dict[str, Any]:
+    if not request.confirm:
+        raise HTTPException(
+            status_code=400,
+            detail="Demo futures cancel refused without confirm=true.",
+        )
+    try:
         return futures_response_payload(
-            client.rest_api.new_order(
-                symbol=_market_symbol(order.symbol),
-                side=FuturesNewOrderSideEnum(order.side),
-                type=order.type,
-                position_side=NewOrderPositionSideEnum(order.position_side),
-                time_in_force=(
-                    FuturesNewOrderTimeInForceEnum(order.time_in_force)
-                    if order.time_in_force
-                    else None
-                ),
-                quantity=order.quantity,
-                price=order.price,
-                reduce_only=("true" if order.reduce_only else None),
-                recv_window=order.recv_window,
+            FuturesExchangeAdapter().cancel_order(
+                symbol=_market_symbol(request.symbol),
+                order_id=request.order_id,
+                recv_window=request.recv_window,
             )
         )
     except (BinanceSDKError, RuntimeError, ValueError) as exc:
@@ -1319,19 +1433,6 @@ async def fetch_futures_symbols(quote_asset: str, limit: int) -> list[dict[str, 
     return symbols[:limit]
 
 
-def normalize_futures_mark_price(data: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "symbol": data.get("symbol"),
-        "markPrice": _optional_float(data.get("markPrice")) or 0.0,
-        "indexPrice": _optional_float(data.get("indexPrice")) or 0.0,
-        "estimatedSettlePrice": _optional_float(data.get("estimatedSettlePrice")),
-        "lastFundingRate": _optional_float(data.get("lastFundingRate")) or 0.0,
-        "interestRate": _optional_float(data.get("interestRate")),
-        "nextFundingTime": data.get("nextFundingTime"),
-        "time": data.get("time"),
-    }
-
-
 def normalize_futures_symbol_rules(data: dict[str, Any]) -> dict[str, Any]:
     filters = {item.get("filterType"): item for item in data.get("filters", []) if isinstance(item, dict)}
     price_filter = filters.get("PRICE_FILTER", {})
@@ -1367,97 +1468,6 @@ def normalize_futures_symbol_rules(data: dict[str, Any]) -> dict[str, Any]:
         "notional": {
             "minNotional": _optional_float(min_notional.get("notional")) or 0.0,
         },
-    }
-
-
-def normalize_futures_account(data: dict[str, Any]) -> dict[str, Any]:
-    assets = data.get("assets", []) if isinstance(data.get("assets"), list) else []
-    return {
-        "baseUrl": FUTURES_DEMO_REST_BASE_URL,
-        "totalWalletBalance": _optional_float(data.get("totalWalletBalance")) or 0.0,
-        "totalMarginBalance": _optional_float(data.get("totalMarginBalance")) or 0.0,
-        "totalUnrealizedProfit": _optional_float(data.get("totalUnrealizedProfit")) or 0.0,
-        "availableBalance": _optional_float(data.get("availableBalance")) or 0.0,
-        "totalInitialMargin": _optional_float(data.get("totalInitialMargin")) or 0.0,
-        "totalMaintMargin": _optional_float(data.get("totalMaintMargin")) or 0.0,
-        "totalPositionInitialMargin": _optional_float(data.get("totalPositionInitialMargin")) or 0.0,
-        "totalOpenOrderInitialMargin": _optional_float(data.get("totalOpenOrderInitialMargin")) or 0.0,
-        "maxWithdrawAmount": _optional_float(data.get("maxWithdrawAmount")) or 0.0,
-        "assets": [
-            {
-                "asset": item.get("asset"),
-                "walletBalance": _optional_float(item.get("walletBalance")) or 0.0,
-                "marginBalance": _optional_float(item.get("marginBalance")) or 0.0,
-                "availableBalance": _optional_float(item.get("availableBalance")) or 0.0,
-                "unrealizedProfit": _optional_float(item.get("unrealizedProfit")) or 0.0,
-            }
-            for item in assets
-            if (_optional_float(item.get("walletBalance")) or 0.0) != 0.0
-            or (_optional_float(item.get("marginBalance")) or 0.0) != 0.0
-        ],
-    }
-
-
-def normalize_futures_position(data: dict[str, Any]) -> dict[str, Any]:
-    position_amt = _optional_float(data.get("positionAmt")) or 0.0
-    entry_price = _optional_float(data.get("entryPrice")) or 0.0
-    mark_price = _optional_float(data.get("markPrice")) or 0.0
-    unrealized = _optional_float(data.get("unRealizedProfit", data.get("unrealizedProfit"))) or 0.0
-    notional = _optional_float(data.get("notional")) or abs(position_amt) * mark_price
-    leverage = _optional_float(data.get("leverage")) or 0.0
-    initial_margin = _optional_float(data.get("initialMargin")) or (
-        abs(notional) / leverage if leverage else 0.0
-    )
-    roe = None
-    if initial_margin:
-        roe = unrealized / initial_margin
-    return {
-        "symbol": data.get("symbol"),
-        "positionSide": data.get("positionSide", "BOTH"),
-        "positionAmt": position_amt,
-        "entryPrice": entry_price,
-        "markPrice": mark_price,
-        "liquidationPrice": _optional_float(data.get("liquidationPrice")) or 0.0,
-        "unrealizedProfit": unrealized,
-        "notional": notional,
-        "leverage": leverage,
-        "marginType": data.get("marginType"),
-        "isolatedMargin": _optional_float(data.get("isolatedMargin")),
-        "initialMargin": initial_margin,
-        "maintMargin": _optional_float(data.get("maintMargin")),
-        "roe": roe,
-        "updateTime": data.get("updateTime"),
-        "raw": data,
-    }
-
-
-def normalize_futures_order(data: dict[str, Any]) -> dict[str, Any]:
-    quantity = _optional_float(data.get("origQty")) or 0.0
-    executed = _optional_float(data.get("executedQty")) or 0.0
-    avg_price = _optional_float(data.get("avgPrice")) or 0.0
-    price = _optional_float(data.get("price")) or 0.0
-    filled_percent = None
-    if quantity > 0:
-        filled_percent = min(100.0, executed / quantity * 100.0)
-    return {
-        "orderId": data.get("orderId"),
-        "clientOrderId": data.get("clientOrderId"),
-        "date": data.get("time") or data.get("updateTime"),
-        "updateTime": data.get("updateTime"),
-        "symbol": data.get("symbol"),
-        "type": data.get("type"),
-        "side": data.get("side"),
-        "positionSide": data.get("positionSide", "BOTH"),
-        "status": data.get("status"),
-        "price": price,
-        "avgPrice": avg_price,
-        "quantity": quantity,
-        "executedQuantity": executed,
-        "filledPercent": filled_percent,
-        "reduceOnly": bool(data.get("reduceOnly")),
-        "timeInForce": data.get("timeInForce"),
-        "stopPrice": _optional_float(data.get("stopPrice")),
-        "raw": data,
     }
 
 
@@ -1563,6 +1573,36 @@ async def create_backtest(request: BacktestCreateRequest) -> dict[str, Any]:
     BACKTEST_TASKS[task_id] = task
     _emit_backtest_event(task, task_id, "progress", progress=0, processedBars=0, totalBars=0, message=task["message"])
     task["runner"] = asyncio.create_task(run_backtest_task(task_id=task_id, request=request))
+    return {
+        "backtestId": task_id,
+        "configSnapshotId": task["configSnapshotId"],
+        "status": task["status"],
+        "progress": task["progress"],
+        "reportPath": task["reportPath"],
+    }
+
+
+@app.post("/api/backtests/validate")
+async def create_backtest_validation(request: BacktestCreateRequest) -> dict[str, Any]:
+    _validate_backtest_request(request)
+    _evict_stale_backtest_tasks()
+    task_id = f"btv_{uuid.uuid4().hex[:12]}"
+    task: dict[str, Any] = {
+        "status": "queued",
+        "progress": 0,
+        "message": "queued: 验证任务已创建",
+        "processedBars": 0,
+        "totalBars": 0,
+        "createdAt": int(time.time()),
+        "configSnapshotId": "",
+        "reportPath": "",
+        "reportFile": "",
+        "events": [],
+        "queue": asyncio.Queue(),
+    }
+    BACKTEST_TASKS[task_id] = task
+    _emit_backtest_event(task, task_id, "progress", progress=0, processedBars=0, totalBars=0, message=task["message"])
+    task["runner"] = asyncio.create_task(run_validation_task(task_id=task_id, request=request))
     return {
         "backtestId": task_id,
         "configSnapshotId": task["configSnapshotId"],
@@ -2062,6 +2102,133 @@ async def run_backtest_task(*, task_id: str, request: BacktestCreateRequest) -> 
         update_task(status="cancelled", message="cancelled: 回测任务已取消")
         _emit_backtest_event(task, task_id, "log", level="warning", message="Backtest cancelled")
         _emit_backtest_event(task, task_id, "error", message="Backtest cancelled")
+        raise
+    except Exception as exc:  # noqa: BLE001 - any failure must resolve the task, never hang it
+        message = f"{type(exc).__name__}: {exc}"
+        update_task(status="failed", progress=0, message=message)
+        _emit_backtest_event(task, task_id, "log", level="error", message=message)
+        _emit_backtest_event(task, task_id, "error", message=message)
+
+
+async def run_validation_task(*, task_id: str, request: BacktestCreateRequest) -> None:
+    from .backtest.analysis import generate_validation_bundle, load_analysis_report
+
+    task = BACKTEST_TASKS[task_id]
+    snapshot = request.config_snapshot or {}
+    strategy_snapshot = snapshot.get("strategy") or {}
+    dataset_snapshot = snapshot.get("dataset") or {}
+    capital_snapshot = snapshot.get("capital") or {}
+    validation_snapshot = snapshot.get("validation") or {}
+    strategy_id = str(strategy_snapshot.get("strategyId") or "trend-follow")
+    strategies = [strategy_id] if strategy_id not in {"all", ""} else None
+    strategy_params = strategy_snapshot.get("params") or {}
+    script_source = strategy_params.get("sourceCode") or strategy_snapshot.get("sourceCode")
+    custom_strategies = None
+    if script_source:
+        custom_strategies = [{
+            "id": strategy_id if strategy_id not in {"all", ""} else "script-strategy",
+            "name": strategy_snapshot.get("strategyName") or "脚本策略",
+            "sourceCode": script_source,
+            "parameters": strategy_params,
+        }]
+        strategies = None
+
+    symbol = _market_symbol(str(dataset_snapshot.get("symbol") or "BTCUSDT"))
+    interval = _market_interval(str(dataset_snapshot.get("timeframe") or dataset_snapshot.get("interval") or "1h"))
+    start_date = _date_only(dataset_snapshot.get("startTime") or dataset_snapshot.get("dataStartTime") or "2026-06-20")
+    end_date = _date_only(dataset_snapshot.get("endTime") or dataset_snapshot.get("dataEndTime") or "2026-06-27")
+    data_source = str(dataset_snapshot.get("dataSource") or "mock")
+    initial_capital = float(capital_snapshot.get("initialBalance") or 10_000.0)
+
+    def update_task(**fields: Any) -> None:
+        task.update(fields)
+
+    try:
+        update_task(status="loading", message=f"loading: 正在加载 {symbol} {interval} 验证数据")
+        _emit_backtest_event(task, task_id, "log", level="info", message=f"Loading validation dataset: {symbol} {interval}")
+
+        loop = asyncio.get_running_loop()
+
+        def _emit_validation_phase(phase: str, pct: int) -> None:
+            update_task(
+                status="validating",
+                progress=pct,
+                message=f"validating: {phase}",
+            )
+            _emit_backtest_event(
+                task,
+                task_id,
+                "progress",
+                progress=pct,
+                processedBars=task.get("processedBars", 0),
+                totalBars=task.get("totalBars", 0),
+                message=f"validating: {phase}",
+            )
+            _emit_backtest_event(task, task_id, "log", level="info", message=f"Validation phase: {phase}")
+
+        def on_validation_progress(phase: str, pct: int) -> None:
+            loop.call_soon_threadsafe(_emit_validation_phase, phase, pct)
+
+        result = await asyncio.to_thread(
+            generate_validation_bundle,
+            symbol=symbol,
+            interval=interval,
+            start_date=start_date,
+            end_date=end_date,
+            initial_capital=initial_capital,
+            reports_root=ANALYSIS_REPORTS_ROOT,
+            data_root=DATA_ROOT,
+            use_binance_data=data_source == "binance-download",
+            strategies=strategies,
+            custom_strategies=custom_strategies,
+            validation_config=validation_snapshot,
+            on_progress=on_validation_progress,
+        )
+        created = result["created"]
+        if not created:
+            raise ValueError("Validation did not create any report.")
+        report_file = Path(created[0]["path"])
+        report = await asyncio.to_thread(load_analysis_report, report_file)
+        total_bars = len(report.get("series", {}).get("price") or [])
+        validation = report.get("validation") or {}
+        overfitting = validation.get("overfitting") or {}
+        report_path = _path_for_client(report_file, ANALYSIS_REPORTS_ROOT)
+
+        _emit_backtest_event(
+            task,
+            task_id,
+            "metric",
+            equity=report["summary"]["finalCapital"],
+            returnPercent=report["summary"]["totalReturn"],
+            maxDrawdownPercent=report["summary"]["maxDrawdown"],
+            totalTrades=report["summary"]["tradeCount"],
+            pbo=overfitting.get("pbo"),
+            deflatedSharpe=overfitting.get("deflatedSharpe"),
+        )
+        update_task(
+            status="completed",
+            progress=100,
+            processedBars=total_bars,
+            totalBars=total_bars,
+            message="completed: 验证报告已生成",
+            configSnapshotId=report["configSnapshot"]["id"],
+            reportPath=report_path,
+            reportFile=str(report_file),
+        )
+        _emit_backtest_event(
+            task,
+            task_id,
+            "progress",
+            progress=100,
+            processedBars=total_bars,
+            totalBars=total_bars,
+            message="completed: 验证报告已生成",
+        )
+        _emit_backtest_event(task, task_id, "completed", reportId=report["reportId"], reportPath=report_path)
+    except asyncio.CancelledError:
+        update_task(status="cancelled", message="cancelled: 验证任务已取消")
+        _emit_backtest_event(task, task_id, "log", level="warning", message="Validation cancelled")
+        _emit_backtest_event(task, task_id, "error", message="Validation cancelled")
         raise
     except Exception as exc:  # noqa: BLE001 - any failure must resolve the task, never hang it
         message = f"{type(exc).__name__}: {exc}"
