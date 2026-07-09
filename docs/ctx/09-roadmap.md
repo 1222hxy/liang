@@ -1,0 +1,353 @@
+# `ctx` 契约演进路线
+
+## 1. 目标形态
+
+```text
+策略作者
+  |
+  +-- 原生 Strategy callbacks
+  |     initialize / on_bar / on_timer / on_order / on_fill
+  |
+  +-- 聚宽风格 façade
+        initialize / handle_data / history / order_target_value
+                         |
+                         v
+稳定 RuntimeContext
+  data / clock / account / accounts / portfolio / positions
+  orders / risk / scheduler / state / log / environment
+                         |
+                         v
+事件驱动内核
+  EventLog / DataView / Ledger / OrderStateMachine / Risk
+                         |
+                         v
+可替换环境适配器
+  Backtest / Demo / Live
+  Spot / USD-M Futures / future venues
+```
+
+## 2. 当前基线
+
+截至 2026-07-10，已经存在：
+
+- 原生 `RuntimeContext`；
+- `ctx.data/account/positions/orders`；
+- `OrderIntent` 及其 `OrderRequest` 兼容别名、`OrderTicket`、`OrderView`、
+  `FillView`、`OrderEvent`；
+- bar 级 MARKET/LIMIT/条件单撮合；
+- IOC、FOK、post-only、部分成交；
+- 前置 `RiskEngine`；
+- 三层订单 ID；
+- 单 symbol USD-M 回测；
+- 单 symbol USD-M demo/live pull session；
+- 聚宽风格脚本 loader 和单 symbol façade；
+- adapter registry；
+- `backtest/demo/live` 模式；
+- live 显式安全门。
+
+当前主要限制：
+
+- K 线 for-loop 仍是核心；
+- 缺统一 EventLog；
+- 缺订单/成交事件回调；
+- 当前时间是输入整数，没有统一纳秒 Clock；
+- 数据为单 symbol、单实际周期；
+- 回测账户为单净仓；
+- Spot adapter 尚未接到 `RuntimeContext`；
+- 实时 user stream/reconcile 未完整接入；
+- 脚本调度只有限支持；
+- `ctx.state/log/environment/risk/portfolio/accounts` 尚未成为原生对象；
+- 财务值仍为 `float`；
+- 回测 funding、maintenance margin、liquidation 未完成。
+
+## 3. 阶段 A：冻结文档与契约测试
+
+**优先级：最高**
+
+交付：
+
+- 本目录成为策略作者文档入口；
+- 给每个 API 标明当前/有限/设计/规划状态；
+- 为当前公开 view 和 Provider 增加契约测试；
+- 定义兼容和弃用规则；
+- 清理旧路线图中已经过时的“缺 Ticket/Fill”等描述。
+
+验收：
+
+- 文档示例与当前签名一致；
+- 当前 API 变更必须有测试和迁移说明；
+- façade 映射到原生 `ctx` 的关系可追踪。
+
+## 4. 阶段 B：统一 EventLog
+
+交付：
+
+- append-only `EventLog`；
+- market、strategy、risk、order、fill、account、position、system 事件族；
+- 当前 `OrderEvent` 和 `FillView` 并行写入 EventLog；
+- 稳定 event ID 和同时间戳排序；
+- 报告先保持旧输出，同时验证可从事件派生。
+
+验收：
+
+- 相同输入产生确定性事件序列；
+- Ticket 能追到所有 order/fill 事件；
+- 风险拒绝、取消、过期、UNKNOWN 都有事件；
+- 现有报告和测试不回归。
+
+## 5. 阶段 C：`ctx.clock` 与可见性
+
+交付：
+
+- UTC 纳秒事件时间；
+- `visible_ts_ns`；
+- bar open/close 边界；
+- 当前时间单位归一化；
+- `include_partial`；
+- 数据查询统一受可见边界约束。
+
+验收：
+
+- 秒/毫秒/微秒输入不会混用；
+- 未来 bar 无法通过普通 API 读取；
+- partial bar 行为有明确测试；
+- 回测与实时已完成 bar 决策语义一致。
+
+## 6. 阶段 D：稳定数据 API
+
+交付：
+
+```python
+ctx.data.current()
+ctx.data.history()
+ctx.data.bars()
+ctx.data.value()
+ctx.data.indicator()
+ctx.data.mark()
+ctx.data.funding()
+```
+
+同时：
+
+- 返回只读 frame/view；
+- 明确缺失和 stale；
+- timeframe 不再静默忽略；
+- 指标缓存包含可见时间；
+- façade `history/attribute_history/get_current_data` 代理同一实现。
+
+验收：
+
+- 当前单 symbol 策略无迁移或只有机械迁移；
+- 数据缺失不会产生未来填充；
+- 当前和 façade 指标/历史值一致。
+
+## 7. 阶段 E：生命周期和策略服务
+
+交付：
+
+```text
+initialize
+before_session
+on_bar
+on_timer
+on_order
+on_fill
+after_session
+shutdown
+```
+
+同时：
+
+- 当前 `prepare()` 降级为兼容/高级接口；
+- 接通 `after_trading_end`；
+- 回调异常策略；
+- 每个策略独立运行状态；
+- 脚本 loader 继续受控导入。
+
+验收：
+
+- `on_fill` 时 account/position 已更新；
+- 回调失败不回滚成交事实；
+- 旧 `on_bar(ctx)` 策略继续运行。
+
+## 8. 阶段 F：状态、日志和调度
+
+交付：
+
+```python
+ctx.state
+ctx.log
+ctx.scheduler
+```
+
+同时：
+
+- `context.g` 代理 `ctx.state`；
+- 全局 `log` 代理 `ctx.log`；
+- `run_daily/weekly/monthly` 代理 scheduler；
+- occurrence ID、misfire policy 和事件时间调度；
+- state schema/version 和受控序列化。
+
+验收：
+
+- 回测暂停恢复后不重复执行调度；
+- 状态可 checkpoint；
+- 日志自动带 run/strategy/event 信息；
+- API 密钥和确认短语不进入日志。
+
+## 9. 阶段 G：多 symbol 数据
+
+交付：
+
+- universe；
+- 多 symbol 数据源；
+- 时间轴对齐；
+- `current(symbol)`；
+- `bars(symbols, ...)`；
+- 缺 bar 和 stale 处理；
+- 单 symbol 兼容。
+
+验收：
+
+- 不同缺口的 BTC/ETH 数据不会读取未来值；
+- 当前不可交易 symbol 会产生明确状态；
+- 单 symbol 报告继续可用。
+
+## 10. 阶段 H：组合账户与仓位
+
+交付：
+
+```python
+ctx.account
+ctx.accounts
+ctx.portfolio
+ctx.positions
+```
+
+以及：
+
+- AccountRegistry；
+- PositionRegistry；
+- `(account_id, symbol, position_side)` 主键；
+- Spot synthetic position；
+- USD-M 单向/双向仓位；
+- 组合估值和敞口。
+
+验收：
+
+- 多账户权益守恒；
+- Spot 不出现负库存；
+- Futures LONG/SHORT 明细和净仓一致；
+- façade `context.portfolio` 使用同一组合投影。
+
+## 11. 阶段 I：实时订单事件和 reconcile
+
+交付：
+
+- user data stream；
+- 订单、成交、余额和仓位事件归一化；
+- 断线检测和重连；
+- open orders/account/positions/trades 主动查询；
+- `UNKNOWN -> resolved`；
+- client order ID 幂等；
+- stale/reconciling 状态；
+- 风险扩大命令门控。
+
+验收：
+
+- timeout 不会导致盲目重复订单；
+- 乱序/重复事件可幂等合并；
+- 断连恢复后本地快照与 venue 一致；
+- demo 长时间运行通过故障注入。
+
+## 12. 阶段 J：Spot `ctx` 与跨市场能力
+
+交付：
+
+- Spot Data/Account/Order Provider；
+- synthetic position；
+- quote quantity；
+- Spot maker-only 和条件订单能力；
+- market capability；
+- Spot 与 USD-M 共用上层 view；
+- 不支持字段返回明确不适用。
+
+验收：
+
+- 同一基础策略可在 Spot 和 USD-M 明确配置下运行；
+- Spot 不暴露虚假保证金/强平语义；
+- 上层没有 Binance 或 demo 硬编码。
+
+## 13. 阶段 K：合约账务完整性
+
+交付：
+
+- maintenance margin；
+- leverage bracket；
+- funding event/payment；
+- isolated/cross 完整状态；
+- liquidation；
+- mark-price 驱动盯市；
+- ADL/force-order 领域事件预留。
+
+验收：
+
+- 正负资金费测试；
+- 高杠杆逆向行情触发清算；
+- 回测报告能追踪资金费和清算；
+- 关键计算与 demo 快照进行差异验证。
+
+## 14. 阶段 L：tick/depth 与更细撮合
+
+交付：
+
+- tick、book ticker、depth 数据视图；
+- 本地 order book；
+- tick/depth matcher；
+- 与 bar matcher 共用订单状态机；
+- 数据版本和回放格式；
+- slippage/queue 模型插件。
+
+验收：
+
+- 更换 matcher 不改变策略订单契约；
+- EventLog 可重放；
+- 插件异常被 guardrail 隔离；
+- bar 策略继续走低成本路径。
+
+## 15. 兼容规则
+
+1. `on_bar(ctx)` 保持稳定。
+2. `ctx.data/account/positions/orders` 四个核心对象不删除。
+3. 新顶层对象以增量方式加入。
+4. `OrderIntent` 是当前规范模型，`OrderRequest` 保持兼容别名；不得演化为
+   字段或行为不同的第二套请求模型。
+5. 当前 snake_case 字段保持兼容。
+6. façade 函数可以扩展，但不能绕过原生订单、风险和数据边界。
+7. 不支持的能力抛明确错误，不静默降级为不同语义。
+8. 破坏性变更必须有版本、弃用期和迁移示例。
+
+## 16. 不应提前做的事
+
+- 在 EventLog 前实现复杂 checkpoint；
+- 在 Clock 前扩展多周期缓存；
+- 在 PositionRegistry 前伪造多账户 portfolio；
+- 在 user stream/reconcile 前宣称实时订单状态完整；
+- 在 funding/maintenance margin 完成前宣称合约回测完全对齐；
+- 为了兼容聚宽脚本而实现股票基本面、指数、行业或 A 股交易日历；
+- 在策略层加入 Binance 专用分支；
+- 让 `ctx.orders.place()` 返回最终成交对象；
+- 通过放宽 live 安全门提高“易用性”。
+
+## 17. 文档维护规则
+
+每次实现 `ctx` 能力时：
+
+1. 更新对应专题文档的状态；
+2. 更新 [README](./README.md) 兼容矩阵；
+3. 加当前可运行示例；
+4. 记录与回测/demo/live 的差异；
+5. 更新本路线阶段；
+6. 增加契约测试；
+7. 检查 façade 是否需要同步映射；
+8. 不把设计接口写成当前可用。

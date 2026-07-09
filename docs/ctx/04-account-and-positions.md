@@ -1,0 +1,383 @@
+# `ctx.account`、`ctx.positions` 与组合视图
+
+## 1. 为什么账户和仓位必须分开
+
+`ctx.account` 表示资金池和保证金总账，`ctx.positions` 表示标的风险敞口。
+
+两者不能合并成一个巨型 `portfolio`：
+
+- 现货的核心是资产余额，没有交易所原生的 `BTCUSDT position`；
+- 合约有方向、杠杆、保证金模式、标记价格和强平价；
+- 一个组合未来可以同时持有 Spot 和 USD-M 账户；
+- 挂单冻结资金属于账户，但订单暴露和潜在仓位又需要单独计算；
+- 多账户和子账户要求账户 ID 成为明确维度。
+
+聚宽风格 `context.portfolio` 可以作为便捷汇总视图，但不能代替账户和仓位的
+领域模型。
+
+## 2. 当前 `ctx.account`
+
+**状态：有限可用**
+
+当前 Provider 暴露：
+
+```python
+ctx.account.account_type
+ctx.account.equity
+ctx.account.wallet_balance
+ctx.account.available_balance
+ctx.account.initial_margin
+ctx.account.maint_margin
+ctx.account.unrealized_pnl
+ctx.account.fee_maker
+ctx.account.fee_taker
+ctx.account.snapshot()
+```
+
+`snapshot()` 返回 `AccountView`：
+
+```python
+AccountView(
+    account_type="USDM_FUTURES",
+    equity=...,
+    wallet_balance=...,
+    available_balance=...,
+    initial_margin=...,
+    maint_margin=...,
+    unrealized_pnl=...,
+    fee_maker=...,
+    fee_taker=...,
+    balances=[...],
+    permissions=[...],
+)
+```
+
+当前回测语义：
+
+```text
+equity = wallet_balance + unrealized_pnl
+initial_margin = open_position_margin + working_order_reserved_margin
+available_balance = max(equity - initial_margin, 0)
+maint_margin = 0
+```
+
+限制：
+
+- 只有一个 `FuturesAccount`；
+- 维持保证金和强平尚未建模；
+- 资金费尚未结算；
+- 余额列表主要投影 quote asset；
+- 财务值仍为 `float`；
+- per-order leverage/margin mode 不会创建独立仓位账本。
+
+当前实时 USD-M Provider 从 adapter 归一化账户快照读取：
+
+- total margin balance 作为 `equity`；
+- total wallet balance；
+- available balance；
+- total initial/maintenance margin；
+- total unrealized profit；
+- 资产级余额。
+
+## 3. 当前 `ctx.positions`
+
+**状态：有限可用**
+
+```python
+ctx.positions.list()
+ctx.positions.get(symbol=None, side=None)
+ctx.positions.net_exposure(quote_asset="USDT")
+```
+
+`get()` 返回 `PositionView | None`：
+
+```python
+PositionView(
+    symbol="BTCUSDT",
+    kind="futures",
+    position_side="LONG",
+    qty=0.01,
+    entry_price=60000.0,
+    mark_price=60500.0,
+    notional=605.0,
+    unrealized_pnl=5.0,
+    leverage=5.0,
+    margin_mode="isolated",
+    initial_margin=121.0,
+    maint_margin=0.0,
+    break_even_price=60000.0,
+    liquidation_price=None,
+    updated_at=1700000000,
+)
+```
+
+当前回测只有一个 signed futures position：
+
+- 多头 `qty > 0`；
+- 空头 `qty < 0`；
+- `position_side` 为 `LONG` 或 `SHORT`；
+- 同一 symbol 不同时保留独立 LONG/SHORT 仓；
+- 反向超量订单会先平旧方向，再打开剩余反向仓。
+
+`net_exposure()` 返回：
+
+```text
+signed quantity * mark price
+```
+
+因此多头为正、空头为负。
+
+当前实时 Provider 可以保存 adapter 返回的同 symbol 多条仓位，但 `get()` 只返回
+第一个符合 symbol/side 的 view，尚不是完整多账户 PositionRegistry。
+
+## 4. 字段语义
+
+### `equity`
+
+账户当前总权益。合约通常包含未实现盈亏；Spot 组合权益未来需要使用当前可见
+估值价格将资产余额折算为基准资产。
+
+### `wallet_balance`
+
+不含未实现盈亏的账面余额。不能与可提现余额、可用保证金或组合现金混用。
+
+### `available_balance`
+
+当前允许用于新交易的资金视图。它会受仓位保证金、挂单冻结、手续费预留、
+风险规则和 venue 规则影响。
+
+策略只能把它当作上限参考，不能据此保证订单一定通过风险或交易所过滤器。
+
+### `initial_margin` / `maint_margin`
+
+- `initial_margin`：当前仓位和挂单需要的初始保证金；
+- `maint_margin`：避免清算所需的维持保证金。
+
+当前回测 `maint_margin=0.0` 是“尚未建模”，不是没有清算风险。
+
+### `qty`
+
+当前回测合约仓位使用 signed quantity。未来双向持仓模式下：
+
+- `position_side="LONG"` 的 `qty` 建议保持非负；
+- `position_side="SHORT"` 的 `qty` 建议保持非负；
+- 净仓位视图再使用 signed quantity；
+- 迁移期间必须避免同一个字段在不同模式下含义漂移。
+
+稳定方案倾向于同时提供：
+
+```python
+position.quantity       # 绝对数量
+position.side           # LONG | SHORT
+net_position.signed_qty # 汇总后有符号数量
+```
+
+现有 `PositionView.qty` 在契约升级前保持兼容。
+
+## 5. 长期账户注册表
+
+**状态：已设计**
+
+```python
+ctx.account                 # 当前策略默认账户
+ctx.accounts["spot_main"]
+ctx.accounts["um_main"]
+```
+
+账户键不应隐含交易所：
+
+```python
+AccountRef(
+    account_id="um_main",
+    venue="configured_venue",
+    market="usdm_futures",
+)
+```
+
+目标账户视图：
+
+```python
+ctx.account.account_id
+ctx.account.market
+ctx.account.equity
+ctx.account.wallet_balance
+ctx.account.available_balance
+ctx.account.realized_pnl
+ctx.account.unrealized_pnl
+ctx.account.balances
+ctx.account.margin_summary
+ctx.account.updated_at
+ctx.account.is_stale
+```
+
+所有账户快照都应有更新时间和陈旧度，防止实时策略在断连后继续使用旧余额。
+
+## 6. 长期 PositionRegistry
+
+**状态：已设计**
+
+建议主键：
+
+```text
+(account_id, symbol, position_side)
+```
+
+目标 API：
+
+```python
+ctx.positions.get(
+    symbol,
+    side=None,
+    account_id=None,
+)
+ctx.positions.all(account_id=None)
+ctx.positions.by_symbol(symbol, account_id=None)
+ctx.positions.net(symbol, account_id=None)
+ctx.positions.net_exposure(
+    quote_asset="USDT",
+    account_id=None,
+)
+```
+
+其中：
+
+- `get()` 获取明确方向的单仓位；
+- `by_symbol()` 返回同 symbol 的所有方向和账户明细；
+- `net()` 返回聚合后的净仓位；
+- `net_exposure()` 返回基准资产口径风险敞口。
+
+## 7. Spot synthetic position
+
+**状态：已设计**
+
+Spot 不应伪造成交易所原生仓位。未来 `PositionView.kind` 使用：
+
+```text
+futures
+synthetic_spot
+```
+
+例如 BTCUSDT 的 synthetic spot position 可能来自：
+
+```text
+BTC free + BTC locked
+减去不计入策略的隔离资产
+使用当前可见 BTCUSDT 价格估值
+```
+
+必须处理：
+
+- 同一 BTC 被多个交易对引用；
+- 多报价资产；
+- 手续费资产；
+- 锁定余额；
+- 不可交易的小额余额；
+- 估值价格缺失或陈旧。
+
+因此 synthetic position 是只读分析视图，资产余额仍是 Spot 账户的原始事实。
+
+## 8. 长期 `ctx.portfolio`
+
+**状态：已设计**
+
+`ctx.portfolio` 是汇总，不是可变账户：
+
+```python
+ctx.portfolio.total_value
+ctx.portfolio.base_asset
+ctx.portfolio.available_cash
+ctx.portfolio.accounts
+ctx.portfolio.positions
+ctx.portfolio.gross_exposure
+ctx.portfolio.net_exposure
+ctx.portfolio.unrealized_pnl
+ctx.portfolio.updated_at
+```
+
+脚本 façade 当前已有简化版：
+
+```python
+context.portfolio.total_value
+context.portfolio.available_cash
+context.portfolio.positions
+context.portfolio.long_positions
+context.portfolio.short_positions
+```
+
+当前 façade 只是单账户、单 symbol 映射：
+
+```text
+total_value    -> ctx.account.equity
+available_cash -> ctx.account.available_balance
+positions      -> ctx.positions.get()
+```
+
+不能据此认为多账户组合已经实现。
+
+## 9. 一致快照要求
+
+长期 `ctx` 在一次策略回调中应提供逻辑一致的快照：
+
+```text
+data_version
+account_version
+position_version
+order_version
+visible_ts
+```
+
+至少满足：
+
+1. `on_fill()` 时仓位已包含该 fill；
+2. `account.unrealized_pnl` 与 position mark price 使用兼容时间点；
+3. `available_balance` 已扣除当前已知冻结和保证金；
+4. 断连恢复期间标记 snapshot stale/reconciling；
+5. reconcile 完成前禁止把不一致快照描述为正常。
+
+## 10. 策略使用建议
+
+安全读取：
+
+```python
+position = ctx.positions.get(ctx.symbol)
+if position is None:
+    current_qty = 0.0
+else:
+    current_qty = position.qty
+
+if ctx.account.available_balance <= 0:
+    return
+```
+
+不要使用精确相等判断财务值：
+
+```python
+# 不推荐
+if ctx.account.available_balance == 1000.0:
+    ...
+```
+
+不要通过修改 view 控制仓位：
+
+```python
+# 无效且违反契约
+position.qty = 0
+```
+
+正确方式是提交减仓或平仓意图，并追踪订单状态。
+
+## 11. 当前/目标对照
+
+| 能力 | 当前 | 长期 |
+|---|---|---|
+| 单 USD-M 账户 | 可用 | 保留为默认账户 |
+| 账户只读字段 | 可用 | 不可变、带版本和陈旧度 |
+| 单净仓位 | 可用 | PositionRegistry |
+| 多账户 | 不支持 | `ctx.accounts` |
+| 组合汇总 | façade 简化视图 | `ctx.portfolio` |
+| Spot 余额 | adapter 已有边界，ctx 未接通 | Spot AccountView |
+| Spot synthetic position | 类型预留 | 正式实现 |
+| hedge mode | 字段预留 | LONG/SHORT 独立仓位 |
+| 维持保证金 | 实时读取，回测为 0 | 回测模型与 venue 对齐 |
+| 强平价 | 实时可映射，回测为 `None` | 风险事件和模拟 |
+| Decimal | 未实现 | 分阶段迁移 |

@@ -1,0 +1,151 @@
+# Liang `ctx` 策略接口文档
+
+`ctx` 是策略代码与交易引擎之间的稳定边界。策略通过它读取当前时点可见的
+行情、账户和仓位快照，并通过订单命令表达交易意图；策略不直接访问撮合器、
+账户可变对象、交易所 SDK 或网络客户端。
+
+本文档集同时承担两项职责：
+
+1. 准确说明当前代码已经提供的接口。
+2. 继续设计可供回测、模拟盘和显式启用的实盘共同使用的长期契约。
+
+参考设计来自 [聚宽研究报告](../聚宽.md)，但 Liang 不照搬股票平台语义。
+加密交易所的订单状态不确定性、现货库存、合约双向仓位、保证金、24/7
+交易和适配器边界都需要显式建模。
+
+## 状态标记
+
+所有文档使用以下状态，策略作者应先看状态再使用接口：
+
+| 标记 | 含义 |
+|---|---|
+| **当前可用** | 已在当前代码中实现并有运行路径 |
+| **有限可用** | 已实现，但有单标的、单周期、回测专用或语义不完整等限制 |
+| **已设计** | 契约方向已经确定，尚不能当作当前 API 调用 |
+| **规划中** | 仅记录演进方向，名称和签名仍可能调整 |
+
+文档中的代码块如果没有特别标注，默认以回测或模拟环境为例。任何真实交易都
+必须经过运行模式、显式确认、安全限额和独立凭证门控。
+
+## 文档导航
+
+| 文档 | 内容 |
+|---|---|
+| [01-design-principles.md](./01-design-principles.md) | `ctx` 的边界、命名、兼容性和设计原则 |
+| [02-strategy-lifecycle.md](./02-strategy-lifecycle.md) | 原生策略、脚本 façade、生命周期和回调设计 |
+| [03-data-api.md](./03-data-api.md) | `ctx.data`、时间可见性、历史窗口和指标 |
+| [04-account-and-positions.md](./04-account-and-positions.md) | `ctx.account`、`ctx.positions` 和未来组合视图 |
+| [05-orders-and-risk.md](./05-orders-and-risk.md) | 订单意图、Ticket、状态机、成交和风险拒绝 |
+| [06-scheduling-and-state.md](./06-scheduling-and-state.md) | `params`、策略状态、调度、日志和检查点 |
+| [07-backtest-demo-live-consistency.md](./07-backtest-demo-live-consistency.md) | 回测、模拟盘、实盘的一致性边界 |
+| [08-examples.md](./08-examples.md) | 均线、合约多空、订单追踪和风险示例 |
+| [09-roadmap.md](./09-roadmap.md) | 从当前实现演进到稳定 `ctx` 契约的顺序 |
+
+## 当前顶层对象
+
+当前原生 `RuntimeContext` 的公开表面如下：
+
+```python
+ctx.data
+ctx.account
+ctx.positions
+ctx.orders
+ctx.symbol
+ctx.instrument_type
+ctx.params
+ctx.now
+ctx.index
+```
+
+兼容性盘点：
+
+| 对象 | 状态 | 当前说明 |
+|---|---|---|
+| `ctx.data` | **有限可用** | 单标的 K 线窗口、当前 bar、字段读取、mark、funding 和内置指标 |
+| `ctx.account` | **有限可用** | 单个 USD-M 合约资金池的只读投影 |
+| `ctx.positions` | **有限可用** | 回测为单个净仓位；实时 Provider 可读取同标的仓位列表 |
+| `ctx.orders` | **当前可用** | 下单、撤单、查询挂单、查询成交、成本估算和 ID 生成 |
+| `ctx.params` | **当前可用** | 运行时传入的策略参数字典；目前未强制不可变 |
+| `ctx.now` / `ctx.index` | **当前可用** | 当前决策点的时间整数和 bar 索引 |
+| `ctx.clock` | **已设计** | 统一事件时间、可见时间和 bar 边界 |
+| `ctx.state` | **已设计** | 策略拥有的跨事件可变状态 |
+| `ctx.portfolio` | **已设计** | 多账户组合汇总；脚本 façade 当前有单账户兼容视图 |
+| `ctx.accounts` | **规划中** | Spot、USD-M 等账户注册表 |
+| `ctx.risk` | **已设计** | 只读风险状态和预检结果；当前风险引擎位于订单链路内部 |
+| `ctx.scheduler` | **已设计** | 事件时间调度器；脚本 façade 当前只有限支持 `run_daily` |
+| `ctx.log` | **已设计** | 结构化策略日志；脚本 façade 当前注入全局 `log` |
+| `ctx.environment` | **已设计** | `backtest` / `demo` / `live`、市场和能力声明 |
+
+## 两种策略写法
+
+当前存在两种入口，它们不是两套交易内核：
+
+### 原生 `ctx` 策略
+
+原生策略实现 `prepare(bars)` 和 `on_bar(ctx)`，直接调用 `ctx.*`：
+
+```python
+from liang.backtest.engine.runtime.strategies_runtime import RuntimeStrategy
+from liang.backtest.engine.runtime.types import OrderIntent
+
+
+class MyStrategy(RuntimeStrategy):
+    def prepare(self, bars):
+        pass
+
+    def on_bar(self, ctx):
+        if ctx.orders.open_order_count() == 0:
+            ctx.orders.place(OrderIntent(
+                symbol=ctx.symbol,
+                side="BUY",
+                type="MARKET",
+                quantity=0.001,
+            ))
+```
+
+这是底层规范入口。订单、账户、数据和仓位语义都以原生 `ctx` 契约为准。
+
+### 聚宽风格脚本 façade
+
+脚本策略使用 `initialize(context)`、`handle_data(context, data)`、
+`history()` 和 `order_target_value()`。这些函数最终仍归一化为
+`ctx.orders.place(OrderIntent)`：
+
+```python
+def initialize(context):
+    context.g.lookback = 20
+    set_universe("BTCUSDT")
+
+
+def handle_data(context, data):
+    closes = history("BTCUSDT", context.g.lookback, "close")
+    if len(closes) < context.g.lookback:
+        return
+    target = 0.5 if closes[-1] > sum(closes) / len(closes) else 0.0
+    order_target_percent("BTCUSDT", target)
+```
+
+façade 负责降低策略编写门槛，不负责定义订单最终事实。长期设计中，façade
+只应是原生 `ctx` 的可替换适配层。
+
+## 最重要的语义
+
+1. `ctx` 表示策略当前决策点可见的只读真相，不是交易所客户端。
+2. `ctx.orders.place()` 返回 `OrderTicket`，不代表订单已经成交。
+3. 回测在第 `t` 根 bar 收盘决策，订单最早在第 `t+1` 根 bar 撮合。
+4. 模拟盘和实盘的最终订单状态必须来自事件流或对账，不能只看 REST 返回。
+5. 所有交易写操作必须经过风险引擎和可替换的交易所适配器边界。
+6. 策略不能根据 Binance 原始字段编写业务逻辑；交易所差异应留在 adapter。
+7. 当前实现仍以单标的 USD-M 合约为主，不能把规划中的多标的能力当作已完成。
+
+## 文档真相优先级
+
+当旧路线图与当前代码不一致时，按以下顺序判断：
+
+1. 当前代码和测试。
+2. 本目录中标记为“当前可用”的说明。
+3. [Runtime 撮合引擎架构](../runtime-matching-engine.md)。
+4. [策略引擎实现流程规划](../strategy-engine-implementation-plan.md)。
+5. [聚宽研究报告](../聚宽.md)和其他设计研究。
+
+研究报告用于提供方向，不自动成为已实现契约。

@@ -1,0 +1,307 @@
+# `ctx.data` 数据接口
+
+## 1. 当前契约
+
+**状态：有限可用**
+
+当前 `DataProvider` 面向单标的、单 K 线序列：
+
+```python
+ctx.data.symbol
+ctx.data.instrument_type
+ctx.data.index
+ctx.data.now
+ctx.data.current_bar()
+ctx.data.bars(timeframe=None, limit=None)
+ctx.data.value(field="close", offset=0)
+ctx.data.mark_price()
+ctx.data.funding_rate()
+ctx.data.indicator(name, source=None, **kwargs)
+```
+
+`ctx.now` 和 `ctx.index` 是上述 Provider 的便捷转发。
+
+## 2. 当前 bar 语义
+
+回测和当前实时拉取 session 都把已完成 bar 暴露给策略：
+
+```python
+bar = ctx.data.current_bar()
+```
+
+典型 bar：
+
+```python
+{
+    "time": 1700000000,
+    "open": 100.0,
+    "high": 101.0,
+    "low": 99.0,
+    "close": 100.5,
+    "volume": 1200.0,
+    "interval": "1h",
+}
+```
+
+当前返回的是普通字典。策略必须把它视为只读，不得修改。
+
+在回测中：
+
+- 当前 bar 的 `open/high/low/close/volume` 都可见；
+- 当前 bar 已经结束；
+- 本次回调提交的订单最早在下一根 bar 撮合；
+- 最后一根 bar 不调用策略，而是过期挂单并平掉回测持仓。
+
+在当前实时 USD-M session 中：
+
+- 默认丢弃 REST 返回的最后一根未完成 K 线；
+- 策略只在发现新的已完成 bar 时执行；
+- 数据由轮询更新，不是 tick/WebSocket 事件流。
+
+## 3. `bars()`
+
+```python
+bars = ctx.data.bars(timeframe=None, limit=100)
+```
+
+当前行为：
+
+- 只返回 `0..ctx.index` 的可见窗口；
+- `limit` 为正数时返回末尾 `limit` 根；
+- `limit=None` 返回全部当前可见历史；
+- `timeframe` 目前仅为前向兼容参数；
+- 传入不同 `timeframe` 不会重采样，也不会报错。
+
+因此当前策略不能把：
+
+```python
+ctx.data.bars(timeframe="5m")
+```
+
+理解为真的获得 5 分钟数据。只有运行输入本身就是 5 分钟 bar 时，结果才是
+5 分钟序列。
+
+建议用法：
+
+```python
+window = ctx.data.bars(limit=20)
+if len(window) < 20:
+    return
+closes = [float(bar["close"]) for bar in window]
+```
+
+## 4. `value()`
+
+```python
+close = ctx.data.value("close", offset=0)
+previous_close = ctx.data.value("close", offset=1)
+```
+
+当前规则：
+
+- `offset=0` 是当前已完成 bar；
+- `offset=1` 是上一根；
+- 越过已有历史返回 `None`；
+- 字段不存在返回 `None`；
+- 返回值会转换为 `float`。
+
+策略应显式处理缺失：
+
+```python
+close = ctx.data.value("close")
+if close is None or close <= 0:
+    return
+```
+
+## 5. mark price 与 funding rate
+
+```python
+mark = ctx.data.mark_price()
+funding = ctx.data.funding_rate()
+```
+
+当前 USD-M 行为：
+
+- 回测 `mark_price()` 当前等于本 bar close；
+- 回测 `funding_rate()` 当前为 `0.0`，尚未模拟资金费事件；
+- 实时 Provider 从 adapter 的 mark price 响应读取；
+- 实时 Provider 从同一响应读取最近 funding rate。
+
+不要把回测中的 `0.0` 理解为市场真实资金费率，也不要据此验证资金费策略。
+
+长期 Spot 语义应返回 `None` 或明确的“不适用”值，而不是伪造合约字段。
+
+## 6. 当前指标
+
+```python
+value = ctx.data.indicator("ema", period=20)
+```
+
+如果不传 `source`，默认使用全部当前可见 close。当前支持：
+
+| 名称 | 参数 | 返回 |
+|---|---|---|
+| `sma` | `period` | 最新值或 `None` |
+| `ema` | `period` | 最新值或 `None` |
+| `rsi` | `period` | 最新值或 `None` |
+| `rolling_max` / `max` | `period` | 最新值或 `None` |
+| `rolling_min` / `min` | `period` | 最新值或 `None` |
+| `macd` | `fast=12, slow=26, signal=9` | `(line, signal, hist)` |
+| `bollinger` / `boll` | `period=20, numStd=2.0` | `(mid, upper, lower)` |
+
+示例：
+
+```python
+fast = ctx.data.indicator("ema", period=12)
+slow = ctx.data.indicator("ema", period=26)
+if fast is None or slow is None:
+    return
+```
+
+当前每次调用会基于可见序列计算，没有公开的指标缓存契约。策略不要依赖内部
+缓存行为。
+
+## 7. 长期数据模型
+
+**状态：已设计**
+
+参考《聚宽》报告的易用性，但把时间可见性和加密专有数据显式化：
+
+```python
+ctx.data.current(symbol=None)
+ctx.data.history(
+    symbol=None,
+    timeframe=None,
+    count=None,
+    start=None,
+    end=None,
+    fields=None,
+    include_partial=False,
+)
+ctx.data.bars(
+    symbols=None,
+    timeframe=None,
+    count=100,
+    fields=None,
+    align="right",
+    include_partial=False,
+)
+ctx.data.value(field, offset=0, symbol=None, timeframe=None)
+ctx.data.mark(symbol=None)
+ctx.data.funding(symbol=None, count=1)
+ctx.data.ticks(symbol=None, count=None, since=None)
+ctx.data.depth(symbol=None, levels=20, local_book=True)
+ctx.data.indicator(name, symbol=None, timeframe=None, **params)
+ctx.data.resample(source_timeframe, target_timeframe, **options)
+```
+
+### `current()` 与 `current_bar()`
+
+长期保留两个不同概念：
+
+| API | 语义 |
+|---|---|
+| `current_bar()` | 当前 bar 事件的 K 线视图，主要用于 bar 策略兼容 |
+| `current(symbol)` | 当前已知市场快照，可包含 last、bid/ask、mark、状态和时间 |
+
+`current()` 不保证所有字段来自同一交易所消息，因此返回对象必须携带各字段或
+整体的时间戳和陈旧度信息。
+
+### `history()` 与 `bars()`
+
+建议职责：
+
+- `history()`：单标的统一时间序列查询，支持 count 或时间范围；
+- `bars()`：一个或多个标的的对齐 K 线窗口；
+- 两者都受 `visible_ts_ns` 限制；
+- `include_partial=False` 为默认值；
+- 返回稳定的只读 `TimeSeriesFrame` / `BarFrame`，不直接暴露内部列表。
+
+## 8. `ctx.clock` 与未来函数保护
+
+**状态：已设计**
+
+长期时钟至少提供：
+
+```python
+ctx.clock.event_ts_ns
+ctx.clock.visible_ts_ns
+ctx.clock.bar_open_ts_ns
+ctx.clock.bar_close_ts_ns
+ctx.clock.timezone
+ctx.clock.include_partial
+```
+
+规则：
+
+1. 所有查询的默认 `end` 不得超过 `visible_ts_ns`。
+2. `include_partial=False` 时不暴露未结束 bar 的最终 close。
+3. 指标缓存键必须包含 symbol、timeframe、参数、可见时间和 partial 模式。
+4. 多标的数据对齐不能用未来一根 bar 填补当前缺口。
+5. 正式回测不提供普通 `peek()`；调试未来数据必须显式启用且污染运行标记。
+
+### 当前时间单位注意事项
+
+当前 runtime 直接使用输入 bar 的整数 `time`，脚本 façade 使用
+`datetime.fromtimestamp()` 将其解释为 Unix 秒。当前数据和测试也按秒构造。
+
+长期设计统一到 UTC 纳秒整数，但迁移前不能在同一运行中混用秒、毫秒和纳秒。
+adapter 必须在进入 `ctx` 前完成单位归一化。
+
+## 9. 缺失和陈旧数据
+
+稳定接口建议区分：
+
+| 情况 | 表现 |
+|---|---|
+| 指标热身不足 | 返回 `None` / 缺失标记 |
+| 当前 symbol 无 bar | 返回 `None` 或 `DataUnavailable` |
+| 某字段不适用于市场 | 返回 `None`，并可由 capability 判断 |
+| 实时数据超过最大陈旧时间 | 返回带 `is_stale=True` 的快照，禁止静默当新数据 |
+| 多标的对齐缺口 | 保留缺失，不默认前向填充可交易价格 |
+| 请求未订阅的大对象 | 明确错误或异步预订阅，不在回调内隐式网络拉取 |
+
+策略示例：
+
+```python
+snapshot = ctx.data.current("BTCUSDT")
+if snapshot is None or snapshot.is_stale:
+    return
+```
+
+## 10. 多周期和重采样
+
+**状态：规划中**
+
+多周期数据必须明确：
+
+- 原始周期；
+- 目标周期；
+- K 线分箱时区；
+- bar 是否完成；
+- 缺口处理；
+- 交易日或 24/7 日界；
+- 回测与实时是否使用相同聚合器。
+
+不允许仅通过忽略 `timeframe` 参数假装支持多周期。实现时，当前
+`DataProvider.bars(timeframe=...)` 对不同周期静默忽略的行为应逐步改为：
+
+1. 请求当前周期时正常返回；
+2. 请求已订阅周期时返回对应序列；
+3. 请求未支持周期时抛明确错误。
+
+## 11. 数据 API 当前/目标对照
+
+| 能力 | 当前 | 长期 |
+|---|---|---|
+| 当前已完成 bar | 可用 | 保留 |
+| 单标的历史窗口 | 可用 | 返回只读 frame |
+| offset 字段读取 | 可用 | 增加 symbol/timeframe |
+| 内置指标 | 可用 | 缓存、注册表和结果元数据 |
+| mark | USD-M 可用 | 市场能力化 |
+| funding | 实时读取，回测未模拟 | 历史序列和结算事件 |
+| 多 timeframe | 参数占位 | 正式支持并校验 |
+| 多 symbol | 不支持 | 对齐窗口 |
+| tick/depth | 不支持 | 规划中 |
+| partial bar | 实时默认丢弃 | 显式配置 |
+| 纳秒 clock | 不支持 | 统一可见性边界 |

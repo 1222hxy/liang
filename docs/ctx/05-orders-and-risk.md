@@ -1,0 +1,532 @@
+# `ctx.orders`、订单生命周期与风险
+
+## 1. 核心语义
+
+```python
+ticket = ctx.orders.place(intent)
+```
+
+`ticket` 是跟踪句柄，不是成交确认。策略必须区分：
+
+```text
+想下什么单        OrderIntent / OrderRequest
+命令是否被接收    OrderTicket
+订单当前状态      OrderView
+发生了什么变化    OrderEvent
+实际成交了什么    FillView
+```
+
+这条规则同时适用于回测、模拟盘和显式启用的实盘。
+
+## 2. 当前 `ctx.orders`
+
+**状态：当前可用，实时 reconcile 有限**
+
+```python
+ctx.orders.place(intent)
+ctx.orders.cancel(client_order_id)
+ctx.orders.cancel_all(symbol=None)
+ctx.orders.open_orders(symbol=None)
+ctx.orders.open_order_count(symbol=None)
+ctx.orders.get(client_order_id)
+ctx.orders.fills(client_order_id=None)
+ctx.orders.estimate(intent, price=None, is_maker=False)
+ctx.orders.next_client_order_id()
+```
+
+### `place()`
+
+接受：
+
+```python
+OrderIntent(...)
+```
+
+或兼容字典：
+
+```python
+ctx.orders.place({
+    "symbol": "BTCUSDT",
+    "side": "BUY",
+    "type": "LIMIT",
+    "quantity": 0.001,
+    "price": 60000,
+    "timeInForce": "GTC",
+})
+```
+
+返回 `OrderTicket`。回测中：
+
+1. 生成 engine/client ID；
+2. 记录 `SUBMITTED`；
+3. 执行前置风险检查；
+4. 风险通过后计算最早可撮合 bar；
+5. 同步进入 `ACCEPTED`；
+6. 后续 bar 由 matcher 产生工作、成交、拒绝或过期状态。
+
+### `cancel()`
+
+当前参数是 `client_order_id`：
+
+```python
+ok = ctx.orders.cancel(ticket.client_order_id)
+```
+
+回测返回 `True` 表示活动订单已被本地状态机取消。实时环境当前返回 `True`
+表示 adapter 撤单调用没有同步失败且本地状态已更新。
+
+长期契约中，撤单也应返回命令结果或 Ticket，最终 `CANCELED` 仍以订单事件为准。
+
+### `get()` 和 `open_orders()`
+
+```python
+view = ctx.orders.get(ticket.client_order_id)
+working = ctx.orders.open_orders(ctx.symbol)
+```
+
+当前 `get()` 按 `client_order_id` 查询，不按 `engine_order_id`。长期
+`OrderRef` 应允许明确指定 ID 类型，避免字符串猜测。
+
+### `fills()`
+
+回测可返回全部或单订单的 `FillView`：
+
+```python
+fills = ctx.orders.fills(ticket.client_order_id)
+```
+
+当前实时 pull session 尚未重建逐订单成交，返回空列表。策略不能把实时空列表
+解释为订单一定未成交。
+
+### `estimate()`
+
+```python
+estimate = ctx.orders.estimate(intent)
+```
+
+回测会使用 Broker 成本模型估算：
+
+- reference price；
+- expected fill price；
+- quantity；
+- notional；
+- fee；
+- slippage；
+- maker/taker；
+- rejection reason。
+
+估算不修改账户、仓位或订单状态，也不保证实际成交结果相同。
+
+## 3. `OrderIntent`
+
+**状态：当前可用**
+
+```python
+OrderIntent(
+    symbol: str,
+    side: str,
+    type: str = "MARKET",
+    quantity: float | None = None,
+    quote_order_qty: float | None = None,
+    price: float | None = None,
+    trigger_price: float | None = None,
+    time_in_force: str | None = None,
+    post_only: bool = False,
+    reduce_only: bool = False,
+    close_position: bool = False,
+    position_side: str = "BOTH",
+    leverage: float | None = None,
+    margin_mode: str | None = None,
+    client_order_id: str | None = None,
+    tags: list[str] = field(default_factory=list),
+)
+```
+
+上面的 `tags` 使用独立的默认工厂；不同订单不会共享同一个可变列表。
+
+### 当前支持程度
+
+| 字段 | 当前语义 |
+|---|---|
+| `symbol` | 必须与当前单标的 runtime 一致 |
+| `side` | `BUY` / `SELL` |
+| `type` | `MARKET`、`LIMIT`、`STOP`、`STOP_MARKET`、`TAKE_PROFIT`、`TAKE_PROFIT_MARKET` |
+| `quantity` | 当前必需，必须为正有限数 |
+| `quote_order_qty` | 字段预留；当前风险检查仍要求 `quantity` |
+| `price` | 限价类必需 |
+| `trigger_price` | 条件单必需 |
+| `time_in_force` | `GTC`、`IOC`、`FOK` |
+| `post_only` | 限价/条件限价 maker-only |
+| `reduce_only` | 只允许降低反向持仓 |
+| `close_position` | 平掉当前反向持仓；不能同时 `reduce_only` |
+| `position_side` | 校验 `BOTH/LONG/SHORT`；回测账本仍是单净仓 |
+| `leverage` | 风险校验使用；当前执行杠杆仍主要来自 engine config |
+| `margin_mode` | 校验 `isolated/cross`；当前不会按单切换账户模式 |
+| `client_order_id` | 可自定义；调用方负责唯一性 |
+| `tags` | 进入订单 view 和审计记录 |
+
+策略不要仅因为字段存在就假定其完整生效。
+
+## 4. Ticket、View、Fill
+
+### `OrderTicket`
+
+```python
+ticket.engine_order_id
+ticket.client_order_id
+ticket.venue_order_id
+ticket.symbol
+ticket.side
+ticket.type
+ticket.status
+ticket.accepted
+ticket.created_at
+ticket.reject_reason
+```
+
+`accepted=True` 只表示当前本地状态处于已接收/工作/已成交集合，不等同于最终
+成交。
+
+### `OrderView`
+
+```python
+view.client_order_id
+view.engine_order_id
+view.venue_order_id
+view.symbol
+view.side
+view.type
+view.status
+view.orig_qty
+view.executed_qty
+view.price
+view.reduce_only
+view.close_position
+view.position_side
+view.created_at
+view.updated_at
+view.reject_reason
+view.tags
+```
+
+当前返回普通 dataclass，策略应只读。
+
+### `FillView`
+
+```python
+fill.fill_id
+fill.engine_order_id
+fill.client_order_id
+fill.symbol
+fill.side
+fill.price
+fill.quantity
+fill.notional
+fill.fee
+fill.slippage
+fill.precision_loss
+fill.is_maker
+fill.time
+fill.role
+```
+
+`role` 可描述：
+
+```text
+open
+add
+reduce
+close
+flip-close
+flip-open
+```
+
+一次反向超量订单可能在账户执行层产生平仓腿和反向开仓腿，但仍关联同一个
+订单 ID。
+
+## 5. 当前订单状态
+
+```text
+DRAFT
+SUBMITTING
+ACCEPTED
+WORKING
+PARTIALLY_FILLED
+FILLED
+CANCELED
+REJECTED
+EXPIRED
+UNKNOWN
+```
+
+状态分类：
+
+| 状态 | 活动订单 | 终态 | 说明 |
+|---|---:|---:|---|
+| `DRAFT` | 是 | 否 | 本地创建 |
+| `SUBMITTING` | 是 | 否 | 正在提交 |
+| `ACCEPTED` | 是 | 否 | 已接收，尚未确定 resting/fill |
+| `WORKING` | 是 | 否 | 正在等待撮合 |
+| `PARTIALLY_FILLED` | 是 | 否 | 已部分成交，仍有剩余 |
+| `FILLED` | 否 | 是 | 全部成交或执行完成 |
+| `CANCELED` | 否 | 是 | 已取消 |
+| `REJECTED` | 否 | 是 | 本地、撮合或 venue 拒绝 |
+| `EXPIRED` | 否 | 是 | TIF 或范围结束导致过期 |
+| `UNKNOWN` | 否 | 否 | 最终结果未知，必须对账 |
+
+`UNKNOWN` 故意既不是活动状态也不是终态。此时不能盲目提交同一业务订单，否则
+可能重复成交。
+
+## 6. 回测生命周期
+
+常见路径：
+
+```text
+SUBMITTING -> ACCEPTED -> FILLED
+SUBMITTING -> ACCEPTED -> WORKING -> FILLED
+SUBMITTING -> ACCEPTED -> WORKING -> PARTIALLY_FILLED -> FILLED
+SUBMITTING -> REJECTED
+SUBMITTING -> ACCEPTED -> REJECTED
+SUBMITTING -> ACCEPTED -> EXPIRED
+SUBMITTING -> ACCEPTED -> WORKING -> CANCELED
+```
+
+事件中的 `SUBMITTED` 是 event type，订单 view 会进入 `SUBMITTING`。
+
+## 7. 撮合语义
+
+**状态：当前回测可用**
+
+### 因果延迟
+
+策略在第 `t` 根 bar 收盘提交订单，默认最早在第 `t+1` 根 bar 撮合。
+`fill_latency_bars` 可以增加 bar 级延迟，但插件返回当前或过去索引时会被
+guardrail 强制夹到下一根 bar。
+
+### MARKET
+
+在最早可撮合 bar 的 open/reference price 附近，由 Broker 应用：
+
+- 手续费；
+- 滑点；
+- 数量精度；
+- 参与率和容量限制。
+
+### LIMIT
+
+- 买单价格触及 bar 范围后可成交；
+- 卖单同理；
+- 未触及则进入/保持 `WORKING`；
+- marketable limit 可在 bar open 执行；
+- `post_only` 如果会立即吃单则 `REJECTED`。
+
+### 条件单
+
+当前 matcher 支持：
+
+```text
+STOP
+STOP_MARKET
+TAKE_PROFIT
+TAKE_PROFIT_MARKET
+```
+
+bar 模型无法知道同一根 K 线内部高低价的真实先后。策略和验证报告必须承认
+这一不确定性，不能把条件单回测视为逐笔级精确重放。
+
+### IOC
+
+允许当前 bar 立即成交可用数量：
+
+- 有成交则记录 fill；
+- 剩余数量立即 `EXPIRED`；
+- 不会把剩余部分留到下一根 bar。
+
+### FOK
+
+只有当前 bar 容量足以全量成交时才成交：
+
+- 容量足够：全量 fill；
+- 容量不足：零成交并 `EXPIRED`。
+
+### 部分成交
+
+GTC 订单可进入 `PARTIALLY_FILLED` 并在后续 bar 继续撮合。
+
+## 8. 当前前置风险
+
+**状态：当前可用**
+
+固定链路：
+
+```text
+SUBMITTED -> RiskEngine -> latency -> ACCEPTED -> matcher -> execution
+```
+
+默认 `BacktestRiskEngine` 检查：
+
+- symbol 是否匹配；
+- side 和 order type；
+- quantity、price、trigger price 是否为正有限数；
+- time in force；
+- MARKET 是否错误携带 TIF；
+- post-only 与订单类型/TIF 组合；
+- `close_position` 与 `reduce_only` 冲突；
+- `position_side`；
+- `margin_mode`；
+- leverage 有效性和上限；
+- 最大活动订单数；
+- 最大订单名义额。
+
+风险插件抛异常时，订单会被拒绝：
+
+```text
+risk-engine-error:<ExceptionType>
+```
+
+插件返回非法结果时：
+
+```text
+risk-engine-invalid-decision
+```
+
+策略可立即检查 Ticket：
+
+```python
+ticket = ctx.orders.place(intent)
+if not ticket.accepted:
+    reason = ticket.reject_reason
+```
+
+也可以随后查询：
+
+```python
+view = ctx.orders.get(ticket.client_order_id)
+```
+
+## 9. 风险的长期分层
+
+**状态：已设计**
+
+`ctx.orders.place()` 前的一次校验不够。长期风险系统分三层：
+
+| 层级 | 示例 |
+|---|---|
+| 前置风险 | 参数、过滤器、余额、杠杆、订单名义额、敞口 |
+| 盘中风险 | 组合回撤、保证金率、数据陈旧、连接状态、集中度 |
+| 灾难风险 | kill switch、账户异常、清算逼近、adapter 失联 |
+
+未来 `ctx.risk` 只提供只读状态和预检，不允许策略绕过风险：
+
+```python
+ctx.risk.snapshot()
+ctx.risk.preview(intent)
+ctx.risk.limits
+ctx.risk.is_trading_allowed
+ctx.risk.block_reasons
+```
+
+即使 `preview()` 通过，真正 `place()` 时仍必须重新校验，因为账户和价格可能
+已经变化。
+
+## 10. 订单修改
+
+**状态：规划中**
+
+目标 API：
+
+```python
+ctx.orders.modify(order_ref, patch)
+```
+
+adapter 可声明：
+
+- 原生改单；
+- cancel-replace；
+- 不支持。
+
+cancel-replace 必须产生新订单 ID 或明确的 replacement 关联，不能静默把两个
+venue 订单伪装成同一事实。
+
+## 11. `OrderRequest` 命名
+
+**状态：兼容别名当前可用，独立模型不应新增**
+
+当前 runtime 已定义：
+
+```python
+OrderRequest = OrderIntent
+```
+
+`OrderIntent` 仍是当前规范名称，`OrderRequest` 只是同一类型的兼容别名，不是
+字段或行为不同的第二套请求模型。长期如决定正式改名，应保留旧名称作为兼容
+别名并提供迁移期。
+
+不应同时维护两个字段不同、行为不同的请求类型。
+
+长期需要补充的维度：
+
+```python
+account_id
+market
+quote_quantity
+callback_rate
+good_till_time
+self_trade_prevention
+strategy_id
+structured_tags
+```
+
+字段加入前必须先定义跨市场语义和 capability，不直接复制某个交易所 payload。
+
+## 12. 策略使用模式
+
+防止重复挂单：
+
+```python
+if ctx.orders.open_order_count(ctx.symbol) > 0:
+    return
+```
+
+提交并追踪：
+
+```python
+ticket = ctx.orders.place(intent)
+if not ticket.accepted:
+    return
+
+view = ctx.orders.get(ticket.client_order_id)
+```
+
+平仓时读取当前数量：
+
+```python
+position = ctx.positions.get(ctx.symbol)
+if position is not None:
+    ctx.orders.place(OrderIntent(
+        symbol=ctx.symbol,
+        side="SELL" if position.qty > 0 else "BUY",
+        type="MARKET",
+        quantity=abs(position.qty),
+        close_position=True,
+    ))
+```
+
+不要提交固定数量的 `reduce_only` 单而不检查当前持仓和方向。
+
+## 13. 当前/目标对照
+
+| 能力 | 当前 | 长期 |
+|---|---|---|
+| Ticket | 可用 | 保留并事件化 |
+| 三层 ID | 可用 | 跨恢复稳定 |
+| OrderView | 可用 | 不可变、带版本 |
+| FillView | 回测可用 | 实时 user stream/reconcile |
+| MARKET/LIMIT | 可用 | adapter capability |
+| STOP/TP | bar matcher 可用 | 实时普通/Algo 归一 |
+| IOC/FOK | 回测可用 | venue 对齐 |
+| post-only | 回测可用 | venue 对齐 |
+| modify | 不支持 | capability + cancel-replace |
+| UNKNOWN | 状态和回测 reconcile 方法存在 | 实时自动 reconcile |
+| 风险前置 | 可用 | 前置/盘中/灾难三层 |
+| 订单事件回调 | 不支持 | `on_order` / `on_fill` |

@@ -1,0 +1,283 @@
+# 策略生命周期
+
+## 1. 当前原生生命周期
+
+**状态：有限可用**
+
+当前 `run_runtime_backtest()` 接受一个实现以下接口的策略对象：
+
+```python
+class Strategy:
+    def prepare(self, bars):
+        ...
+
+    def on_bar(self, ctx):
+        ...
+```
+
+执行顺序：
+
+```text
+strategy.prepare(all_bars)                  # 一次
+
+for each bar:
+    match_previous_orders()
+    apply_engine_time_exit()
+    advance_ctx_to_current_closed_bar()
+
+    if final_bar:
+        expire_open_orders()
+        force_close_position()
+    else:
+        strategy.on_bar(ctx)
+
+    mark_to_market()
+```
+
+### `prepare(bars)` 的边界
+
+`prepare()` 当前会收到完整回测 bar 数组，主要用于现有内置策略预计算指标。
+它不具备未来函数隔离能力，不应成为长期面向普通策略作者的稳定接口。
+
+允许的当前用法：
+
+```python
+def prepare(self, bars):
+    closes = [float(bar["close"]) for bar in bars]
+    self.sma = indicators.sma(closes, 20)
+
+def on_bar(self, ctx):
+    current_sma = self.sma[ctx.index]
+```
+
+危险用法：
+
+```python
+def prepare(self, bars):
+    self.future_close = bars[-1]["close"]
+```
+
+新策略优先在 `on_bar()` 中使用 `ctx.data.bars()` 和
+`ctx.data.indicator()`，避免依赖完整数据集。
+
+### `on_bar(ctx)`
+
+`on_bar()` 在当前已完成 bar 的决策点调用。策略可以：
+
+- 读取当前和历史 bar；
+- 读取账户、仓位、订单快照；
+- 提交或撤销订单；
+- 更新策略自身状态。
+
+策略不应：
+
+- 修改 Provider 返回的对象；
+- 直接修改账户或仓位；
+- 阻塞等待订单成交；
+- 访问网络或交易所 SDK；
+- 假设 `place()` 后仓位立即变化。
+
+## 2. 当前脚本 façade 生命周期
+
+**状态：有限可用**
+
+脚本文件必须定义：
+
+```python
+def initialize(context):
+    ...
+
+def handle_data(context, data):
+    ...
+```
+
+可选定义：
+
+```python
+def before_trading_start(context):
+    ...
+
+def after_trading_end(context):
+    ...
+```
+
+当前实际行为：
+
+| 回调 | 当前行为 |
+|---|---|
+| `initialize(context)` | 第一根可决策 bar 上执行一次，不是在 runner 构造阶段 |
+| `before_trading_start(context)` | 每个新的 UTC 日期第一次进入策略时执行 |
+| `run_daily(func, "every_bar")` | 每根可决策 bar 执行 |
+| `run_daily(func, other_time)` | 当前只在 UTC 日期变化时执行一次，尚未精确匹配时刻 |
+| `handle_data(context, data)` | 每根可决策 bar 执行 |
+| `after_trading_end(context)` | 当前 loader 会读取，但 runner 尚未分发，不应依赖 |
+| `run_weekly` / `run_monthly` | 当前明确抛出 `NotImplementedError` |
+
+当前每根 bar 的脚本调用顺序：
+
+```text
+bind native ctx
+initialize once
+before_trading_start on new UTC day
+scheduled callbacks
+handle_data
+```
+
+`data` 是单标的字典：
+
+```python
+bar = data["BTCUSDT"]
+bar.open
+bar.high
+bar.low
+bar.close
+bar.volume
+```
+
+`context.g` 是跨 bar 保存的可变对象。它只在当前进程和当前运行中存在，没有
+持久化或恢复保证。
+
+## 3. 长期稳定生命周期
+
+**状态：已设计**
+
+长期原生协议保留简单同步回调，同时把市场、订单、成交和时间事件分开：
+
+```python
+class Strategy:
+    def initialize(self, ctx):
+        ...
+
+    def before_session(self, ctx):
+        ...
+
+    def on_bar(self, ctx):
+        ...
+
+    def on_timer(self, ctx, event):
+        ...
+
+    def on_order(self, ctx, event):
+        ...
+
+    def on_fill(self, ctx, fill):
+        ...
+
+    def after_session(self, ctx):
+        ...
+
+    def shutdown(self, ctx, reason):
+        ...
+```
+
+只有 `on_bar()` 等策略订阅的事件回调是必需的；其他回调可选。
+
+### 为什么保留 `on_bar(ctx)` 单参数
+
+当前原生策略已经使用 `on_bar(ctx)`。长期设计不强制改成
+`on_bar(ctx, bar)`，避免制造第二次迁移。当前事件可以通过：
+
+```python
+ctx.data.current_bar()
+ctx.clock
+ctx.event          # 规划中
+```
+
+读取。专用事件回调如 `on_order(ctx, event)` 和 `on_fill(ctx, fill)` 则显式
+接收事件对象。
+
+## 4. 回调顺序设计
+
+单个市场事件的稳定顺序建议如下：
+
+```text
+1. ingest market/system event
+2. advance clock and data visibility
+3. match or reconcile existing orders
+4. apply fills to ledger
+5. publish order/fill/account/position events
+6. invoke on_order/on_fill callbacks
+7. invoke scheduled callbacks due at this time
+8. invoke on_bar/on_tick
+9. run post-decision risk checks
+10. append audit events and checkpoint when needed
+```
+
+关键规则：
+
+- 策略看到的账户和仓位必须已经包含本事件之前确认的成交。
+- `on_fill()` 被调用时，对应账户和仓位快照必须已更新。
+- 同一时间戳事件使用稳定的二级排序键，保证回放确定性。
+- 回调内新提交的订单不能倒流到早于当前可见时间的市场事件中成交。
+
+## 5. 会话在 24/7 市场中的含义
+
+加密市场没有股票式收盘，但仍需要逻辑 session：
+
+```text
+UTC 日界
+策略配置的统计日界
+资金费结算区间
+数据文件或回放分片
+交易所维护与恢复窗口
+用户定义的调度会话
+```
+
+因此 `before_session` / `after_session` 不等同于交易所开盘和收盘。稳定配置应
+明确：
+
+```python
+ctx.environment.session_timezone
+ctx.environment.session_boundary
+```
+
+默认建议使用 UTC 日界。
+
+## 6. 生命周期异常
+
+每个回调都应有明确失败策略：
+
+| 场景 | 建议行为 |
+|---|---|
+| `initialize` 抛异常 | 启动失败，不进入交易循环 |
+| 数据回调抛异常 | 记录策略错误，按运行配置停止或隔离 |
+| `on_order` 抛异常 | 不回滚已经发生的订单事件 |
+| `on_fill` 抛异常 | 不回滚成交和账务，停止策略并进入安全处置 |
+| `after_session` 抛异常 | 记录错误，不丢失此前事件 |
+| `shutdown` 超时 | 强制结束策略任务，运行时负责订单安全策略 |
+
+长期配置应允许：
+
+```text
+stop_strategy
+stop_run
+log_and_continue
+cancel_open_orders_then_stop
+reduce_positions_then_stop
+```
+
+其中自动减仓属于高风险动作，必须由明确配置启用，不能作为隐藏默认值。
+
+## 7. 原生与 façade 的映射
+
+| façade | 原生稳定契约 |
+|---|---|
+| `initialize(context)` | `Strategy.initialize(ctx)` |
+| `before_trading_start(context)` | `Strategy.before_session(ctx)` |
+| `handle_data(context, data)` | `Strategy.on_bar(ctx)` |
+| `after_trading_end(context)` | `Strategy.after_session(ctx)` |
+| `run_daily` | `ctx.scheduler.daily(...)` |
+| `context.g` | `ctx.state` |
+| `context.portfolio` | `ctx.portfolio` |
+| `log` | `ctx.log` |
+
+façade 可以保留聚宽式函数名，但调度、订单和数据可见性必须服从原生运行时。
+
+## 8. 迁移原则
+
+1. 当前 `prepare()` 暂时保留，标记为高级/兼容接口。
+2. 新增 `initialize(ctx)` 后，不要求现有策略立即改写。
+3. 当前 `on_bar(ctx)` 签名保持不变。
+4. 脚本 façade 继续支持 `initialize/handle_data`。
+5. 新事件回调以可选方法加入，不破坏旧策略。
+6. `after_trading_end` 在真正接入分发前一直标记为不可依赖。
