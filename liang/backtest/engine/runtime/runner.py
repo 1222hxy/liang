@@ -18,8 +18,11 @@ from ..broker import Broker
 from ..futures.position import FuturesAccount
 from ..futures.runner import FuturesEngineConfig, FuturesEngineResult, _finalize
 from .context import OrdersFacade, RuntimeContext
+from .latency import BarLatencyEngine
+from .matching import BarMatcher
 from .orders import BacktestOrderGateway
 from .providers import AccountProvider, DataProvider, PositionProvider
+from .risk import BacktestRiskEngine
 
 
 @dataclass
@@ -51,7 +54,15 @@ def run_runtime_backtest(bars: list[dict[str, Any]], strategy: Any, config: Futu
         max_position_fraction=config.max_position_fraction,
         max_total_exposure=config.max_total_exposure,
     )
-    gateway = BacktestOrderGateway(symbol, account, config.leverage, broker=broker)
+    matcher = BarMatcher(max_participation=config.max_participation)
+    latency = BarLatencyEngine(latency_bars=config.fill_latency_bars)
+    risk = BacktestRiskEngine(
+        max_leverage=config.risk_max_leverage,
+        max_open_orders=config.risk_max_open_orders,
+        max_order_notional=config.risk_max_order_notional,
+    )
+    gateway = BacktestOrderGateway(symbol, account, config.leverage, broker=broker,
+                                   matcher=matcher, latency=latency, risk=risk)
     data = DataProvider(bars, symbol, "usdm_futures")
     account_prov = AccountProvider(account, config.cost)
     pos_prov = PositionProvider(account, symbol)

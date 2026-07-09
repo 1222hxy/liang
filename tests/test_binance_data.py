@@ -3,7 +3,7 @@ import urllib.request
 
 import pytest
 
-from spot_mvp.backtest import binance_data
+from liang.backtest import binance_data
 
 
 def _http_error(code: int, headers: dict[str, str] | None = None) -> urllib.error.HTTPError:

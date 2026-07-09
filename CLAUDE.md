@@ -17,24 +17,24 @@
 
 ```
 Orchestration (Go)  ──启动/停止──▶  Backend (Python/FastAPI :8000)  ◀──HTTP+WS──▶  Frontend (Vue3/Vite :7584)
-  workbench-manager (Wails GUI)        spot_mvp/api.py                                frontend/src/App.vue
+  workbench-manager (Wails GUI)        liang/api.py                                frontend/src/App.vue
   workbenchctl (终端 TUI)              uvicorn                                        lightweight-charts 画图
   internal/manager/*                   ──httpx/websockets──▶ Binance（公共 + Demo）
 ```
 
 - 前端**只**调本地后端 `/api`、`/ws`，**绝不**直连 Binance。
-- Binance 公共 REST 只经 `spot_mvp/binance_gateway.py` 的 `BinancePublicRestGateway`；Demo 调用只经 `cli.py` 的 `build_client()`。
+- Binance 公共 REST 只经 `liang/binance_gateway.py` 的 `BinancePublicRestGateway`；Demo 调用只经 `cli.py` 的 `build_client()`。
 - 后端把 Binance 原始响应**规范化成稳定 DTO** 再返回前端。
 
 ## 目录地图
 
 | 路径 | 内容 |
 |---|---|
-| `spot_mvp/api.py` | FastAPI 后端主入口（行情/账户/订单/回测/WS 路由） |
-| `spot_mvp/binance_gateway.py` `futures_gateway.py` `cli.py` `network.py` | Binance 网关、CLI、网络层 |
-| `spot_mvp/backtest/` | 回测：`analysis.py` `binance_data.py` `fees.py` `filters.py` `hft_*.py` |
-| `spot_mvp/backtest/engine/` | 现货回测引擎：`runner` `broker` `portfolio` `metrics` `indicators` `strategy(_builtin)` |
-| `spot_mvp/backtest/engine/futures/` | 合约回测引擎（建设中：符号仓位/杠杆/保证金/mark price/强平/funding） |
+| `liang/api.py` | FastAPI 后端主入口（行情/账户/订单/回测/WS 路由） |
+| `liang/binance_gateway.py` `futures_gateway.py` `cli.py` `network.py` | Binance 网关、CLI、网络层 |
+| `liang/backtest/` | 回测：`analysis.py` `binance_data.py` `fees.py` `filters.py` `hft_*.py` |
+| `liang/backtest/engine/` | 现货回测引擎：`runner` `broker` `portfolio` `metrics` `indicators` `strategy(_builtin)` |
+| `liang/backtest/engine/futures/` | 合约回测引擎（建设中：符号仓位/杠杆/保证金/mark price/强平/funding） |
 | `frontend/src/` | Vue 3 前端：`App.vue`、`api.js`、`components/backtest/*`、`components/futures/*` |
 | `cmd/workbench-manager/` | Go Wails GUI 管理器（`app.go` `tray.go` `memory.go`） |
 | `cmd/workbenchctl/` | Go 终端 TUI 管理器 |
@@ -49,11 +49,11 @@ Orchestration (Go)  ──启动/停止──▶  Backend (Python/FastAPI :8000)
 
 ```bash
 # 后端
-.\.venv\Scripts\python.exe -m uvicorn spot_mvp.api:app --host 127.0.0.1 --port 8000
+.\.venv\Scripts\python.exe -m uvicorn liang.api:app --host 127.0.0.1 --port 8000
 # 前端
 cd frontend && npm install && npm run dev        # :7584
 # CLI
-.\.venv\Scripts\python.exe -m spot_mvp ping|ticker|account|balances|open-orders|test-order|place-order|backtest ...
+.\.venv\Scripts\python.exe -m liang ping|ticker|account|balances|open-orders|test-order|place-order|backtest ...
 # 测试
 .\.venv\Scripts\python.exe -m pytest
 # 装依赖（只改 requirements.txt / package.json / go.mod）

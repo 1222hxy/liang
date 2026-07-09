@@ -20,43 +20,73 @@ from binance_sdk_spot.rest_api.models import (
 from dotenv import load_dotenv
 from pydantic import BaseModel
 
+from .exchange.modes import TradingMode
+from .exchange.safety import LiveTradingSafety, reject_backtest_network_mode
 from .network import ensure_binance_no_proxy
 
 DEMO_REST_BASE_URL = "https://demo-api.binance.com"
+LIVE_REST_BASE_URL = "https://api.binance.com"
+SPOT_REST_BASE_URLS = {
+    TradingMode.DEMO.value: DEMO_REST_BASE_URL,
+    TradingMode.LIVE.value: LIVE_REST_BASE_URL,
+}
 API_KEY_ENV = "BINANCE_DEMO_API_KEY"
 API_SECRET_ENV = "BINANCE_DEMO_API_SECRET"
+LIVE_API_KEY_ENV = "BINANCE_LIVE_API_KEY"
+LIVE_API_SECRET_ENV = "BINANCE_LIVE_API_SECRET"
+SPOT_CREDENTIAL_ENVS = {
+    TradingMode.DEMO.value: (API_KEY_ENV, API_SECRET_ENV),
+    TradingMode.LIVE.value: (LIVE_API_KEY_ENV, LIVE_API_SECRET_ENV),
+}
 
 
 class ConfigError(RuntimeError):
     pass
 
 
-def build_client(require_credentials: bool) -> Spot:
+def build_client(
+    require_credentials: bool,
+    *,
+    environment: TradingMode | str | None = None,
+    safety: LiveTradingSafety | None = None,
+) -> Spot:
     load_dotenv()
     ensure_binance_no_proxy()
 
-    api_key = os.getenv(API_KEY_ENV)
-    api_secret = os.getenv(API_SECRET_ENV)
+    mode = TradingMode.parse(environment)
+    reject_backtest_network_mode(mode)
+    resolved_safety = safety if safety is not None else LiveTradingSafety.from_env()
+    resolved_safety.validate_mode(mode)
+    api_key_env, api_secret_env = SPOT_CREDENTIAL_ENVS[mode.value]
+    api_key = os.getenv(api_key_env)
+    api_secret = os.getenv(api_secret_env)
 
     if require_credentials and (not api_key or not api_secret):
         raise ConfigError(
-            f"Missing credentials. Set {API_KEY_ENV} and {API_SECRET_ENV} in .env "
+            f"Missing credentials. Set {api_key_env} and {api_secret_env} in .env "
             "or in your shell environment."
         )
 
     config = ConfigurationRestAPI(
         api_key=api_key,
         api_secret=api_secret,
-        base_path=DEMO_REST_BASE_URL,
+        base_path=SPOT_REST_BASE_URLS[mode.value],
         timeout=5000,
     )
     return Spot(config_rest_api=config)
 
 
-def response_payload(response: Any) -> dict[str, Any]:
+def response_payload(
+    response: Any,
+    *,
+    environment: TradingMode | str | None = None,
+) -> dict[str, Any]:
+    mode = TradingMode.parse(environment)
+    reject_backtest_network_mode(mode)
     data = response.data()
     return {
-        "baseUrl": DEMO_REST_BASE_URL,
+        "baseUrl": SPOT_REST_BASE_URLS[mode.value],
+        "mode": mode.value,
         "status": response.status,
         "data": to_jsonable(data),
         "rateLimits": to_jsonable(response.rate_limits),
@@ -111,6 +141,7 @@ def cmd_account(args: argparse.Namespace) -> None:
 
 
 def cmd_balances(args: argparse.Namespace) -> None:
+    mode = TradingMode.parse(None)
     client = build_client(require_credentials=True)
     account = client.rest_api.get_account(omit_zero_balances=args.nonzero_only).data()
     balances = to_jsonable(account).get("balances", [])
@@ -122,7 +153,8 @@ def cmd_balances(args: argparse.Namespace) -> None:
             if float(balance.get("free", 0)) != 0 or float(balance.get("locked", 0)) != 0
         ]
 
-    print_json({"baseUrl": DEMO_REST_BASE_URL, "balances": balances})
+    print_json({"baseUrl": SPOT_REST_BASE_URLS[mode.value], "mode": mode.value,
+                "balances": balances})
 
 
 def cmd_open_orders(args: argparse.Namespace) -> None:
@@ -159,10 +191,19 @@ def cmd_test_order(args: argparse.Namespace) -> None:
 def cmd_place_order(args: argparse.Namespace) -> None:
     if not args.yes:
         raise ConfigError(
-            "Refusing to place a demo order without --yes. Use test-order first, "
+            "Refusing to place an order without --yes. Use test-order first, "
             "then re-run with --yes when the payload is intentional."
         )
 
+    mode = TradingMode.parse(None)
+    notional = args.quote_order_qty
+    if notional is None and args.quantity is not None and args.price is not None:
+        notional = args.quantity * args.price
+    LiveTradingSafety.from_env().validate_write(
+        mode,
+        confirmation=args.live_confirmation,
+        order_notional=notional,
+    )
     client = build_client(require_credentials=True)
     order_type = NewOrderTypeEnum(args.type)
     side = NewOrderSideEnum(args.side)
@@ -325,7 +366,7 @@ def add_order_args(parser: argparse.ArgumentParser) -> None:
         "--type",
         choices=["MARKET", "LIMIT", "LIMIT_MAKER"],
         default="MARKET",
-        help="Order type supported by this MVP",
+        help="Supported order type",
     )
     parser.add_argument("--quantity", type=float, help="Base asset quantity")
     parser.add_argument("--quote-order-qty", type=float, help="Quote asset amount")
@@ -346,8 +387,8 @@ def set_handler(
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="python -m spot_mvp",
-        description="Binance Spot MVP wired to https://demo-api.binance.com.",
+        prog="python -m liang",
+        description="Liang trading workbench CLI (demo trading by default).",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -377,13 +418,17 @@ def build_parser() -> argparse.ArgumentParser:
     set_handler(test_order, cmd_test_order)
 
     place_order = subparsers.add_parser(
-        "place-order", help="Place an order on demo-api.binance.com"
+        "place-order", help="Place an order in the configured trading mode"
     )
     add_order_args(place_order)
     place_order.add_argument(
         "--yes",
         action="store_true",
-        help="Required to actually submit the demo order",
+        help="Required to submit the order",
+    )
+    place_order.add_argument(
+        "--live-confirmation",
+        help="Required confirmation phrase when LIANG_TRADING_MODE=live",
     )
     set_handler(place_order, cmd_place_order)
 

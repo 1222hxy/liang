@@ -66,10 +66,12 @@ class LiveOrderGateway:
     """Order submission + local lifecycle tracking against a venue adapter."""
 
     def __init__(self, adapter: Any, symbol: str, *, dry_run: bool = True,
+                 live_confirmation: str | None = None,
                  fee_maker: float = 0.0002, fee_taker: float = 0.0004) -> None:
         self._adapter = adapter
         self._symbol = symbol
         self._dry_run = dry_run
+        self._live_confirmation = live_confirmation
         self._fee_maker = fee_maker
         self._fee_taker = fee_taker
         self._eids = OrderIdGenerator("eng")
@@ -84,7 +86,13 @@ class LiveOrderGateway:
     def next_client_order_id(self) -> str:
         return self._cids.next()
 
-    def place(self, intent: OrderIntent, *, now: int) -> OrderTicket:
+    def place(
+        self,
+        intent: OrderIntent,
+        *,
+        now: int,
+        reference_price: float | None = None,
+    ) -> OrderTicket:
         cid = intent.client_order_id or self.next_client_order_id()
         eid = self._eids.next()
         try:
@@ -99,7 +107,14 @@ class LiveOrderGateway:
 
         # Real (demo) submission.
         try:
-            response = self._adapter.place_order(payload)
+            if self._live_confirmation is None:
+                response = self._adapter.place_order(payload)
+            else:
+                response = self._adapter.place_order(
+                    payload,
+                    live_confirmation=self._live_confirmation,
+                    reference_price=reference_price,
+                )
             venue_id = _extract_order_id(response)
             view = self._record(cid, eid, intent, OrderStatus.ACCEPTED, now, venue_order_id=venue_id)
             self.submitted.append({"clientOrderId": cid, "venueOrderId": venue_id, "payload": payload})
@@ -114,7 +129,13 @@ class LiveOrderGateway:
             return False
         if not self._dry_run and view.venue_order_id is not None:
             try:
-                self._adapter.cancel_order(symbol=view.symbol, order_id=int(view.venue_order_id))
+                kwargs = {
+                    "symbol": view.symbol,
+                    "order_id": int(view.venue_order_id),
+                }
+                if self._live_confirmation is not None:
+                    kwargs["live_confirmation"] = self._live_confirmation
+                self._adapter.cancel_order(**kwargs)
             except Exception:  # noqa: BLE001
                 return False
         view.status = OrderStatus.CANCELED

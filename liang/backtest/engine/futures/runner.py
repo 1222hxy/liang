@@ -43,6 +43,11 @@ class FuturesEngineConfig:
     max_position_fraction: float = 1.0
     max_total_exposure: float = 1.0
     max_hold_bars: int | None = None
+    fill_latency_bars: int = 0              # bar-counted execution delay (runtime engine)
+    max_participation: float = 1.0          # per-bar fill cap as fraction of bar volume
+    risk_max_leverage: float = 125.0
+    risk_max_open_orders: int | None = None
+    risk_max_order_notional: float | None = None
 
 
 @dataclass

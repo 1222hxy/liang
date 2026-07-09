@@ -7,7 +7,7 @@ import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
-from spot_mvp.api import (
+from liang.api import (
     BACKTEST_TASKS,
     FuturesOrderRequest,
     _futures_order_payload,
@@ -27,13 +27,13 @@ from spot_mvp.api import (
     normalize_trade_event,
     normalize_trade_history_item,
 )
-from spot_mvp.futures_adapter import (
+from liang.futures_adapter import (
     normalize_futures_funding_rate,
     normalize_futures_income,
     normalize_futures_leverage_bracket,
     normalize_futures_trade,
 )
-from spot_mvp.network import ensure_binance_no_proxy
+from liang.network import ensure_binance_no_proxy
 
 
 def test_health_reports_demo_environment():
@@ -122,9 +122,9 @@ def test_backtest_analysis_generate_and_export(monkeypatch):
     data_root = root / "data"
     analysis_root.mkdir(parents=True, exist_ok=True)
     data_root.mkdir(parents=True, exist_ok=True)
-    monkeypatch.setattr("spot_mvp.api.REPORTS_ROOT", reports_root)
-    monkeypatch.setattr("spot_mvp.api.ANALYSIS_REPORTS_ROOT", analysis_root)
-    monkeypatch.setattr("spot_mvp.api.DATA_ROOT", data_root)
+    monkeypatch.setattr("liang.api.REPORTS_ROOT", reports_root)
+    monkeypatch.setattr("liang.api.ANALYSIS_REPORTS_ROOT", analysis_root)
+    monkeypatch.setattr("liang.api.DATA_ROOT", data_root)
     client = TestClient(app)
 
     response = client.post(
@@ -181,9 +181,9 @@ def test_create_backtest_task_status_stream_and_result(monkeypatch):
     analysis_root.mkdir(parents=True, exist_ok=True)
     data_root.mkdir(parents=True, exist_ok=True)
     BACKTEST_TASKS.clear()
-    monkeypatch.setattr("spot_mvp.api.REPORTS_ROOT", reports_root)
-    monkeypatch.setattr("spot_mvp.api.ANALYSIS_REPORTS_ROOT", analysis_root)
-    monkeypatch.setattr("spot_mvp.api.DATA_ROOT", data_root)
+    monkeypatch.setattr("liang.api.REPORTS_ROOT", reports_root)
+    monkeypatch.setattr("liang.api.ANALYSIS_REPORTS_ROOT", analysis_root)
+    monkeypatch.setattr("liang.api.DATA_ROOT", data_root)
 
     with TestClient(app) as client:
         response = client.post(
@@ -236,9 +236,9 @@ def test_create_backtest_validation_task_status_stream_and_result(monkeypatch):
     analysis_root.mkdir(parents=True, exist_ok=True)
     data_root.mkdir(parents=True, exist_ok=True)
     BACKTEST_TASKS.clear()
-    monkeypatch.setattr("spot_mvp.api.REPORTS_ROOT", reports_root)
-    monkeypatch.setattr("spot_mvp.api.ANALYSIS_REPORTS_ROOT", analysis_root)
-    monkeypatch.setattr("spot_mvp.api.DATA_ROOT", data_root)
+    monkeypatch.setattr("liang.api.REPORTS_ROOT", reports_root)
+    monkeypatch.setattr("liang.api.ANALYSIS_REPORTS_ROOT", analysis_root)
+    monkeypatch.setattr("liang.api.DATA_ROOT", data_root)
 
     with TestClient(app) as client:
         response = client.post(
@@ -321,9 +321,9 @@ def test_concurrent_identical_backtests_do_not_collide_on_report_file(monkeypatc
     analysis_root.mkdir(parents=True, exist_ok=True)
     data_root.mkdir(parents=True, exist_ok=True)
     BACKTEST_TASKS.clear()
-    monkeypatch.setattr("spot_mvp.api.REPORTS_ROOT", reports_root)
-    monkeypatch.setattr("spot_mvp.api.ANALYSIS_REPORTS_ROOT", analysis_root)
-    monkeypatch.setattr("spot_mvp.api.DATA_ROOT", data_root)
+    monkeypatch.setattr("liang.api.REPORTS_ROOT", reports_root)
+    monkeypatch.setattr("liang.api.ANALYSIS_REPORTS_ROOT", analysis_root)
+    monkeypatch.setattr("liang.api.DATA_ROOT", data_root)
 
     payload = {
         "name": "identical params backtest",
@@ -365,14 +365,14 @@ def test_backtest_task_uncaught_exception_marks_failed_instead_of_hanging(monkey
     analysis_root.mkdir(parents=True, exist_ok=True)
     data_root.mkdir(parents=True, exist_ok=True)
     BACKTEST_TASKS.clear()
-    monkeypatch.setattr("spot_mvp.api.REPORTS_ROOT", reports_root)
-    monkeypatch.setattr("spot_mvp.api.ANALYSIS_REPORTS_ROOT", analysis_root)
-    monkeypatch.setattr("spot_mvp.api.DATA_ROOT", data_root)
+    monkeypatch.setattr("liang.api.REPORTS_ROOT", reports_root)
+    monkeypatch.setattr("liang.api.ANALYSIS_REPORTS_ROOT", analysis_root)
+    monkeypatch.setattr("liang.api.DATA_ROOT", data_root)
 
     def broken_generate_analysis_bundle(*args, **kwargs):
         raise KeyError("simulated unexpected failure not in the old narrow except tuple")
 
-    monkeypatch.setattr("spot_mvp.backtest.analysis.generate_analysis_bundle", broken_generate_analysis_bundle)
+    monkeypatch.setattr("liang.backtest.analysis.generate_analysis_bundle", broken_generate_analysis_bundle)
 
     with TestClient(app) as client:
         response = client.post(
@@ -411,15 +411,15 @@ def test_cancel_backtest_task_transitions_to_cancelled(monkeypatch):
     analysis_root.mkdir(parents=True, exist_ok=True)
     data_root.mkdir(parents=True, exist_ok=True)
     BACKTEST_TASKS.clear()
-    monkeypatch.setattr("spot_mvp.api.REPORTS_ROOT", reports_root)
-    monkeypatch.setattr("spot_mvp.api.ANALYSIS_REPORTS_ROOT", analysis_root)
-    monkeypatch.setattr("spot_mvp.api.DATA_ROOT", data_root)
+    monkeypatch.setattr("liang.api.REPORTS_ROOT", reports_root)
+    monkeypatch.setattr("liang.api.ANALYSIS_REPORTS_ROOT", analysis_root)
+    monkeypatch.setattr("liang.api.DATA_ROOT", data_root)
 
     def slow_generate_analysis_bundle(*args, **kwargs):
         time.sleep(2)
         raise AssertionError("generate_analysis_bundle should have been cancelled before completing")
 
-    monkeypatch.setattr("spot_mvp.backtest.analysis.generate_analysis_bundle", slow_generate_analysis_bundle)
+    monkeypatch.setattr("liang.backtest.analysis.generate_analysis_bundle", slow_generate_analysis_bundle)
 
     with TestClient(app) as client:
         response = client.post(
@@ -462,9 +462,9 @@ def test_delete_backtest_analysis_run(monkeypatch):
     data_root = root / "data"
     analysis_root.mkdir(parents=True, exist_ok=True)
     data_root.mkdir(parents=True, exist_ok=True)
-    monkeypatch.setattr("spot_mvp.api.REPORTS_ROOT", reports_root)
-    monkeypatch.setattr("spot_mvp.api.ANALYSIS_REPORTS_ROOT", analysis_root)
-    monkeypatch.setattr("spot_mvp.api.DATA_ROOT", data_root)
+    monkeypatch.setattr("liang.api.REPORTS_ROOT", reports_root)
+    monkeypatch.setattr("liang.api.ANALYSIS_REPORTS_ROOT", analysis_root)
+    monkeypatch.setattr("liang.api.DATA_ROOT", data_root)
     client = TestClient(app)
 
     create_response = client.post(
@@ -489,8 +489,8 @@ def test_delete_backtest_analysis_run_rejects_escape(monkeypatch):
     sibling_root.mkdir(parents=True, exist_ok=True)
     escape = sibling_root / "escape.json"
     escape.write_text("{}", encoding="utf-8")
-    monkeypatch.setattr("spot_mvp.api.REPORTS_ROOT", reports_root)
-    monkeypatch.setattr("spot_mvp.api.ANALYSIS_REPORTS_ROOT", analysis_root)
+    monkeypatch.setattr("liang.api.REPORTS_ROOT", reports_root)
+    monkeypatch.setattr("liang.api.ANALYSIS_REPORTS_ROOT", analysis_root)
     client = TestClient(app)
 
     response = client.delete(
@@ -506,7 +506,7 @@ def test_backtest_analysis_prepare_data(monkeypatch):
     root = Path(".tmp/test-api-backtest-prepare").resolve()
     data_root = root / "data"
     data_root.mkdir(parents=True, exist_ok=True)
-    monkeypatch.setattr("spot_mvp.api.DATA_ROOT", data_root)
+    monkeypatch.setattr("liang.api.DATA_ROOT", data_root)
 
     def fake_download_public_zip(dataset, symbol, day, output_dir, interval=None):
         assert dataset == "klines"
@@ -524,7 +524,7 @@ def test_backtest_analysis_prepare_data(monkeypatch):
             )
         return path
 
-    monkeypatch.setattr("spot_mvp.backtest.analysis.download_public_zip", fake_download_public_zip)
+    monkeypatch.setattr("liang.backtest.analysis.download_public_zip", fake_download_public_zip)
     client = TestClient(app)
 
     response = client.post(
@@ -561,7 +561,7 @@ def test_backtest_analysis_upload_csv_dataset(monkeypatch):
     root = Path(".tmp/test-api-backtest-csv-upload").resolve()
     data_root = root / "data"
     data_root.mkdir(parents=True, exist_ok=True)
-    monkeypatch.setattr("spot_mvp.api.DATA_ROOT", data_root)
+    monkeypatch.setattr("liang.api.DATA_ROOT", data_root)
     client = TestClient(app)
 
     response = client.post(
@@ -602,7 +602,7 @@ def test_backtest_analysis_upload_csv_rejects_missing_fields(monkeypatch):
     root = Path(".tmp/test-api-backtest-csv-upload-invalid").resolve()
     data_root = root / "data"
     data_root.mkdir(parents=True, exist_ok=True)
-    monkeypatch.setattr("spot_mvp.api.DATA_ROOT", data_root)
+    monkeypatch.setattr("liang.api.DATA_ROOT", data_root)
     client = TestClient(app)
 
     response = client.post(
@@ -629,9 +629,9 @@ def test_backtest_analysis_run_hft(monkeypatch):
     analysis_root.mkdir(parents=True, exist_ok=True)
     hft_root.mkdir(parents=True, exist_ok=True)
     (hft_root / source.name).write_bytes(source.read_bytes())
-    monkeypatch.setattr("spot_mvp.api.REPORTS_ROOT", reports_root)
-    monkeypatch.setattr("spot_mvp.api.ANALYSIS_REPORTS_ROOT", analysis_root)
-    monkeypatch.setattr("spot_mvp.api.DATA_ROOT", data_root)
+    monkeypatch.setattr("liang.api.REPORTS_ROOT", reports_root)
+    monkeypatch.setattr("liang.api.ANALYSIS_REPORTS_ROOT", analysis_root)
+    monkeypatch.setattr("liang.api.DATA_ROOT", data_root)
     client = TestClient(app)
 
     response = client.post(
@@ -667,8 +667,8 @@ def test_backtest_analysis_report_rejects_sibling_prefix_escape(monkeypatch):
     sibling_root.mkdir(parents=True, exist_ok=True)
     escape = sibling_root / "escape.json"
     escape.write_text("{}", encoding="utf-8")
-    monkeypatch.setattr("spot_mvp.api.REPORTS_ROOT", reports_root)
-    monkeypatch.setattr("spot_mvp.api.ANALYSIS_REPORTS_ROOT", analysis_root)
+    monkeypatch.setattr("liang.api.REPORTS_ROOT", reports_root)
+    monkeypatch.setattr("liang.api.ANALYSIS_REPORTS_ROOT", analysis_root)
     client = TestClient(app)
 
     response = client.get(
@@ -689,9 +689,9 @@ def test_backtest_hft_data_rejects_sibling_prefix_escape(monkeypatch):
     sibling_root.mkdir(parents=True, exist_ok=True)
     escape = sibling_root / "escape.npz"
     escape.write_bytes(b"not a real npz")
-    monkeypatch.setattr("spot_mvp.api.REPORTS_ROOT", reports_root)
-    monkeypatch.setattr("spot_mvp.api.ANALYSIS_REPORTS_ROOT", analysis_root)
-    monkeypatch.setattr("spot_mvp.api.DATA_ROOT", data_root)
+    monkeypatch.setattr("liang.api.REPORTS_ROOT", reports_root)
+    monkeypatch.setattr("liang.api.ANALYSIS_REPORTS_ROOT", analysis_root)
+    monkeypatch.setattr("liang.api.DATA_ROOT", data_root)
     client = TestClient(app)
 
     response = client.post(
@@ -706,7 +706,7 @@ def test_fund_pool_saves_local_items(monkeypatch):
     data_root = Path(".tmp/test-api-fund-pool").resolve()
     data_root.mkdir(parents=True, exist_ok=True)
     (data_root / "fund_pool.json").unlink(missing_ok=True)
-    monkeypatch.setattr("spot_mvp.api.DATA_ROOT", data_root)
+    monkeypatch.setattr("liang.api.DATA_ROOT", data_root)
     client = TestClient(app)
 
     response = client.put(
@@ -744,7 +744,7 @@ def test_fund_pool_rejects_negative_amount(monkeypatch):
     data_root = Path(".tmp/test-api-fund-pool").resolve()
     data_root.mkdir(parents=True, exist_ok=True)
     (data_root / "fund_pool.json").unlink(missing_ok=True)
-    monkeypatch.setattr("spot_mvp.api.DATA_ROOT", data_root)
+    monkeypatch.setattr("liang.api.DATA_ROOT", data_root)
     client = TestClient(app)
 
     response = client.put(
@@ -769,7 +769,7 @@ def test_fund_pool_allows_short_asset_codes(monkeypatch):
     data_root = Path(".tmp/test-api-fund-pool").resolve()
     data_root.mkdir(parents=True, exist_ok=True)
     (data_root / "fund_pool.json").unlink(missing_ok=True)
-    monkeypatch.setattr("spot_mvp.api.DATA_ROOT", data_root)
+    monkeypatch.setattr("liang.api.DATA_ROOT", data_root)
     client = TestClient(app)
 
     response = client.put(
@@ -813,7 +813,7 @@ def test_market_klines_returns_normalized_rows(monkeypatch):
             ]
         ]
 
-    monkeypatch.setattr("spot_mvp.api.fetch_public_klines", fake_fetch_public_klines)
+    monkeypatch.setattr("liang.api.fetch_public_klines", fake_fetch_public_klines)
     client = TestClient(app)
 
     response = client.get(
@@ -868,7 +868,7 @@ def test_market_symbol_info_returns_trading_rules(monkeypatch):
             "notional": {"minNotional": 5.0},
         }
 
-    monkeypatch.setattr("spot_mvp.api.fetch_public_symbol_info", fake_fetch_public_symbol_info)
+    monkeypatch.setattr("liang.api.fetch_public_symbol_info", fake_fetch_public_symbol_info)
     client = TestClient(app)
 
     response = client.get("/api/market/symbol-info", params={"symbol": "btcusdt"})
@@ -891,7 +891,7 @@ def test_market_depth_snapshot_returns_real_book_shape(monkeypatch):
             "asks": [["100.10", "0.25"]],
         }
 
-    monkeypatch.setattr("spot_mvp.api.fetch_public_depth", fake_fetch_public_depth)
+    monkeypatch.setattr("liang.api.fetch_public_depth", fake_fetch_public_depth)
     client = TestClient(app)
 
     response = client.get("/api/market/depth", params={"symbol": "btcusdt", "limit": 100})
@@ -907,7 +907,7 @@ def test_market_recent_trades_returns_normalized_public_trades(monkeypatch):
         assert limit == 2
         return [{"a": 10, "p": "100.00", "q": "0.25", "T": 1700000000000, "m": True}]
 
-    monkeypatch.setattr("spot_mvp.api.fetch_public_recent_trades", fake_fetch_public_recent_trades)
+    monkeypatch.setattr("liang.api.fetch_public_recent_trades", fake_fetch_public_recent_trades)
     client = TestClient(app)
 
     response = client.get("/api/market/recent-trades", params={"symbol": "btcusdt", "limit": 2})
@@ -940,7 +940,7 @@ def test_market_symbols_returns_filtered_pairs(monkeypatch):
             }
         ]
 
-    monkeypatch.setattr("spot_mvp.api.fetch_public_symbols", fake_fetch_public_symbols)
+    monkeypatch.setattr("liang.api.fetch_public_symbols", fake_fetch_public_symbols)
     client = TestClient(app)
 
     response = client.get(

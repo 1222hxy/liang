@@ -9,12 +9,15 @@
 > 本节是本 track 的进度真相。新会话读它即知做到哪。
 
 - ✅ **阶段 0（类型）+ 阶段 1（Backtest Provider）+ 阶段 2（订单状态机）已合流完成**，落在合约 K 线引擎之上。
-- 新增包 `spot_mvp/backtest/engine/runtime/`：`types.py`（OrderIntent/OrderView/OrderEvent/OrderStatus 含 UNKNOWN/AccountView/PositionView）、`providers.py`（DataProvider/AccountProvider/PositionProvider 只读封装现有 `FuturesAccount`+indicators）、`orders.py`（`BacktestOrderGateway` place/cancel/cancel_all/open_orders/open_order_count/get + 每 bar 撮合 + 完整生命周期状态机）、`context.py`（`RuntimeContext` + `OrdersFacade`）、`runner.py`（`run_runtime_backtest`，复用 broker/account/metrics/`_finalize`）、`strategies_runtime.py`（示例 `runtime-ema-cross`）。
-- **命令式路径**：策略实现 `on_bar(ctx)`，通过 `ctx.orders.place(OrderIntent)` 主动下市价/限价单；MARKET 次开盘成交、LIMIT 转 WORKING 后 intrabar 穿越成交；`UNKNOWN` 状态经 `mark_unknown`/`reconcile` 定死（回测不自然触发，为 demo adapter 预留）。
+- ✅ **撮合引擎已拆分**：`matching.py`（`MatchingStrategy` / `BarMatcher`）、`latency.py`（`LatencyEngine` / `BarLatencyEngine`）、`guardrails.py`（插件边界安全校验）、`execution.py`（账户执行路由）已从 `orders.py` 解耦；详见 `docs/runtime-matching-engine.md`。
+- 新增包 `liang/backtest/engine/runtime/`：`types.py`（OrderIntent/OrderView/OrderEvent/OrderStatus 含 UNKNOWN/AccountView/PositionView）、`providers.py`（DataProvider/AccountProvider/PositionProvider 只读封装现有 `FuturesAccount`+indicators）、`orders.py`（`BacktestOrderGateway` place/cancel/cancel_all/open_orders/open_order_count/get + 生命周期状态机 + 调用 matcher/latency/execution）、`matching.py`（条件单、部分成交、参与率限制）、`latency.py`（bar 级延迟策略）、`guardrails.py`（坏插件隔离）、`execution.py`（open/add/reduce/close/flip 账户落账、FillView、report order record、marker）、`context.py`（`RuntimeContext` + `OrdersFacade`）、`runner.py`（`run_runtime_backtest`，复用 broker/account/metrics/`_finalize`）、`strategies_runtime.py`（示例 `runtime-ema-cross`）。
+- **命令式路径**：策略实现 `on_bar(ctx)`，通过 `ctx.orders.place(OrderIntent)` 主动下单；MARKET、LIMIT、STOP_MARKET、TAKE_PROFIT_MARKET、STOP、TAKE_PROFIT 已进入 bar matcher；LIMIT/条件限价支持 WORKING 和 PARTIALLY_FILLED；`UNKNOWN` 状态经 `mark_unknown`/`reconcile` 定死（回测不自然触发，为 demo adapter 预留）。
 - **接入**：`analysis.simulate_strategy` 加 `interface=="runtime"` 分支 → `_simulate_runtime_strategy`；报告 `meta.engine="futures-runtime-engine"` + 新增 `orderLifecycle` 审计流；preset `runtime-ema-cross`。
-- **零回归**：现货 `engine/runner.py`、声明式合约 `engine/futures/runner.py`、`FuturesAccount` 账务一行未动；全量 `pytest` 112 项绿。
-- **本版最小档局限（字段已留、后续补）**：单仓单活动订单；反手需先平后开；部分成交为保留态；风控前置（阶段3）、funding/强平（doc 07 §2/§3）、demo adapter（阶段7）、Decimal 迁移、现货 synthetic_spot 仓位均未做。
-- **下一步候选**：阶段 3 风控前置（intent 先过风控）或与 doc 07 的 funding/强平在 runtime runner 保留步骤接入。
+- **零回归**：现货 `engine/runner.py`、声明式合约 `engine/futures/runner.py` 仍保留；当前全量测试应以本仓库最新 `pytest -q` 为准。
+- ✅ **阶段 3 风控前置已完成**：`RiskEngine` 在 latency/matcher 前执行，支持 intent、杠杆、挂单数和订单名义额限制；异常按拒单处理。
+- ✅ **环境适配边界已完成首轮**：`ExchangeAdapterRegistry` 按 venue/market/mode 解析 Spot 与 USD-M Futures adapter；`TradingMode` 支持 backtest/demo/live，默认 demo，live 使用独立凭证和双层确认安全门。
+- **当前局限（字段已留、后续补）**：仍是单账户/单 symbol runtime；统一 EventLog、funding/强平（doc 07 §2/§3）、user-stream reconcile、Decimal 迁移、现货 synthetic_spot 仓位仍待完成。
+- **下一步候选**：优先做 EventLog 并行输出和订单状态 reconcile。
 
 ## 1. 核心判断
 
@@ -25,7 +28,11 @@
 - 订单、账户、仓位、行情、风控、审计都进入统一事件模型。
 - Binance Spot / USD-M Futures 的差异留在 adapter 层，不泄漏给策略。
 
-当前项目是 Python/FastAPI/Vue 工作台，且范围限定为模拟交易、Binance demo/testnet 和本地回测。因此落地时应优先保留 Python 栈，不急于按报告建议切到 TypeScript 核心运行时。报告里的 TypeScript 类型可以转译为 Python `dataclass` / `Protocol` / `TypedDict`。
+当前项目是 Python/FastAPI/Vue 工作台，默认运行在本地回测或模拟交易。
+live 是明确的最终目标，但必须通过显式模式、确认短语、安全限额和独立凭证
+启用。落地时继续保留 Python 栈，不急于按报告建议切到 TypeScript 核心
+运行时。报告里的 TypeScript 类型可以转译为 Python `dataclass` /
+`Protocol` / `TypedDict`。
 
 ## 2. Agent 工作约束
 
@@ -37,9 +44,9 @@
 2. 再按任务只读必要文件。
 3. 除非任务明确要求全局审计，不要运行全仓库 `rg`。
 4. 搜索时限定路径，例如：
-   - `spot_mvp/backtest/engine`
-   - `spot_mvp/backtest/analysis.py`
-   - `spot_mvp/api.py`
+   - `liang/backtest/engine`
+   - `liang/backtest/analysis.py`
+   - `liang/api.py`
    - `tests/test_futures_engine.py`
    - `docs/deep-research-report-策略.md`
 5. 不要读取 `.tmp`、`.venv`、`__pycache__`、`dist`、日志、缓存目录。
@@ -49,10 +56,10 @@
 
 | 任务 | 只读文件 |
 |---|---|
-| 设计策略 SDK | 本文件、`docs/deep-research-report-策略.md`、`spot_mvp/backtest/engine/strategy.py` |
-| 改合约回测 | 本文件、`spot_mvp/backtest/engine/futures/*`、`tests/test_futures_engine.py` |
-| 接报告输出 | 本文件、`spot_mvp/backtest/analysis.py`、相关测试 |
-| 接 API/UI | 本文件、`spot_mvp/api.py`、目标 Vue 组件 |
+| 设计策略 SDK | 本文件、`docs/deep-research-report-策略.md`、`liang/backtest/engine/strategy.py` |
+| 改合约回测 | 本文件、`liang/backtest/engine/futures/*`、`tests/test_futures_engine.py` |
+| 接报告输出 | 本文件、`liang/backtest/analysis.py`、相关测试 |
+| 接 API/UI | 本文件、`liang/api.py`、目标 Vue 组件 |
 | 写测试 | 本文件、目标模块、对应测试文件 |
 
 ## 3. 总体架构
@@ -79,10 +86,11 @@
 
 4. 环境适配层
    - Backtest adapter
-   - Binance Spot demo/testnet adapter
-   - Binance USD-M futures demo/testnet adapter
+   - 可注册的 Spot adapter
+   - 可注册的 USD-M futures adapter
+   - backtest/demo/live 模式门控
 
-第一阶段只做 Backtest adapter，不接真实下单路径。
+网络交易路径始终经过 adapter 注册表；默认 demo，live 不会被上层隐式启用。
 
 ## 4. 统一上下文契约
 
@@ -379,22 +387,26 @@ updated_at
 - 展示资金费、强平、杠杆、保证金占用。
 - 全量测试保持绿色。
 
-### 阶段 7：Binance Demo/Testnet Adapter
+### 阶段 7：Exchange Adapter 与运行模式
 
-目标：在回测接口稳定后再接模拟环境。
+目标：让回测、模拟和未来实盘共享上层契约，同时隔离交易所细节。
 
 交付：
 
-- Spot demo/testnet adapter。
-- USD-M futures demo/testnet adapter。
+- `ExchangeAdapterRegistry` 与 venue/market 工厂注册。
+- Spot 与 USD-M futures adapter。
+- `TradingMode` 的 backtest/demo/live 切换。
+- live 构造门控、每次写操作确认、名义额与杠杆限制、独立 live 凭证。
 - user data stream normalization。
 - REST reconciliation。
 - listenKey / 24h websocket lifecycle。
 
 重要规则：
 
-- 本项目仍禁止主网真实账户。
-- 签名订单只允许 demo/testnet。
+- demo 是默认模式。
+- live 必须显式启用，且不能由 `confirm=true` 单独解锁。
+- backtest 模式禁止创建网络 adapter。
+- 上层不得硬编码 Binance 或 demo。
 - Futures 条件单 adapter 必须隐藏普通订单和 algoOrder 差异。
 
 验收：
@@ -408,7 +420,7 @@ updated_at
 建议新增或演进以下模块：
 
 ```text
-spot_mvp/backtest/engine/runtime/
+liang/backtest/engine/runtime/
   context.py
   types.py
   providers.py
@@ -416,14 +428,20 @@ spot_mvp/backtest/engine/runtime/
   events.py
   risk.py
 
-spot_mvp/backtest/engine/futures/
+liang/backtest/engine/futures/
   margin.py
   funding.py
   liquidation.py
 
-spot_mvp/adapters/
-  binance_spot_demo.py
-  binance_futures_demo.py
+liang/exchange/
+  modes.py
+  safety.py
+  registry.py
+  bootstrap.py
+
+liang/
+  spot_adapter.py
+  futures_adapter.py
 ```
 
 如果当前仓库已有同名或相近模块，优先复用，不要重复造第二套。
@@ -462,9 +480,9 @@ spot_mvp/adapters/
    - Futures 报告有 futures 字段。
    - 旧 UI 字段保持兼容。
 
-## 8. 第一版最小可交付
+## 8. 核心交付基线
 
-建议第一版只做：
+已建立并持续演进的核心基线：
 
 1. Python 版统一 `StrategyContext`。
 2. `ctx.data/account/positions/orders` 四个 provider。
@@ -477,11 +495,11 @@ spot_mvp/adapters/
    - 发出 long/short/flat intent。
 6. 对应单测。
 
-暂不做：
+后续增量：
 
 - WebSocket 实时运行。
-- 真实 Binance demo 下单。
-- 多交易所。
+- user-stream 订单状态 reconcile。
+- 其他交易所 adapter。
 - UI 大改。
 - TypeScript 重写。
 
@@ -509,7 +527,7 @@ spot_mvp/adapters/
 - 不要把回测写成只支持 K 线的死接口。
 - 不要扩大 float 财务计算，逐步迁移 `Decimal`。
 - 不要在 adapter 外暴露 Binance 原始事件名。
-- 不要为了第一版完整而牺牲最小闭环。
+- 不要为了表面完整而牺牲可验证的端到端闭环。
 
 ## 11. 给后续 Agent 的提醒
 

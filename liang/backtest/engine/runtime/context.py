@@ -31,7 +31,11 @@ class OrdersFacade:
 
     def place(self, intent: OrderIntent | dict[str, Any]) -> OrderTicket:
         """Submit an order; returns a tracking ``OrderTicket`` (final state via ``get``)."""
-        return self._gateway.place(_coerce_intent(intent), now=self._now)
+        return self._gateway.place(
+            _coerce_intent(intent),
+            now=self._now,
+            reference_price=self._last_close,
+        )
 
     def cancel(self, client_order_id: str) -> bool:
         return self._gateway.cancel(client_order_id, now=self._now)

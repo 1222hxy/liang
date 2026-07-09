@@ -3,8 +3,8 @@ from __future__ import annotations
 from copy import deepcopy
 import json
 
-from spot_mvp.backtest.analysis import STRATEGY_PRESETS, build_mock_price_bars, build_validation_report
-from spot_mvp.backtest.validation.runner import axes_to_param_grid, infer_param_axes, run_validation
+from liang.backtest.analysis import STRATEGY_PRESETS, build_mock_price_bars, build_validation_report
+from liang.backtest.validation.runner import axes_to_param_grid, infer_param_axes, run_validation
 
 
 def _strategy() -> dict:

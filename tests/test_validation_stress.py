@@ -12,8 +12,8 @@ from copy import deepcopy
 
 import pytest
 
-from spot_mvp.backtest.analysis import STRATEGY_PRESETS, build_mock_price_bars, simulate_strategy
-from spot_mvp.backtest.validation.stress import _scaled_strategy, run_cost_sensitivity
+from liang.backtest.analysis import STRATEGY_PRESETS, build_mock_price_bars, simulate_strategy
+from liang.backtest.validation.stress import _scaled_strategy, run_cost_sensitivity
 
 
 def _trend_follow_strategy() -> dict:

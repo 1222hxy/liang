@@ -5,15 +5,15 @@ from pathlib import Path
 
 import pytest
 
-from spot_mvp.backtest.fees import FeeSchedule
-from spot_mvp.backtest.filters import SymbolRules
-from spot_mvp.backtest.analysis import (
+from liang.backtest.fees import FeeSchedule
+from liang.backtest.filters import SymbolRules
+from liang.backtest.analysis import (
     build_analysis_report_from_hft_records,
     generate_analysis_bundle,
     load_analysis_report,
 )
-from spot_mvp.backtest.hft_data import convert_binance_jsonl_to_hft_npz, summarize_hft_npz
-from spot_mvp.backtest.hft_runner import summarize_tiny_maker_output
+from liang.backtest.hft_data import convert_binance_jsonl_to_hft_npz, summarize_hft_npz
+from liang.backtest.hft_runner import summarize_tiny_maker_output
 
 
 def test_symbol_rules_quantize_and_notional():

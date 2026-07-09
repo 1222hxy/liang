@@ -3,7 +3,7 @@
 > 回测子系统的权威参考。**核心原则：UI 不绑定引擎原始输出，只消费规范化的
 > `BacktestAnalysisReport` JSON。** 接新引擎 = 产出这个 schema，或写转换器。
 >
-> 代码位于 `spot_mvp/backtest/`；报告构建集中在 `analysis.py`。
+> 代码位于 `liang/backtest/`；报告构建集中在 `analysis.py`。
 
 ---
 

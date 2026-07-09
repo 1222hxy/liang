@@ -517,7 +517,7 @@ WebSocket `wss://demo-fstream.binance.com/swift/stream` — 实时推送逐笔�
 
 ### 9.2 已有能力可复用
 
-- `spot_mvp/binance_gateway.py` → 扩展支持 Demo 合约 fapi
+- `liang/binance_gateway.py` → 扩展支持 Demo 合约 fapi
 - `frontend/src/components/backtest/*` → 部分 UI 模式可参考
 - lightweight-charts 已集成
 

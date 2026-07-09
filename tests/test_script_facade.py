@@ -16,13 +16,13 @@ from __future__ import annotations
 
 import pytest
 
-from spot_mvp.backtest.engine.broker import Broker, CostModel, ExchangeRules, Fill
-from spot_mvp.backtest.engine.futures import FuturesEngineConfig
-from spot_mvp.backtest.engine.futures.position import FuturesAccount
-from spot_mvp.backtest.engine.runtime import run_runtime_backtest
-from spot_mvp.backtest.engine.runtime.orders import BacktestOrderGateway
-from spot_mvp.backtest.engine.runtime.facade import FacadeRuntime, load_script_strategy
-from spot_mvp.backtest.engine.runtime.types import OrderIntent
+from liang.backtest.engine.broker import Broker, CostModel, ExchangeRules, Fill
+from liang.backtest.engine.futures import FuturesEngineConfig
+from liang.backtest.engine.futures.position import FuturesAccount
+from liang.backtest.engine.runtime import run_runtime_backtest
+from liang.backtest.engine.runtime.orders import BacktestOrderGateway
+from liang.backtest.engine.runtime.facade import FacadeRuntime, load_script_strategy
+from liang.backtest.engine.runtime.types import OrderIntent
 
 
 def _bars(closes, *, start=1_700_000_000, step=3600, spread=0.5, volume=1_000_000.0):
@@ -195,7 +195,7 @@ def test_script_single_symbol_and_stock_apis_guarded():
     rt.universe = "BTCUSDT"
     with pytest.raises(ValueError):
         rt.set_universe(["BTCUSDT", "ETHUSDT"])
-    from spot_mvp.backtest.engine.runtime.facade.api import build_namespace
+    from liang.backtest.engine.runtime.facade.api import build_namespace
     ns = build_namespace(rt)
     with pytest.raises(NotImplementedError):
         ns["get_fundamentals"]("q")

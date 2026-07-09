@@ -28,24 +28,13 @@ from binance_sdk_derivatives_trading_usds_futures.rest_api.models import (
     ChangeMarginTypeMarginTypeEnum,
 )
 
-from .binance_gateway import BINANCE_INTERFACE_COVERAGE, public_rest_gateway
-from .cli import (
-    API_KEY_ENV,
-    API_SECRET_ENV,
-    DEMO_REST_BASE_URL,
-    build_client,
-    response_payload,
-    to_jsonable,
-)
+from .binance_gateway import BINANCE_INTERFACE_COVERAGE
+from .cli import to_jsonable
+from .exchange import MarketType, TradingMode, configured_exchange_adapter
 from .futures_gateway import (
-    FUTURES_DEMO_REST_BASE_URL,
     FUTURES_PUBLIC_WS_BASE_URLS,
-    build_futures_client,
-    futures_public_rest_gateway,
-    futures_response_payload,
 )
 from .futures_adapter import (
-    FuturesExchangeAdapter,
     normalize_futures_account,
     normalize_futures_funding_rate,
     normalize_futures_income,
@@ -128,12 +117,14 @@ class OrderRequest(BaseModel):
     )
     recv_window: float = Field(default=5000, alias="recvWindow")
     confirm: bool = False
+    live_confirmation: str | None = Field(default=None, alias="liveConfirmation")
 
 
 class CancelAllOrdersRequest(BaseModel):
     symbol: str = "BTCUSDT"
     recv_window: float = Field(default=5000, alias="recvWindow")
     confirm: bool = False
+    live_confirmation: str | None = Field(default=None, alias="liveConfirmation")
 
 
 class FuturesOrderRequest(BaseModel):
@@ -164,6 +155,7 @@ class FuturesOrderRequest(BaseModel):
     reduce_only: bool = Field(default=False, alias="reduceOnly")
     recv_window: int = Field(default=5000, alias="recvWindow")
     confirm: bool = False
+    live_confirmation: str | None = Field(default=None, alias="liveConfirmation")
 
 
 class FuturesCancelRequest(BaseModel):
@@ -171,30 +163,35 @@ class FuturesCancelRequest(BaseModel):
     order_id: int = Field(alias="orderId")
     recv_window: int = Field(default=5000, alias="recvWindow")
     confirm: bool = False
+    live_confirmation: str | None = Field(default=None, alias="liveConfirmation")
 
 
 class FuturesCancelAllRequest(BaseModel):
     symbol: str = "BTCUSDT"
     recv_window: int = Field(default=5000, alias="recvWindow")
     confirm: bool = False
+    live_confirmation: str | None = Field(default=None, alias="liveConfirmation")
 
 
 class FuturesLeverageRequest(BaseModel):
     symbol: str = "BTCUSDT"
     leverage: int = Field(default=20, ge=1, le=125)
     recv_window: int = Field(default=5000, alias="recvWindow")
+    live_confirmation: str | None = Field(default=None, alias="liveConfirmation")
 
 
 class FuturesMarginTypeRequest(BaseModel):
     symbol: str = "BTCUSDT"
     margin_type: Literal["ISOLATED", "CROSSED"] = Field(alias="marginType")
     recv_window: int = Field(default=5000, alias="recvWindow")
+    live_confirmation: str | None = Field(default=None, alias="liveConfirmation")
 
 
 class FuturesPositionModeRequest(BaseModel):
     dual_side_position: bool = Field(alias="dualSidePosition")
     recv_window: int = Field(default=5000, alias="recvWindow")
     confirm: bool = False
+    live_confirmation: str | None = Field(default=None, alias="liveConfirmation")
 
 
 class FundPoolItem(BaseModel):
@@ -272,17 +269,47 @@ class BacktestCreateRequest(BaseModel):
     config_snapshot: dict[str, Any] = Field(default_factory=dict, alias="configSnapshot")
 
 
+def _spot_adapter():
+    return configured_exchange_adapter(MarketType.SPOT)
+
+
+def _futures_adapter():
+    return configured_exchange_adapter(MarketType.USDM_FUTURES)
+
+
 @app.get("/api/health")
 def health() -> dict[str, Any]:
     import os
 
+    mode = TradingMode.parse(None)
+    venue = os.getenv("LIANG_EXCHANGE", "binance").strip().lower()
+    try:
+        adapter = _spot_adapter()
+    except (LookupError, RuntimeError, ValueError) as exc:
+        return {
+            "status": "configuration_error",
+            "environment": f"{venue.upper()}_{mode.value.upper()}",
+            "venue": venue,
+            "mode": mode.value,
+            "baseUrl": None,
+            "adapterReady": False,
+            "credentials": {
+                "apiKey": False,
+                "apiSecret": False,
+            },
+            "detail": str(exc),
+        }
+    api_key_env, api_secret_env = adapter.credential_env_names
     return {
         "status": "ok",
-        "environment": "BINANCE_DEMO",
-        "baseUrl": DEMO_REST_BASE_URL,
+        "environment": f"{adapter.venue.upper()}_{mode.value.upper()}",
+        "venue": adapter.venue,
+        "mode": mode.value,
+        "baseUrl": adapter.base_url,
+        "adapterReady": True,
         "credentials": {
-            "apiKey": bool(os.getenv(API_KEY_ENV)),
-            "apiSecret": bool(os.getenv(API_SECRET_ENV)),
+            "apiKey": bool(os.getenv(api_key_env)),
+            "apiSecret": bool(os.getenv(api_secret_env)),
         },
     }
 
@@ -290,8 +317,12 @@ def health() -> dict[str, Any]:
 @app.get("/api/binance/coverage")
 def binance_coverage() -> dict[str, Any]:
     return {
-        "scope": "Binance demo/testnet trading workbench coverage",
-        "policy": "Public market data uses Binance public endpoints; account and order data uses Binance demo API only.",
+        "scope": "Binance exchange-adapter coverage",
+        "policy": (
+            "Public market data uses Binance public endpoints. Signed access defaults to the "
+            "Binance demo API; "
+            "live mode requires explicit enablement, confirmation, limits, and separate credentials."
+        ),
         "groups": BINANCE_INTERFACE_COVERAGE,
     }
 
@@ -299,8 +330,9 @@ def binance_coverage() -> dict[str, Any]:
 @app.get("/api/market/ticker")
 def ticker(symbol: str = "BTCUSDT") -> dict[str, Any]:
     try:
-        client = build_client(require_credentials=False)
-        return response_payload(client.rest_api.ticker_price(symbol=symbol.upper()))
+        adapter = _spot_adapter()
+        client = adapter.client(require_credentials=False)
+        return adapter.response_payload(client.rest_api.ticker_price(symbol=symbol.upper()))
     except (BinanceSDKError, ValueError) as exc:
         raise _http_error(exc)
 
@@ -472,16 +504,16 @@ async def connect_public_market_stream(streams: str):
 
 
 async def fetch_public_klines(symbol: str, interval: str, limit: int) -> list[Any]:
-    return await public_rest_gateway().klines(symbol=symbol, interval=interval, limit=limit)
+    return await _spot_adapter().public().klines(symbol=symbol, interval=interval, limit=limit)
 
 
 async def fetch_public_ticker24(symbol: str) -> dict[str, Any]:
-    payload = await public_rest_gateway().ticker_24hr(symbol=symbol)
+    payload = await _spot_adapter().public().ticker_24hr(symbol=symbol)
     return normalize_ticker24(payload)
 
 
 async def fetch_public_symbol_info(symbol: str) -> dict[str, Any]:
-    payload = await public_rest_gateway().exchange_info(symbol=symbol)
+    payload = await _spot_adapter().public().exchange_info(symbol=symbol)
     items = payload.get("symbols", [])
     if not isinstance(items, list) or not items:
         raise ValueError(f"Symbol not found: {symbol}")
@@ -489,15 +521,15 @@ async def fetch_public_symbol_info(symbol: str) -> dict[str, Any]:
 
 
 async def fetch_public_depth(symbol: str, limit: int) -> dict[str, Any]:
-    return await public_rest_gateway().depth(symbol=symbol, limit=limit)
+    return await _spot_adapter().public().depth(symbol=symbol, limit=limit)
 
 
 async def fetch_public_recent_trades(symbol: str, limit: int) -> list[Any]:
-    return await public_rest_gateway().agg_trades(symbol=symbol, limit=limit)
+    return await _spot_adapter().public().agg_trades(symbol=symbol, limit=limit)
 
 
 async def fetch_public_symbols(quote_asset: str, limit: int) -> list[dict[str, Any]]:
-    gateway = public_rest_gateway()
+    gateway = _spot_adapter().public()
     payload = await gateway.exchange_info()
     ticker_payload = await gateway.ticker_24hr()
     items = payload.get("symbols", [])
@@ -523,7 +555,7 @@ async def fetch_public_symbols(quote_asset: str, limit: int) -> list[dict[str, A
 
 
 async def fetch_public_json(path: str, params: dict[str, Any] | None = None) -> Any:
-    return await public_rest_gateway().get_json(path, params=params)
+    return await _spot_adapter().public().get_json(path, params=params)
 
 
 def normalize_market_stream_message(message: str | dict[str, Any]) -> dict[str, Any] | None:
@@ -793,7 +825,8 @@ def normalize_trade_history_item(data: dict[str, Any], *, symbol: str) -> dict[s
 @app.get("/api/account/balances")
 def balances(nonzero_only: bool = True) -> dict[str, Any]:
     try:
-        client = build_client(require_credentials=True)
+        adapter = _spot_adapter()
+        client = adapter.client(require_credentials=True)
         account = client.rest_api.get_account(omit_zero_balances=nonzero_only).data()
         items = to_jsonable(account).get("balances", [])
         if nonzero_only:
@@ -803,7 +836,7 @@ def balances(nonzero_only: bool = True) -> dict[str, Any]:
                 if float(item.get("free", 0)) != 0
                 or float(item.get("locked", 0)) != 0
             ]
-        return {"baseUrl": DEMO_REST_BASE_URL, "balances": items}
+        return {"baseUrl": adapter.base_url, "mode": adapter.mode.value, "balances": items}
     except (BinanceSDKError, RuntimeError, ValueError) as exc:
         raise _http_error(exc)
 
@@ -812,8 +845,9 @@ def balances(nonzero_only: bool = True) -> dict[str, Any]:
 def open_orders(symbol: str = "BTCUSDT") -> dict[str, Any]:
     try:
         symbol = _market_symbol(symbol)
-        client = build_client(require_credentials=True)
-        payload = response_payload(client.rest_api.get_open_orders(symbol=symbol))
+        adapter = _spot_adapter()
+        client = adapter.client(require_credentials=True)
+        payload = adapter.response_payload(client.rest_api.get_open_orders(symbol=symbol))
         payload["data"] = [normalize_order_item(item) for item in payload.get("data", [])]
         return payload
     except (BinanceSDKError, RuntimeError, ValueError) as exc:
@@ -827,8 +861,9 @@ def order_history(
 ) -> dict[str, Any]:
     try:
         symbol = _market_symbol(symbol)
-        client = build_client(require_credentials=True)
-        payload = response_payload(
+        adapter = _spot_adapter()
+        client = adapter.client(require_credentials=True)
+        payload = adapter.response_payload(
             client.rest_api.all_orders(
                 symbol=symbol,
                 limit=limit,
@@ -848,8 +883,9 @@ def trade_history(
 ) -> dict[str, Any]:
     try:
         symbol = _market_symbol(symbol)
-        client = build_client(require_credentials=True)
-        payload = response_payload(
+        adapter = _spot_adapter()
+        client = adapter.client(require_credentials=True)
+        payload = adapter.response_payload(
             client.rest_api.my_trades(
                 symbol=symbol,
                 limit=limit,
@@ -868,8 +904,9 @@ def trade_history(
 @app.post("/api/orders/test")
 def test_order(order: OrderRequest) -> dict[str, Any]:
     try:
-        client = build_client(require_credentials=True)
-        return response_payload(
+        adapter = _spot_adapter()
+        client = adapter.client(require_credentials=True)
+        return adapter.response_payload(
             client.rest_api.order_test(
                 symbol=order.symbol.upper(),
                 side=OrderTestSideEnum(order.side),
@@ -894,11 +931,19 @@ def place_order(order: OrderRequest) -> dict[str, Any]:
     if not order.confirm:
         raise HTTPException(
             status_code=400,
-            detail="Demo order refused without confirm=true.",
+            detail="Order refused without confirm=true.",
         )
     try:
-        client = build_client(require_credentials=True)
-        return response_payload(
+        adapter = _spot_adapter()
+        notional = order.quote_order_qty
+        if notional is None and order.quantity is not None and order.price is not None:
+            notional = order.quantity * order.price
+        adapter.validate_write(
+            confirmation=order.live_confirmation,
+            order_notional=notional,
+        )
+        client = adapter.client(require_credentials=True)
+        return adapter.response_payload(
             client.rest_api.new_order(
                 symbol=order.symbol.upper(),
                 side=NewOrderSideEnum(order.side),
@@ -923,12 +968,17 @@ def cancel_all_orders(request: CancelAllOrdersRequest) -> dict[str, Any]:
     if not request.confirm:
         raise HTTPException(
             status_code=400,
-            detail="Demo cancel-all refused without confirm=true.",
+            detail="Cancel-all refused without confirm=true.",
         )
     try:
         symbol = _market_symbol(request.symbol)
-        client = build_client(require_credentials=True)
-        return response_payload(
+        adapter = _spot_adapter()
+        adapter.validate_write(
+            confirmation=request.live_confirmation,
+            reduces_exposure=True,
+        )
+        client = adapter.client(require_credentials=True)
+        return adapter.response_payload(
             client.rest_api.delete_open_orders(
                 symbol=symbol,
                 recv_window=request.recv_window,
@@ -939,8 +989,8 @@ def cancel_all_orders(request: CancelAllOrdersRequest) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# USD-M Futures (合约) — public market data from fapi.binance.com, signed
-# account/order calls against demo-fapi.binance.com. Hedge (dual-side) mode.
+# USD-M Futures (合约) — public market data plus signed account/order calls
+# resolved through the configured venue adapter. Hedge (dual-side) mode.
 # ---------------------------------------------------------------------------
 
 
@@ -953,7 +1003,11 @@ async def futures_klines(
     try:
         symbol = _market_symbol(symbol)
         _market_interval(interval)
-        klines = await futures_public_rest_gateway().klines(symbol=symbol, interval=interval, limit=limit)
+        klines = await _futures_adapter().public().klines(
+            symbol=symbol,
+            interval=interval,
+            limit=limit,
+        )
         return {
             "symbol": symbol,
             "interval": interval,
@@ -967,7 +1021,7 @@ async def futures_klines(
 async def futures_ticker24(symbol: str = "BTCUSDT") -> dict[str, Any]:
     try:
         symbol = _market_symbol(symbol)
-        payload = await futures_public_rest_gateway().ticker_24hr(symbol=symbol)
+        payload = await _futures_adapter().public().ticker_24hr(symbol=symbol)
         return normalize_ticker24(payload)
     except (httpx.HTTPError, ValueError) as exc:
         raise _http_error(exc)
@@ -980,7 +1034,10 @@ async def futures_depth(
 ) -> dict[str, Any]:
     try:
         symbol = _market_symbol(symbol)
-        payload = await futures_public_rest_gateway().depth(symbol=symbol, limit=_market_depth_limit(limit))
+        payload = await _futures_adapter().public().depth(
+            symbol=symbol,
+            limit=_market_depth_limit(limit),
+        )
         return normalize_depth_snapshot(payload, symbol=symbol)
     except (httpx.HTTPError, ValueError) as exc:
         raise _http_error(exc)
@@ -993,7 +1050,7 @@ async def futures_recent_trades(
 ) -> dict[str, Any]:
     try:
         symbol = _market_symbol(symbol)
-        payload = await futures_public_rest_gateway().agg_trades(symbol=symbol, limit=limit)
+        payload = await _futures_adapter().public().agg_trades(symbol=symbol, limit=limit)
         return {
             "symbol": symbol,
             "trades": [normalize_agg_trade(item, symbol=symbol) for item in payload],
@@ -1005,7 +1062,7 @@ async def futures_recent_trades(
 @app.get("/api/futures/mark-price")
 async def futures_mark_price(symbol: str = "BTCUSDT") -> dict[str, Any]:
     try:
-        return await FuturesExchangeAdapter().mark_price(symbol=_market_symbol(symbol))
+        return await _futures_adapter().mark_price(symbol=_market_symbol(symbol))
     except (httpx.HTTPError, ValueError) as exc:
         raise _http_error(exc)
 
@@ -1027,7 +1084,7 @@ async def futures_symbols(
 async def futures_symbol_info(symbol: str = "BTCUSDT") -> dict[str, Any]:
     try:
         symbol = _market_symbol(symbol)
-        payload = await futures_public_rest_gateway().exchange_info()
+        payload = await _futures_adapter().public().exchange_info()
         items = payload.get("symbols", [])
         match = next((item for item in items if item.get("symbol") == symbol), None)
         if match is None:
@@ -1040,7 +1097,7 @@ async def futures_symbol_info(symbol: str = "BTCUSDT") -> dict[str, Any]:
 @app.get("/api/futures/account")
 def futures_account() -> dict[str, Any]:
     try:
-        return FuturesExchangeAdapter().account()
+        return _futures_adapter().account()
     except (BinanceSDKError, RuntimeError, ValueError) as exc:
         raise _http_error(exc)
 
@@ -1048,10 +1105,15 @@ def futures_account() -> dict[str, Any]:
 @app.get("/api/futures/positions")
 def futures_positions(symbol: str | None = None) -> dict[str, Any]:
     try:
-        positions = FuturesExchangeAdapter().positions(
+        adapter = _futures_adapter()
+        positions = adapter.positions(
             symbol=_market_symbol(symbol) if symbol else None
         )
-        return {"baseUrl": FUTURES_DEMO_REST_BASE_URL, "positions": positions}
+        return {
+            "baseUrl": adapter.base_url,
+            "mode": adapter.mode.value,
+            "positions": positions,
+        }
     except (BinanceSDKError, RuntimeError, ValueError) as exc:
         raise _http_error(exc)
 
@@ -1059,9 +1121,7 @@ def futures_positions(symbol: str | None = None) -> dict[str, Any]:
 @app.get("/api/futures/position-mode")
 def futures_position_mode() -> dict[str, Any]:
     try:
-        client = build_futures_client(require_credentials=True)
-        data = to_jsonable(client.rest_api.get_current_position_mode().data())
-        return {"dualSidePosition": bool(data.get("dualSidePosition"))}
+        return _futures_adapter().position_mode()
     except (BinanceSDKError, RuntimeError, ValueError) as exc:
         raise _http_error(exc)
 
@@ -1069,8 +1129,9 @@ def futures_position_mode() -> dict[str, Any]:
 @app.get("/api/futures/orders/open")
 def futures_open_orders(symbol: str = "BTCUSDT") -> dict[str, Any]:
     try:
-        data = FuturesExchangeAdapter().open_orders(symbol=_market_symbol(symbol))
-        return {"baseUrl": FUTURES_DEMO_REST_BASE_URL, "data": data}
+        adapter = _futures_adapter()
+        data = adapter.open_orders(symbol=_market_symbol(symbol))
+        return {"baseUrl": adapter.base_url, "mode": adapter.mode.value, "data": data}
     except (BinanceSDKError, RuntimeError, ValueError) as exc:
         raise _http_error(exc)
 
@@ -1082,13 +1143,11 @@ def futures_order_history(
 ) -> dict[str, Any]:
     try:
         symbol = _market_symbol(symbol)
-        client = build_futures_client(require_credentials=True)
-        rows = to_jsonable(client.rest_api.all_orders(symbol=symbol, limit=limit).data())
-        if not isinstance(rows, list):
-            rows = []
+        adapter = _futures_adapter()
         return {
-            "baseUrl": FUTURES_DEMO_REST_BASE_URL,
-            "data": [normalize_futures_order(item) for item in rows],
+            "baseUrl": adapter.base_url,
+            "mode": adapter.mode.value,
+            "data": adapter.order_history(symbol=symbol, limit=limit),
         }
     except (BinanceSDKError, RuntimeError, ValueError) as exc:
         raise _http_error(exc)
@@ -1100,8 +1159,9 @@ def futures_trade_history(
     limit: int = Query(default=100, ge=1, le=1000),
 ) -> dict[str, Any]:
     try:
-        data = FuturesExchangeAdapter().trades(symbol=_market_symbol(symbol), limit=limit)
-        return {"baseUrl": FUTURES_DEMO_REST_BASE_URL, "data": data}
+        adapter = _futures_adapter()
+        data = adapter.trades(symbol=_market_symbol(symbol), limit=limit)
+        return {"baseUrl": adapter.base_url, "mode": adapter.mode.value, "data": data}
     except (BinanceSDKError, RuntimeError, ValueError) as exc:
         raise _http_error(exc)
 
@@ -1113,12 +1173,13 @@ def futures_income(
     limit: int = Query(default=100, ge=1, le=1000),
 ) -> dict[str, Any]:
     try:
-        data = FuturesExchangeAdapter().income(
+        adapter = _futures_adapter()
+        data = adapter.income(
             symbol=_market_symbol(symbol) if symbol else None,
             income_type=income_type,
             limit=limit,
         )
-        return {"baseUrl": FUTURES_DEMO_REST_BASE_URL, "data": data}
+        return {"baseUrl": adapter.base_url, "mode": adapter.mode.value, "data": data}
     except (BinanceSDKError, RuntimeError, ValueError) as exc:
         raise _http_error(exc)
 
@@ -1126,8 +1187,9 @@ def futures_income(
 @app.get("/api/futures/leverage-brackets")
 def futures_leverage_brackets(symbol: str = "BTCUSDT") -> dict[str, Any]:
     try:
-        data = FuturesExchangeAdapter().leverage_brackets(symbol=_market_symbol(symbol))
-        return {"baseUrl": FUTURES_DEMO_REST_BASE_URL, "data": data}
+        adapter = _futures_adapter()
+        data = adapter.leverage_brackets(symbol=_market_symbol(symbol))
+        return {"baseUrl": adapter.base_url, "mode": adapter.mode.value, "data": data}
     except (BinanceSDKError, RuntimeError, ValueError) as exc:
         raise _http_error(exc)
 
@@ -1139,7 +1201,7 @@ async def futures_funding_rate_history(
 ) -> dict[str, Any]:
     try:
         symbol = _market_symbol(symbol)
-        data = await FuturesExchangeAdapter().funding_rate_history(symbol=symbol, limit=limit)
+        data = await _futures_adapter().funding_rate_history(symbol=symbol, limit=limit)
         return {"symbol": symbol, "data": data}
     except (httpx.HTTPError, ValueError) as exc:
         raise _http_error(exc)
@@ -1197,11 +1259,28 @@ def futures_place_order(order: FuturesOrderRequest) -> dict[str, Any]:
     if not order.confirm:
         raise HTTPException(
             status_code=400,
-            detail="Demo futures order refused without confirm=true.",
+            detail="Futures order refused without confirm=true.",
         )
     payload = _futures_order_payload(order)
     try:
-        return futures_response_payload(FuturesExchangeAdapter().place_order(payload))
+        adapter = _futures_adapter()
+        reference_price = order.price or order.stop_price
+        notional = (
+            order.quantity * reference_price
+            if order.quantity is not None and reference_price is not None
+            else None
+        )
+        adapter.validate_write(
+            confirmation=order.live_confirmation,
+            order_notional=notional,
+            reduces_exposure=order.reduce_only or order.close_position,
+        )
+        return adapter.response_payload(
+            adapter.place_order(
+                payload,
+                live_confirmation=order.live_confirmation,
+            )
+        )
     except (BinanceSDKError, RuntimeError, ValueError) as exc:
         raise _http_error(exc)
 
@@ -1211,14 +1290,20 @@ def futures_cancel_order(request: FuturesCancelRequest) -> dict[str, Any]:
     if not request.confirm:
         raise HTTPException(
             status_code=400,
-            detail="Demo futures cancel refused without confirm=true.",
+            detail="Futures cancel refused without confirm=true.",
         )
     try:
-        return futures_response_payload(
-            FuturesExchangeAdapter().cancel_order(
+        adapter = _futures_adapter()
+        adapter.validate_write(
+            confirmation=request.live_confirmation,
+            reduces_exposure=True,
+        )
+        return adapter.response_payload(
+            adapter.cancel_order(
                 symbol=_market_symbol(request.symbol),
                 order_id=request.order_id,
                 recv_window=request.recv_window,
+                live_confirmation=request.live_confirmation,
             )
         )
     except (BinanceSDKError, RuntimeError, ValueError) as exc:
@@ -1230,14 +1315,19 @@ def futures_cancel_all(request: FuturesCancelAllRequest) -> dict[str, Any]:
     if not request.confirm:
         raise HTTPException(
             status_code=400,
-            detail="Demo futures cancel-all refused without confirm=true.",
+            detail="Futures cancel-all refused without confirm=true.",
         )
     try:
-        client = build_futures_client(require_credentials=True)
-        return futures_response_payload(
-            client.rest_api.cancel_all_open_orders(
+        adapter = _futures_adapter()
+        adapter.validate_write(
+            confirmation=request.live_confirmation,
+            reduces_exposure=True,
+        )
+        return adapter.response_payload(
+            adapter.cancel_all_orders(
                 symbol=_market_symbol(request.symbol),
                 recv_window=request.recv_window,
+                live_confirmation=request.live_confirmation,
             )
         )
     except (BinanceSDKError, RuntimeError, ValueError) as exc:
@@ -1247,12 +1337,18 @@ def futures_cancel_all(request: FuturesCancelAllRequest) -> dict[str, Any]:
 @app.post("/api/futures/leverage")
 def futures_change_leverage(request: FuturesLeverageRequest) -> dict[str, Any]:
     try:
-        client = build_futures_client(require_credentials=True)
-        return futures_response_payload(
-            client.rest_api.change_initial_leverage(
+        adapter = _futures_adapter()
+        adapter.validate_write(
+            confirmation=request.live_confirmation,
+            leverage=request.leverage,
+            reduces_exposure=True,
+        )
+        return adapter.response_payload(
+            adapter.change_leverage(
                 symbol=_market_symbol(request.symbol),
                 leverage=request.leverage,
                 recv_window=request.recv_window,
+                live_confirmation=request.live_confirmation,
             )
         )
     except (BinanceSDKError, RuntimeError, ValueError) as exc:
@@ -1262,12 +1358,17 @@ def futures_change_leverage(request: FuturesLeverageRequest) -> dict[str, Any]:
 @app.post("/api/futures/margin-type")
 def futures_change_margin_type(request: FuturesMarginTypeRequest) -> dict[str, Any]:
     try:
-        client = build_futures_client(require_credentials=True)
-        return futures_response_payload(
-            client.rest_api.change_margin_type(
+        adapter = _futures_adapter()
+        adapter.validate_write(
+            confirmation=request.live_confirmation,
+            reduces_exposure=True,
+        )
+        return adapter.response_payload(
+            adapter.change_margin_type(
                 symbol=_market_symbol(request.symbol),
                 margin_type=ChangeMarginTypeMarginTypeEnum(request.margin_type),
                 recv_window=request.recv_window,
+                live_confirmation=request.live_confirmation,
             )
         )
     except (BinanceSDKError, RuntimeError, ValueError) as exc:
@@ -1279,14 +1380,19 @@ def futures_set_position_mode(request: FuturesPositionModeRequest) -> dict[str, 
     if not request.confirm:
         raise HTTPException(
             status_code=400,
-            detail="Demo futures position-mode change refused without confirm=true.",
+            detail="Futures position-mode change refused without confirm=true.",
         )
     try:
-        client = build_futures_client(require_credentials=True)
-        return futures_response_payload(
-            client.rest_api.change_position_mode(
-                dual_side_position=("true" if request.dual_side_position else "false"),
+        adapter = _futures_adapter()
+        adapter.validate_write(
+            confirmation=request.live_confirmation,
+            reduces_exposure=True,
+        )
+        return adapter.response_payload(
+            adapter.change_position_mode(
+                dual_side_position=request.dual_side_position,
                 recv_window=request.recv_window,
+                live_confirmation=request.live_confirmation,
             )
         )
     except (BinanceSDKError, RuntimeError, ValueError) as exc:
@@ -1400,7 +1506,7 @@ def build_futures_stream_names(
 
 
 async def fetch_futures_symbols(quote_asset: str, limit: int) -> list[dict[str, Any]]:
-    gateway = futures_public_rest_gateway()
+    gateway = _futures_adapter().public()
     payload = await gateway.exchange_info()
     ticker_payload = await gateway.ticker_24hr()
     items = payload.get("symbols", [])

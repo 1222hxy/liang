@@ -25,7 +25,7 @@
 
 | 能力 | 位置 | 现状 |
 |---|---|---|
-| 统一策略上下文雏形 | `spot_mvp/backtest/engine/runtime/` | 已有 `ctx.data`、`ctx.orders`、`ctx.account`、`ctx.positions` |
+| 统一策略上下文雏形 | `liang/backtest/engine/runtime/` | 已有 `ctx.data`、`ctx.orders`、`ctx.account`、`ctx.positions` |
 | 命令式下单接口 | `runtime/context.py`、`runtime/orders.py` | 策略可调用 `ctx.orders.place(OrderIntent)` |
 | 订单生命周期 | `runtime/types.py`、`runtime/orders.py` | 已有 `DRAFT/SUBMITTING/ACCEPTED/WORKING/FILLED/CANCELED/REJECTED/UNKNOWN` |
 | 合约单标的雏形 | `engine/futures/` | 支持 signed position、LONG/SHORT、杠杆、逐仓基础账务 |
@@ -189,7 +189,7 @@ ctx.positions.by_symbol("ETHUSDT")
 
 - Spot 仓位由资产余额推导为 synthetic position，不伪造成交易所原生仓位。
 - Futures 仓位必须保留 `position_side`、`margin_mode`、`leverage`、`mark_price`、`liquidation_price` 等维度。
-- 组合账户默认只允许 Binance demo/testnet 和本地回测，不接主网。
+- 组合账户默认使用本地回测或 demo；live 必须经过统一 adapter 安全门。
 
 ### 4.5 订单领域模型
 
@@ -352,20 +352,21 @@ order_target_percent(symbol, percent)
 - `initialize` 只调用一次，`handle_data` 按 bar 调用，`run_daily` 每日只触发一次。
 - 调用未实现股票接口时错误清晰。
 
-### 阶段 8：Binance Demo/Testnet Adapter【目标】
+### 阶段 8：Exchange Adapter 与运行模式【目标】
 
 交付：
 
-- Spot Demo/Testnet adapter。
-- USD-M Futures Testnet adapter。
+- 按 venue/market 注册的 Spot 与 USD-M Futures adapter。
+- backtest/demo/live 模式切换；demo 默认，backtest 禁止网络访问。
+- live 独立凭证、显式 enable、逐次确认和名义额/杠杆限额。
 - REST/WS/user data stream 归一化到同一事件模型。
 - 断连恢复：重连、重订阅、查开放订单、查账户/仓位、补事件、恢复调度。
 
 验收：
 
-- 同一策略代码可跑回测和 demo/testnet。
+- 同一策略代码可跑回测、demo 和显式启用的 live。
 - REST timeout 后订单进入 `UNKNOWN`，后续通过 user stream 或查询 reconcile。
-- 不接主网、不使用真实账户。
+- 上层不硬编码 Binance、demo 或 live endpoint。
 
 ---
 
@@ -411,8 +412,8 @@ order_target_percent(symbol, percent)
 
 ## 8. 绝对红线【约束】
 
-- 本路线仍限定 Binance 加密资产：现货 Demo/Testnet、USD-M Futures Testnet、本地回测。
-- 禁止主网下单、真实账户接入、实盘订单执行，除非用户显式修改项目范围。
+- Binance 是首个 adapter，不是上层运行时的固定依赖。
+- live 默认关闭；没有显式模式、确认短语、安全限额和独立凭证时禁止主网下单。
 - 不实现股票基本面/行业/指数语义。
 - 策略不能 import Binance SDK；只能通过 `ctx` 和 façade API。
 - 订单最终状态只能来自事件流或对账结果，不能把 REST 返回当成最终事实。
@@ -431,7 +432,7 @@ order_target_percent(symbol, percent)
 5. 订单 Ticket 模型
 6. 事件化撮合
 7. Python 文件策略 façade
-8. Binance demo/testnet adapter
+8. Exchange adapter registry 与运行模式
 
 每阶段必须保持现有单标的回测测试绿色。新增能力优先走增量路径，不直接删除当前 `run_runtime_backtest` 或 `run_futures_backtest`。
 

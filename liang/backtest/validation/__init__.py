@@ -1,7 +1,7 @@
 """Validation suite: outer-loop experiments over the existing backtest engines.
 
 Never touches ``engine/`` internals — every function here re-runs
-``spot_mvp.backtest.analysis.simulate_strategy`` with varied inputs and
+``liang.backtest.analysis.simulate_strategy`` with varied inputs and
 aggregates the results.
 """
 

@@ -19,7 +19,7 @@
 | 产物 | `bin/workbench-manager.exe`（+ `.lnk`） | `bin/workbenchctl.exe` |
 | 适用 | 日常使用、给非开发者 | 快速开发、无 GUI 环境 |
 
-> 两者的 `projectRoot()` 都靠**向上找同时含 `spot_mvp/` 和 `frontend/` 的目录**来定位仓库根
+> 两者的 `projectRoot()` 都靠**向上找同时含 `liang/` 和 `frontend/` 的目录**来定位仓库根
 > （`app.go:775` / `main.go:324`）。所以从子目录运行也能找到根。
 
 ---
@@ -81,7 +81,7 @@ start_timeout_seconds = 25
 stop_timeout_seconds = 10
 workdir = '.'
 command = '.\.venv\Scripts\python.exe'
-args = ['-m', 'uvicorn', 'spot_mvp.api:app', '--host', '{host}', '--port', '{port}']
+args = ['-m', 'uvicorn', 'liang.api:app', '--host', '{host}', '--port', '{port}']
 
 [frontend]
 enabled = true
@@ -127,7 +127,7 @@ max_lines = 500
 
 `cmd/workbenchctl/main.go`：
 - 常量：`backendPort=8000`、`frontendPort=5173`、`maxLogLines=200`（`main.go:21`）。
-- backend 命令：`<venv>/python -m uvicorn spot_mvp.api:app --host 127.0.0.1 --port 8000`（`main.go:51`）。
+- backend 命令：`<venv>/python -m uvicorn liang.api:app --host 127.0.0.1 --port 8000`（`main.go:51`）。
 - frontend 命令：`npm(.cmd) run dev -- --host 127.0.0.1 --port 5173`（`main.go:57`）。
 - TUI 按键（`runTUI` `main.go:72`）：
   `s`=全启 `p`=全停 `r`=重启 `b`=切 backend `f`=切 frontend `1/2`=看日志 `c`=清日志 `q`=退出。
@@ -169,7 +169,7 @@ go build -tags "desktop,production" -ldflags="-H windowsgui" -o "bin\workbench-m
 1. `config.toml`（`[backend].port` / `[frontend].port`）
 2. `cmd/workbench-manager/app.go` 的 `defaultConfig` / `defaultConfigNoNormalize`
 3. `cmd/workbenchctl/main.go` 常量 `backendPort` / `frontendPort`
-4. `spot_mvp/api.py:75` CORS `allow_origins` 白名单
+4. `liang/api.py:75` CORS `allow_origins` 白名单
 
 分步见 [06 · E](./06-playbooks.md#e-改端口)。
 

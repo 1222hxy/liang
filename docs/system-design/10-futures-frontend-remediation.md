@@ -55,11 +55,11 @@
 
 > **进度（2026-07-09）**：阶段 1–7 已完成并通过 `pytest` + `npm run build`。阶段 5=盘口累计合计列(prop `cumulative` 门控,不影响现货)+20px行+更多行;阶段 6=`FuturesFloatingTradeBar`(移动端吸底,复用 submitOrder + eval 门控);阶段 7=1100/1024px 断点单列堆叠。真·虚拟滚动(行数少无需)留后。
 >
-> **架构补充（用户 2026-07-09 中途指示）**：这些端点不只喂前端,还要做成策略内部调用上下文的接口。为此新增 `spot_mvp/futures_adapter.py` 的 **`FuturesExchangeAdapter`**（环境参数化 demo/live 的"取+归一"边界）。本轮采**增量归口**：阶段 3/4 新读端点 + place/cancel 走适配器;旧只读路由(account/positions/open-orders)暂内联,后续迁。live 版 `RuntimeContext`(让策略在 demo 真读 `ctx.*`)留待下轮——本轮只做"适配器就绪"。适配器返回的归一化 dict 即将来 view 的单一真源。
+> **架构补充（用户 2026-07-09 中途指示）**：这些端点不只喂前端,还要做成策略内部调用上下文的接口。为此新增 `liang/futures_adapter.py` 的 **`FuturesExchangeAdapter`**（环境参数化 demo/live 的"取+归一"边界）。本轮采**增量归口**：阶段 3/4 新读端点 + place/cancel 走适配器;旧只读路由(account/positions/open-orders)暂内联,后续迁。live 版 `RuntimeContext`(让策略在 demo 真读 `ctx.*`)留待下轮——本轮只做"适配器就绪"。适配器返回的归一化 dict 即将来 view 的单一真源。
 
 ### 阶段 1 · 真·下单闭环（最高价值）✅
 让每种下单方式真能提交、计算行是真的。
-- 后端 `spot_mvp/api.py`：
+- 后端 `liang/api.py`：
   - `FuturesOrderRequest.type` 增 `STOP/STOP_MARKET/TAKE_PROFIT/TAKE_PROFIT_MARKET`；增 `stop_price(alias stopPrice)`、`close_position(alias closePosition)`、`working_type`、`price_protect`；`new_order(...)` 透传。
   - 新增单笔撤单 `POST /api/futures/orders/cancel`。
   - TP/SL 下单路径（入场后补两笔 reduce-only 的 `TAKE_PROFIT_MARKET`/`STOP_MARKET` `closePosition=true`，或独立 `POST /api/futures/orders/tpsl`）。

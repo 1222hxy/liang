@@ -11,14 +11,14 @@ from __future__ import annotations
 
 from copy import deepcopy
 
-from spot_mvp.backtest.engine.broker import Broker, CostModel, ExchangeRules, Fill
-from spot_mvp.backtest.engine.futures import FuturesEngineConfig
-from spot_mvp.backtest.engine.futures.position import FuturesAccount
-from spot_mvp.backtest.engine.runtime import run_runtime_backtest
-from spot_mvp.backtest.engine.runtime.orders import BacktestOrderGateway
-from spot_mvp.backtest.engine.runtime.providers import AccountProvider, PositionProvider
-from spot_mvp.backtest.engine.runtime.types import OrderIntent, OrderStatus
-from spot_mvp.backtest.engine.strategy import create_strategy
+from liang.backtest.engine.broker import Broker, CostModel, ExchangeRules, Fill
+from liang.backtest.engine.futures import FuturesEngineConfig
+from liang.backtest.engine.futures.position import FuturesAccount
+from liang.backtest.engine.runtime import run_runtime_backtest
+from liang.backtest.engine.runtime.orders import BacktestOrderGateway
+from liang.backtest.engine.runtime.providers import AccountProvider, PositionProvider
+from liang.backtest.engine.runtime.types import OrderIntent, OrderStatus
+from liang.backtest.engine.strategy import create_strategy
 
 
 def _bars(closes, *, start=1_700_000_000, step=3600, spread=0.5, volume=1000.0):
@@ -187,7 +187,7 @@ def test_runtime_strategy_trades_through_ctx():
 
 
 def test_runtime_report_has_lifecycle_and_futures_fields():
-    from spot_mvp.backtest.analysis import (
+    from liang.backtest.analysis import (
         STRATEGY_PRESETS,
         build_analysis_report,
         build_mock_price_bars,

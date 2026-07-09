@@ -9,13 +9,13 @@ Acceptance (doc 09 §4.5 / 阶段5):
 
 from __future__ import annotations
 
-from spot_mvp.backtest.engine.broker import Broker, CostModel, ExchangeRules
-from spot_mvp.backtest.engine.futures import FuturesEngineConfig
-from spot_mvp.backtest.engine.futures.position import FuturesAccount
-from spot_mvp.backtest.engine.runtime import run_runtime_backtest
-from spot_mvp.backtest.engine.runtime.orders import BacktestOrderGateway
-from spot_mvp.backtest.engine.runtime.facade import load_script_strategy
-from spot_mvp.backtest.engine.runtime.types import OrderIntent, OrderStatus, OrderTicket
+from liang.backtest.engine.broker import Broker, CostModel, ExchangeRules
+from liang.backtest.engine.futures import FuturesEngineConfig
+from liang.backtest.engine.futures.position import FuturesAccount
+from liang.backtest.engine.runtime import run_runtime_backtest
+from liang.backtest.engine.runtime.orders import BacktestOrderGateway
+from liang.backtest.engine.runtime.facade import load_script_strategy
+from liang.backtest.engine.runtime.types import OrderIntent, OrderStatus, OrderTicket
 
 
 def _bars(closes, *, start=1_700_000_000, step=3600, spread=0.5, volume=1_000_000.0):

@@ -14,7 +14,7 @@ cd frontend; npm install; cd ..
 
 # 2. 起后端 + 前端（两种方式二选一）
 #   a) 手动
-.\.venv\Scripts\python.exe -m uvicorn spot_mvp.api:app --host 127.0.0.1 --port 8000
+.\.venv\Scripts\python.exe -m uvicorn liang.api:app --host 127.0.0.1 --port 8000
 cd frontend; npm run dev
 #   b) 管理器： bin\workbench-manager.exe 或 bin\workbenchctl.exe
 ```
@@ -25,7 +25,7 @@ cd frontend; npm run dev
 
 **场景**：把 Binance 某个公共 REST（如 `avgPrice`）暴露给前端。多数 gateway 方法已存在（见 `binance_gateway.py`）。
 
-**改文件**：`spot_mvp/binance_gateway.py`（若无对应方法）→ `spot_mvp/api.py`（route + fetch + normalize）→ `frontend/src/api.js` 调用点（通常无需改）→ 消费组件。
+**改文件**：`liang/binance_gateway.py`（若无对应方法）→ `liang/api.py`（route + fetch + normalize）→ `frontend/src/api.js` 调用点（通常无需改）→ 消费组件。
 
 **步骤**：
 1. **Gateway**：确认 `BinancePublicRestGateway` 有对应方法；没有就照 `klines`/`depth` 的写法加一个 `async def`（`binance_gateway.py:131` 起）。
@@ -42,7 +42,7 @@ cd frontend; npm run dev
 
 ## B. 加一个 REST 路由（含 Demo 账户/订单类）
 
-**改文件**：`spot_mvp/api.py`（DTO + route）→（可选）`spot_mvp/cli.py`（同能力 CLI）→ 前端。
+**改文件**：`liang/api.py`（DTO + route）→（可选）`liang/cli.py`（同能力 CLI）→ 前端。
 
 **步骤**：
 1. **DTO**：需要请求体就加 Pydantic 模型（`api.py:89` 区），字段用 `alias` camelCase。
@@ -77,7 +77,7 @@ cd frontend; npm run dev
 
 ## D. 加一个回测策略预设
 
-**改文件**：`spot_mvp/backtest/engine/strategies_builtin.py`（策略实现）+ `spot_mvp/backtest/analysis.py`（`STRATEGY_PRESETS`）+ 前端 `backtestDisplay.js`/`BacktestWizard.vue`。
+**改文件**：`liang/backtest/engine/strategies_builtin.py`（策略实现）+ `liang/backtest/analysis.py`（`STRATEGY_PRESETS`）+ 前端 `backtestDisplay.js`/`BacktestWizard.vue`。
 
 **步骤**：
 1. **实现策略**：在 `strategies_builtin.py` 写一个 `Strategy` 子类：
@@ -101,7 +101,7 @@ cd frontend; npm run dev
 1. `config.toml` — `[backend].port` / `[frontend].port`
 2. `cmd/workbench-manager/app.go` — `defaultConfig()` 与 `defaultConfigNoNormalize()` 里的默认端口
 3. `cmd/workbenchctl/main.go` — 常量 `backendPort` / `frontendPort`（`main.go:22`）
-4. `spot_mvp/api.py` — CORS `allow_origins` 白名单（`api.py:75`）加入新前端端口
+4. `liang/api.py` — CORS `allow_origins` 白名单（`api.py:75`）加入新前端端口
 
 **步骤**：
 1. 定端口值，四处统一改。
@@ -134,7 +134,7 @@ cd frontend; npm run dev
 
 ## G. 加/改 Binance 数据下载能力
 
-**改文件**：`spot_mvp/backtest/binance_data.py`（下载）+ `analysis.py`（清单/校验）+ `cli.py`/`api.py`（暴露）。
+**改文件**：`liang/backtest/binance_data.py`（下载）+ `analysis.py`（清单/校验）+ `cli.py`/`api.py`（暴露）。
 
 **现状 → 目标**（`binance_gateway.py:83` 覆盖清单）：日级 zip 已实现；月级、checksum 校验、数据集清单与缺口报告是 `next`。
 

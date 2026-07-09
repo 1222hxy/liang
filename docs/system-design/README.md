@@ -14,7 +14,7 @@ Liang 是一个**只连 Binance Demo / 公共行情**的现货交易 + 回测分
 
 | 层 | 技术 | 目录 | 作用 |
 |---|---|---|---|
-| Backend | Python 3.14 / FastAPI / uvicorn | `spot_mvp/` | REST + WebSocket API，封装 Binance；回测报告生成 |
+| Backend | Python 3.14 / FastAPI / uvicorn | `liang/` | REST + WebSocket API，封装 Binance；回测报告生成 |
 | Frontend | Vue 3 / Vite / Tailwind | `frontend/` | 单页工作台：行情、Demo 下单、回测分析 |
 | Orchestration | Go / Wails | `cmd/workbench-manager`, `cmd/workbenchctl` | 桌面/终端进程管理器，启停 backend + frontend |
 
@@ -50,7 +50,7 @@ Liang 是一个**只连 Binance Demo / 公共行情**的现货交易 + 回测分
 - **【约束】** —— 硬性规则，任何改动都不得违反。
 - **【验收】** —— 完成某步后如何自证正确。
 
-引用代码位置一律用 `文件路径:行号` 格式，例如 `spot_mvp/api.py:932`。行号可能随代码变动漂移，
+引用代码位置一律用 `文件路径:行号` 格式，例如 `liang/api.py:932`。行号可能随代码变动漂移，
 **以符号名 / 路由路径为准，行号仅作快速定位**。
 
 ---
@@ -66,7 +66,7 @@ Liang 是一个**只连 Binance Demo / 公共行情**的现货交易 + 回测分
    来自 `.env`（git 忽略）或 Windows 用户级环境变量。见 [05-conventions](./05-conventions.md#环境变量).
 4. **不要提交** `data/`、`reports/`、`.env`、`node_modules/`、`dist/`、`.venv/`、日志、缓存。
 5. **改前端契约就要同步后端**，反之亦然：契约的单一事实来源是
-   - 后端路由定义（`spot_mvp/api.py`）
+   - 后端路由定义（`liang/api.py`）
    - 前端调用点（`frontend/src/api.js` + `frontend/src/App.vue` / 组件）
    两侧必须一致，见 [06-playbooks](./06-playbooks.md).
 6. **回测报告不直接绑定引擎输出**：UI 只消费规范化的 `BacktestAnalysisReport` JSON。
@@ -78,7 +78,7 @@ Liang 是一个**只连 Binance Demo / 公共行情**的现货交易 + 回测分
 
 ```text
 liang/
-├─ spot_mvp/               # Python 后端（FastAPI + CLI + 回测）
+├─ liang/               # Python 后端（FastAPI + CLI + 回测）
 │  ├─ api.py               #   FastAPI app：所有 HTTP/WS 路由
 │  ├─ binance_gateway.py   #   Binance 公共 REST 网关 + 接口覆盖清单
 │  ├─ cli.py               #   命令行：ping/ticker/account/order/backtest…
@@ -110,6 +110,6 @@ liang/
 ## 相关既有文档（不要重复，注意交叉引用）
 
 - `docs/backtest-ui-architecture.md` —— 回测 UI 信息架构与报告 schema 的既有说明。本指南 [02](./02-backtest.md) 是其超集。
-- `docs/binance_interface_coverage.md` —— Binance 接口覆盖清单（已实现 / next）。与 `spot_mvp/binance_gateway.py:17` 的 `BINANCE_INTERFACE_COVERAGE` 同源。
+- `docs/binance_interface_coverage.md` —— Binance 接口覆盖清单（已实现 / next）。与 `liang/binance_gateway.py:17` 的 `BINANCE_INTERFACE_COVERAGE` 同源。
 
 > 若本指南与代码冲突：**以代码为准**，并顺手修正本指南对应条目。

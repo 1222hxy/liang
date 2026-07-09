@@ -8,7 +8,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from spot_mvp.network import ensure_binance_no_proxy
+from liang.network import ensure_binance_no_proxy
 
 BINANCE_REST_BASE_URL = "https://api.binance.com"
 BINANCE_PUBLIC_DATA_BASE_URL = "https://data.binance.vision/data/spot"
@@ -64,7 +64,7 @@ def date_range(start: date, end: date) -> list[date]:
 
 def fetch_json(url: str) -> Any:
     ensure_binance_no_proxy()
-    request = urllib.request.Request(url, headers={"User-Agent": "spot-mvp/0.1"})
+    request = urllib.request.Request(url, headers={"User-Agent": "liang/0.1"})
     with _urlopen_with_retry(request, timeout=30) as response:
         return json.loads(response.read().decode("utf-8"))
 
@@ -101,7 +101,7 @@ def download_public_zip(
 
     ensure_binance_no_proxy()
     path = output_dir / name
-    request = urllib.request.Request(url, headers={"User-Agent": "spot-mvp/0.1"})
+    request = urllib.request.Request(url, headers={"User-Agent": "liang/0.1"})
     with _urlopen_with_retry(request, timeout=60) as response:
         path.write_bytes(response.read())
     return path

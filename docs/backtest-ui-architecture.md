@@ -70,7 +70,7 @@ This schema is stable enough for the UI and loose enough for future engine integ
 
 ## Backend structure
 
-- `spot_mvp/backtest/analysis.py`
+- `liang/backtest/analysis.py`
   - Report schema builders
   - Binance kline sample-data ingestion
   - Binance kline data preparation and dataset inventory
@@ -78,12 +78,12 @@ This schema is stable enough for the UI and loose enough for future engine integ
   - Mock data generation
   - Trade/equity metric computation
   - CSV/JSON export helpers
-- `spot_mvp/api.py`
+- `liang/api.py`
   - Analysis run list/detail/export/generation endpoints
   - `POST /api/backtests/analysis/prepare-data`
   - `GET /api/backtests/analysis/datasets`
   - `POST /api/backtests/analysis/run-hft`
-- `spot_mvp/cli.py`
+- `liang/cli.py`
   - `backtest analysis-data` to download and validate Binance kline zips
   - `backtest analysis-sample` for UI report generation from Binance or mock data
 
@@ -104,7 +104,7 @@ data/binance/klines/<SYMBOL>/<INTERVAL>/
 Each zip is opened and parsed once so the response can report `fileCount`, `barCount`, and dataset inventory. The same operation is available from the CLI:
 
 ```powershell
-.\.venv\Scripts\python.exe -m spot_mvp backtest analysis-data --symbol BTCUSDT --interval 1h --start-date 2026-07-01 --end-date 2026-07-03
+.\.venv\Scripts\python.exe -m liang backtest analysis-data --symbol BTCUSDT --interval 1h --start-date 2026-07-01 --end-date 2026-07-03
 ```
 
 ## HftBacktest normalization

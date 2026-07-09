@@ -43,11 +43,11 @@
 常用命令速查：
 ```powershell
 # 后端
-.\.venv\Scripts\python.exe -m uvicorn spot_mvp.api:app --host 127.0.0.1 --port 8000
+.\.venv\Scripts\python.exe -m uvicorn liang.api:app --host 127.0.0.1 --port 8000
 # 前端
 cd frontend; npm install; npm run dev
 # CLI
-.\.venv\Scripts\python.exe -m spot_mvp ping|ticker|account|balances|open-orders|test-order|place-order|backtest ...
+.\.venv\Scripts\python.exe -m liang ping|ticker|account|balances|open-orders|test-order|place-order|backtest ...
 # 测试
 .\.venv\Scripts\python.exe -m pytest
 # 构建管理器

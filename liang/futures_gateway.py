@@ -11,7 +11,15 @@ from binance_sdk_derivatives_trading_usds_futures import DerivativesTradingUsdsF
 from binance_sdk_derivatives_trading_usds_futures.rest_api.models import NewOrderResponse
 from dotenv import load_dotenv
 
-from .cli import API_KEY_ENV, API_SECRET_ENV, ConfigError
+from .cli import (
+    API_KEY_ENV,
+    API_SECRET_ENV,
+    LIVE_API_KEY_ENV,
+    LIVE_API_SECRET_ENV,
+    ConfigError,
+)
+from .exchange.modes import TradingMode
+from .exchange.safety import LiveTradingSafety, reject_backtest_network_mode
 from .network import ensure_binance_no_proxy
 
 # USD-M futures demo signing endpoint, mirroring the spot demo-api.binance.com pair.
@@ -22,8 +30,12 @@ FUTURES_LIVE_REST_BASE_URL = "https://fapi.binance.com"
 # Environment → signing base URL. Upper layers pick an environment; the Binance host
 # never gets hardcoded past this adapter boundary.
 FUTURES_REST_BASE_URLS = {
-    "demo": FUTURES_DEMO_REST_BASE_URL,
-    "live": FUTURES_LIVE_REST_BASE_URL,
+    TradingMode.DEMO.value: FUTURES_DEMO_REST_BASE_URL,
+    TradingMode.LIVE.value: FUTURES_LIVE_REST_BASE_URL,
+}
+FUTURES_CREDENTIAL_ENVS = {
+    TradingMode.DEMO.value: (API_KEY_ENV, API_SECRET_ENV),
+    TradingMode.LIVE.value: (LIVE_API_KEY_ENV, LIVE_API_SECRET_ENV),
 }
 # Public futures market data reads from the production fapi host.
 FUTURES_PUBLIC_REST_BASE_URLS = (
@@ -121,24 +133,27 @@ def futures_public_rest_gateway() -> BinanceFuturesPublicRestGateway:
 
 
 def build_futures_client(
-    require_credentials: bool, *, environment: str = "demo"
+    require_credentials: bool,
+    *,
+    environment: TradingMode | str | None = None,
+    safety: LiveTradingSafety | None = None,
 ) -> DerivativesTradingUsdsFutures:
     load_dotenv()
     ensure_binance_no_proxy()
 
-    base_path = FUTURES_REST_BASE_URLS.get(environment)
-    if base_path is None:
-        raise ConfigError(
-            f"Unknown futures environment {environment!r}. "
-            f"Expected one of {sorted(FUTURES_REST_BASE_URLS)}."
-        )
+    mode = TradingMode.parse(environment)
+    reject_backtest_network_mode(mode)
+    resolved_safety = safety if safety is not None else LiveTradingSafety.from_env()
+    resolved_safety.validate_mode(mode)
+    base_path = FUTURES_REST_BASE_URLS[mode.value]
 
-    api_key = os.getenv(API_KEY_ENV)
-    api_secret = os.getenv(API_SECRET_ENV)
+    api_key_env, api_secret_env = FUTURES_CREDENTIAL_ENVS[mode.value]
+    api_key = os.getenv(api_key_env)
+    api_secret = os.getenv(api_secret_env)
 
     if require_credentials and (not api_key or not api_secret):
         raise ConfigError(
-            f"Missing credentials. Set {API_KEY_ENV} and {API_SECRET_ENV} in .env "
+            f"Missing credentials. Set {api_key_env} and {api_secret_env} in .env "
             "or in your shell environment."
         )
 
@@ -178,12 +193,19 @@ def place_futures_order(
     )
 
 
-def futures_response_payload(response: Any) -> dict[str, Any]:
+def futures_response_payload(
+    response: Any,
+    *,
+    environment: TradingMode | str | None = None,
+) -> dict[str, Any]:
     from .cli import to_jsonable
 
+    mode = TradingMode.parse(environment)
+    reject_backtest_network_mode(mode)
     data = response.data()
     return {
-        "baseUrl": FUTURES_DEMO_REST_BASE_URL,
+        "baseUrl": FUTURES_REST_BASE_URLS[mode.value],
+        "mode": mode.value,
         "status": response.status,
         "data": to_jsonable(data),
         "rateLimits": to_jsonable(response.rate_limits),

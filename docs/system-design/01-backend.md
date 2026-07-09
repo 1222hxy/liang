@@ -1,8 +1,8 @@
 # 01 · 后端契约（Backend）
 
-> 后端是所有真值的源头。改后端 = 改契约，必须同步前端。本篇是 `spot_mvp/` 的权威参考。
+> 后端是所有真值的源头。改后端 = 改契约，必须同步前端。本篇是 `liang/` 的权威参考。
 >
-> 入口：`spot_mvp/api.py` 里的 `app = FastAPI(...)`（`api.py:72`）。
+> 入口：`liang/api.py` 里的 `app = FastAPI(...)`（`api.py:72`）。
 
 ---
 
@@ -10,11 +10,11 @@
 
 | 文件 | 职责 |
 |---|---|
-| `spot_mvp/api.py` | FastAPI 应用：**所有** HTTP + WS 路由、DTO、规范化函数、回测任务内存注册表 |
-| `spot_mvp/binance_gateway.py` | `BinancePublicRestGateway`（公共 REST 封装，多 base-url 回退）+ `BINANCE_INTERFACE_COVERAGE` |
-| `spot_mvp/cli.py` | 命令行工具 + `build_client()`（构建 Demo Spot 客户端）+ `to_jsonable()` 序列化 |
-| `spot_mvp/network.py` | `ensure_binance_no_proxy()`：把 Binance 域名加进 `NO_PROXY`，避免本地代理干扰 |
-| `spot_mvp/backtest/*` | 回测子系统，见 [02-backtest](./02-backtest.md) |
+| `liang/api.py` | FastAPI 应用：**所有** HTTP + WS 路由、DTO、规范化函数、回测任务内存注册表 |
+| `liang/binance_gateway.py` | `BinancePublicRestGateway`（公共 REST 封装，多 base-url 回退）+ `BINANCE_INTERFACE_COVERAGE` |
+| `liang/cli.py` | 命令行工具 + `build_client()`（构建 Demo Spot 客户端）+ `to_jsonable()` 序列化 |
+| `liang/network.py` | `ensure_binance_no_proxy()`：把 Binance 域名加进 `NO_PROXY`，避免本地代理干扰 |
+| `liang/backtest/*` | 回测子系统，见 [02-backtest](./02-backtest.md) |
 
 ### 关键常量【现状】
 
@@ -219,11 +219,11 @@ confirm: bool = False                       # /place /cancel-all 必须 true
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 
 # 起后端
-.\.venv\Scripts\python.exe -m uvicorn spot_mvp.api:app --host 127.0.0.1 --port 8000
+.\.venv\Scripts\python.exe -m uvicorn liang.api:app --host 127.0.0.1 --port 8000
 
 # CLI 自测
-.\.venv\Scripts\python.exe -m spot_mvp ping
-.\.venv\Scripts\python.exe -m spot_mvp ticker --symbol BTCUSDT
+.\.venv\Scripts\python.exe -m liang ping
+.\.venv\Scripts\python.exe -m liang ticker --symbol BTCUSDT
 ```
 
 **【验收】** 后端起来后：`GET http://127.0.0.1:8000/api/health` 应回 `status:"ok"`；

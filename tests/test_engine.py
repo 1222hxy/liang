@@ -10,10 +10,10 @@ from __future__ import annotations
 
 import math
 
-from spot_mvp.backtest.engine import EngineConfig, run_backtest
-from spot_mvp.backtest.engine.broker import Broker, CostModel, ExchangeRules
-from spot_mvp.backtest.engine import indicators
-from spot_mvp.backtest.engine.strategy import Decision, Strategy
+from liang.backtest.engine import EngineConfig, run_backtest
+from liang.backtest.engine.broker import Broker, CostModel, ExchangeRules
+from liang.backtest.engine import indicators
+from liang.backtest.engine.strategy import Decision, Strategy
 
 
 def _bars(closes, *, start=1_700_000_000, step=3600, spread=0.5, volume=1000.0):

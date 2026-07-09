@@ -114,7 +114,7 @@ cmd //c "C:\Users\<user>\AppData\Roaming\npm\chrome-devtools-mcp.cmd" --help
 
 启用并重启会话后，Agent 会多出 chrome-devtools 系列工具。核对前端的标准动作：
 
-1. 确保 dev server 在跑（本项目：`frontend` 下 `npm run dev`，:7586；后端 `uvicorn spot_mvp.api:app --port 8000`）。
+1. 确保 dev server 在跑（本项目：`frontend` 下 `npm run dev`，:7586；后端 `uvicorn liang.api:app --port 8000`）。
 2. 用工具 `navigate` 打开 `http://127.0.0.1:7586/?view=market`。
 3. `take_snapshot` / 截图 核对渲染；`resize` 到不同视口验证响应式（如 1280/1536/768）。
 4. 需要时读 `list_console_messages` / `list_network_requests` 排查报错。

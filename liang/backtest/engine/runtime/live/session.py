@@ -30,6 +30,7 @@ class LiveRuntimeSession:
 
     def __init__(self, symbol: str, *, environment: str = "demo", interval: str = "1m",
                  allow_orders: bool = False, adapter: Any = None,
+                 live_confirmation: str | None = None,
                  fee_maker: float = 0.0002, fee_taker: float = 0.0004,
                  klines_limit: int = 500, drop_unclosed: bool = True,
                  params: dict[str, Any] | None = None) -> None:
@@ -41,14 +42,18 @@ class LiveRuntimeSession:
         if adapter is None:
             # Lazy import keeps the SDK/adapter out of the module load path for
             # callers that only touch providers/orders (and offline tests).
-            from spot_mvp.futures_adapter import FuturesExchangeAdapter
-            adapter = FuturesExchangeAdapter(environment=environment)
+            from liang.exchange import MarketType, configured_exchange_adapter
+            adapter = configured_exchange_adapter(
+                MarketType.USDM_FUTURES,
+                mode=environment,
+            )
         self._adapter = adapter
 
         self._data = LiveDataProvider(symbol)
         self._account = LiveAccountProvider(fee_maker=fee_maker, fee_taker=fee_taker)
         self._positions = LivePositionProvider(symbol)
         self._gateway = LiveOrderGateway(adapter, symbol, dry_run=not allow_orders,
+                                         live_confirmation=live_confirmation,
                                          fee_maker=fee_maker, fee_taker=fee_taker)
         self._orders_facade = OrdersFacade(self._gateway)
         self._ctx = RuntimeContext(

@@ -13,9 +13,9 @@ from copy import deepcopy
 
 import pytest
 
-from spot_mvp.backtest.analysis import STRATEGY_PRESETS, build_mock_price_bars
-from spot_mvp.backtest.engine.metrics import max_drawdown
-from spot_mvp.backtest.validation.montecarlo import (
+from liang.backtest.analysis import STRATEGY_PRESETS, build_mock_price_bars
+from liang.backtest.engine.metrics import max_drawdown
+from liang.backtest.validation.montecarlo import (
     _bar_returns,
     _bars_from_bootstrapped_returns,
     _block_bootstrap_returns,

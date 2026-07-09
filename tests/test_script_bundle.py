@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from spot_mvp.backtest.analysis import (
+from liang.backtest.analysis import (
     build_analysis_report,
     build_mock_price_bars,
     generate_analysis_bundle,

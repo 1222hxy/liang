@@ -107,7 +107,7 @@ class Strategy:
 ### 2.4 用户怎么写一个合约策略（目标使用姿势）
 
 ```python
-# spot_mvp/backtest/engine/strategies_futures.py （用户往这里加，或单独文件后 register）
+# liang/backtest/engine/strategies_futures.py （用户往这里加，或单独文件后 register）
 class MyFundingCarry(Strategy):
     id = "my-funding-carry"; name = "..."; market = "futures"
     def prepare(self, ctx):
@@ -265,8 +265,8 @@ register_strategy(MyFundingCarry.id, lambda p: MyFundingCarry(p))
 | 逐笔插拔 | `backtest/hft_runner.py` | 加 `run_strategy_replay(strategy, ...)`：用 Python 驱动 HftBacktest 调 `decide`（njit 为可选快路，见 §8） |
 | 数据 | `backtest/binance_data.py` + 新 `futures_data.py` | §4 funding/markprice/bracket 下载 |
 | 报告 | `backtest/analysis.py` | `build_analysis_report*` 加 §5 合约字段；`STRATEGY_PRESETS` 支持 `market/leverage/marginMode`；`simulate_strategy` 按 `market` 分派到合约引擎 |
-| API | `spot_mvp/api.py` | `BacktestHftRunRequest` 加合约参数；`/api/backtests/analysis/prepare-data` 支持 futures；（可选）新 `/api/futures-backtests/*` |
-| CLI | `spot_mvp/cli.py` | 加 `backtest futures-data`；`analysis-sample` 支持合约 preset |
+| API | `liang/api.py` | `BacktestHftRunRequest` 加合约参数；`/api/backtests/analysis/prepare-data` 支持 futures；（可选）新 `/api/futures-backtests/*` |
+| CLI | `liang/cli.py` | 加 `backtest futures-data`；`analysis-sample` 支持合约 preset |
 | 前端 | `frontend/src/components/backtest/*` | 交易账本认 SHORT；KPI 加 funding/杠杆/强平；新 series 图（可后置） |
 | 测试 | `tests/` | §9 每项财经计算配已知输入→已知输出断言 |
 

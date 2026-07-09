@@ -1,27 +1,48 @@
 # Liang
 
-Minimal Binance Spot MVP for the Binance demo API.
+Trading workbench with spot, USD-M futures, backtest, and strategy-runtime
+workflows. Exchange connectivity defaults to simulated/demo trading.
 
-This project is wired to:
-
-```text
-https://demo-api.binance.com
-```
-
-It does not use `https://testnet.binance.vision`.
+Exchange access is resolved by `venue + market + mode` through a swappable
+adapter registry. Binance is the first adapter. Supported modes are `backtest`,
+`demo`, and `live`; network clients cannot be created in `backtest` mode, and
+`demo` is the default.
 
 ## Environment Variables
 
-The project uses product-neutral variable names for Binance demo credentials:
+Select the venue and mode explicitly when needed:
+
+```text
+LIANG_EXCHANGE=binance
+LIANG_TRADING_MODE=demo
+```
+
+Binance demo credentials use:
 
 ```text
 BINANCE_DEMO_API_KEY=replace-with-binance-demo-api-key
 BINANCE_DEMO_API_SECRET=replace-with-binance-demo-api-secret
 ```
 
-Use Binance demo credentials only. Do not use live Binance account credentials in this repository.
-
 These names are intentionally not spot-specific. Binance spot and futures demo/testnet workflows can use the same Binance credential pair for the same environment. The app now calls both Spot demo endpoints (`demo-api.binance.com`) and USD-M Futures demo endpoints (`demo-fapi.binance.com`); the same `BINANCE_DEMO_API_KEY`/`BINANCE_DEMO_API_SECRET` pair works for both.
+
+Live mode uses a separate credential pair and is fail-closed:
+
+```text
+LIANG_TRADING_MODE=live
+LIANG_LIVE_TRADING_ENABLED=true
+LIANG_LIVE_CONFIRMATION=ENABLE_LIANG_LIVE_TRADING
+LIANG_LIVE_MAX_ORDER_NOTIONAL=1000
+LIANG_LIVE_MAX_LEVERAGE=10
+BINANCE_LIVE_API_KEY=replace-with-live-api-key
+BINANCE_LIVE_API_SECRET=replace-with-live-api-secret
+```
+
+Setting `confirm=true` is not enough to authorize a live write. Every live
+order or account-changing request must also provide
+`liveConfirmation=ENABLE_LIANG_LIVE_TRADING`, and orders remain bounded by the
+configured notional and leverage limits. Keep live values in a local `.env` or
+shell environment only.
 
 ## Option 1: Local `.env`
 
@@ -107,15 +128,16 @@ smallest possible footprint.
 
 ## Commands
 
-Account, balance, and order-validation commands use `https://demo-api.binance.com`.
+Account, balance, and order-validation commands use the configured adapter.
+With the default configuration they use `https://demo-api.binance.com`.
 Backtest commands are read-only market-data workflows described below.
 
 ```powershell
-.\.venv\Scripts\python.exe -m spot_mvp ping
-.\.venv\Scripts\python.exe -m spot_mvp ticker --symbol BTCUSDT
-.\.venv\Scripts\python.exe -m spot_mvp account --nonzero-only
-.\.venv\Scripts\python.exe -m spot_mvp balances --nonzero-only
-.\.venv\Scripts\python.exe -m spot_mvp open-orders --symbol BTCUSDT
+.\.venv\Scripts\python.exe -m liang ping
+.\.venv\Scripts\python.exe -m liang ticker --symbol BTCUSDT
+.\.venv\Scripts\python.exe -m liang account --nonzero-only
+.\.venv\Scripts\python.exe -m liang balances --nonzero-only
+.\.venv\Scripts\python.exe -m liang open-orders --symbol BTCUSDT
 ```
 
 ## 合约 (USD-M Futures)
@@ -130,8 +152,9 @@ Data sources mirror the spot design:
 - **Public market data** (`/api/futures/*` klines, depth, ticker24, mark-price,
   symbols, symbol-info) reads from production `https://fapi.binance.com`.
 - **Signed account/order calls** (account, positions, orders, leverage,
-  margin-type, position-mode) go to `https://demo-fapi.binance.com` using the same
-  `BINANCE_DEMO_API_KEY`/`BINANCE_DEMO_API_SECRET` pair.
+  margin-type, position-mode) use the configured futures adapter. Demo mode uses
+  `https://demo-fapi.binance.com`; live mode uses the separately gated live
+  endpoint and live credentials.
 - **Live streams** (`/ws/futures`) connect to `wss://fstream.binancefuture.com`
   first, then fall back to `wss://fstream.binance.com`. The `binancefuture.com`
   host serves the same production stream payloads and is reachable in environments
@@ -139,7 +162,8 @@ Data sources mirror the spot design:
 
 The order ticket reads the account's actual position mode: it sends
 `positionSide=LONG/SHORT` in hedge mode and `BOTH` (with `reduceOnly` on close) in
-one-way mode. Orders require `confirm=true`, like the spot demo order paths.
+one-way mode. Orders require `confirm=true`; live writes additionally require the
+live confirmation phrase and configured safety limits.
 
 ## HftBacktest Spot Replay
 
@@ -164,33 +188,33 @@ working local workaround:
 Download public Spot data and symbol rules:
 
 ```powershell
-.\.venv\Scripts\python.exe -m spot_mvp backtest fetch-spot-data --symbol BTCUSDT --dataset aggTrades --start-date 2026-07-01 --end-date 2026-07-01 --exchange-info --output-dir data/binance
+.\.venv\Scripts\python.exe -m liang backtest fetch-spot-data --symbol BTCUSDT --dataset aggTrades --start-date 2026-07-01 --end-date 2026-07-01 --exchange-info --output-dir data/binance
 ```
 
 For true order-book replay, collect a current Spot depth/trade feed:
 
 ```powershell
-.\.venv\Scripts\python.exe -m spot_mvp backtest collect-spot-feed --symbol BTCUSDT --duration-seconds 60 --output data/binance/raw/BTCUSDT-feed.jsonl
+.\.venv\Scripts\python.exe -m liang backtest collect-spot-feed --symbol BTCUSDT --duration-seconds 60 --output data/binance/raw/BTCUSDT-feed.jsonl
 ```
 
 Convert the collected JSONL to HftBacktest npz format:
 
 ```powershell
-.\.venv\Scripts\python.exe -m spot_mvp backtest prepare-hft-data --input data/binance/raw/BTCUSDT-feed.jsonl --output data/hft/BTCUSDT-feed.npz
+.\.venv\Scripts\python.exe -m liang backtest prepare-hft-data --input data/binance/raw/BTCUSDT-feed.jsonl --output data/hft/BTCUSDT-feed.npz
 ```
 
 Run the first replay probe and report it:
 
 ```powershell
-.\.venv\Scripts\python.exe -m spot_mvp backtest run --data data/hft/BTCUSDT-feed.npz --output reports/BTCUSDT-bbo.npz --tick-size 0.01 --lot-size 0.00001 --maker-fee 0.001 --taker-fee 0.001
-.\.venv\Scripts\python.exe -m spot_mvp backtest report --kind bbo --input reports/BTCUSDT-bbo.npz
+.\.venv\Scripts\python.exe -m liang backtest run --data data/hft/BTCUSDT-feed.npz --output reports/BTCUSDT-bbo.npz --tick-size 0.01 --lot-size 0.00001 --maker-fee 0.001 --taker-fee 0.001
+.\.venv\Scripts\python.exe -m liang backtest report --kind bbo --input reports/BTCUSDT-bbo.npz
 ```
 
 Run a minimal post-only maker strategy:
 
 ```powershell
-.\.venv\Scripts\python.exe -m spot_mvp backtest run-tiny-maker --data data/hft/BTCUSDT-feed.npz --output reports/BTCUSDT-tiny-maker.npz --tick-size 0.01 --lot-size 0.00001 --maker-fee 0.001 --taker-fee 0.001 --order-qty 0.0001
-.\.venv\Scripts\python.exe -m spot_mvp backtest report --kind strategy --input reports/BTCUSDT-tiny-maker.npz
+.\.venv\Scripts\python.exe -m liang backtest run-tiny-maker --data data/hft/BTCUSDT-feed.npz --output reports/BTCUSDT-tiny-maker.npz --tick-size 0.01 --lot-size 0.00001 --maker-fee 0.001 --taker-fee 0.001 --order-qty 0.0001
+.\.venv\Scripts\python.exe -m liang backtest report --kind strategy --input reports/BTCUSDT-tiny-maker.npz
 ```
 
 The tiny strategy cancels old quotes each step, then posts one buy at best bid
@@ -216,13 +240,13 @@ Prepare Binance kline data explicitly:
 ```powershell
 $env:HTTP_PROXY='http://127.0.0.1:7897'
 $env:HTTPS_PROXY='http://127.0.0.1:7897'
-.\.venv\Scripts\python.exe -m spot_mvp backtest analysis-data --symbol BTCUSDT --interval 1h --start-date 2026-07-01 --end-date 2026-07-03
+.\.venv\Scripts\python.exe -m liang backtest analysis-data --symbol BTCUSDT --interval 1h --start-date 2026-07-01 --end-date 2026-07-03
 ```
 
 Generate UI reports from the prepared Binance data:
 
 ```powershell
-.\.venv\Scripts\python.exe -m spot_mvp backtest analysis-sample --symbol BTCUSDT --interval 1h --start-date 2026-07-01 --end-date 2026-07-03 --initial-capital 10000
+.\.venv\Scripts\python.exe -m liang backtest analysis-sample --symbol BTCUSDT --interval 1h --start-date 2026-07-01 --end-date 2026-07-03 --initial-capital 10000
 ```
 
 The web API exposes the same workflow:
@@ -247,18 +271,21 @@ served from a static or proxy port.
 Validate an order without sending it to the matching engine:
 
 ```powershell
-.\.venv\Scripts\python.exe -m spot_mvp test-order --symbol BTCUSDT --side BUY --type MARKET --quote-order-qty 20
+.\.venv\Scripts\python.exe -m liang test-order --symbol BTCUSDT --side BUY --type MARKET --quote-order-qty 20
 ```
 
-Place an order on the demo API only:
+Place an order in the default demo mode:
 
 ```powershell
-.\.venv\Scripts\python.exe -m spot_mvp place-order --symbol BTCUSDT --side BUY --type MARKET --quote-order-qty 20 --yes
+.\.venv\Scripts\python.exe -m liang place-order --symbol BTCUSDT --side BUY --type MARKET --quote-order-qty 20 --yes
 ```
 
 ## Safety Notes
 
 - Keep credentials in local environment variables or an untracked `.env` file.
 - Never commit secrets, account identifiers, `.env`, logs, caches, or virtual environment files.
-- Use Binance demo keys only unless the project scope is explicitly changed.
-- Do not add live trading, mainnet order execution, or real-account integration without an explicit scope change.
+- Demo trading remains the default mode.
+- Live trading requires explicit mode selection, a separate enable flag, a
+  confirmation phrase, and configured safety limits.
+- Live and demo credentials use separate environment variable names.
+- Backtest mode cannot create a network exchange adapter.

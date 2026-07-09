@@ -14,8 +14,8 @@ from copy import deepcopy
 
 import pytest
 
-from spot_mvp.backtest.analysis import STRATEGY_PRESETS, build_mock_price_bars
-from spot_mvp.backtest.validation.walkforward import (
+from liang.backtest.analysis import STRATEGY_PRESETS, build_mock_price_bars
+from liang.backtest.validation.walkforward import (
     _generate_folds,
     _merge_params,
     _select_best_on_is,

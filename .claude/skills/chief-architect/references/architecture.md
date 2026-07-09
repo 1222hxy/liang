@@ -12,12 +12,12 @@ Orchestration (Go)          workbench-manager (Wails GUI) / workbenchctl (TUI)
   cmd/                      读 config.toml，注入 LIANG_* 环境变量，启停 backend+frontend
         │
         ▼
-Backend (Python/FastAPI)    spot_mvp/  uvicorn :8000
-  spot_mvp/api.py             所有 HTTP/WS 路由；把 Binance 原始响应 normalize 成稳定 DTO
-  spot_mvp/binance_gateway    现货公共 REST 网关（唯一出口）
-  spot_mvp/futures_gateway    合约公共 REST 网关 + Demo 签名客户端
-  spot_mvp/cli.py             CLI + build_client(demo 签名)
-  spot_mvp/backtest/          回测子系统（见 finance-quant.md）
+Backend (Python/FastAPI)    liang/  uvicorn :8000
+  liang/api.py             所有 HTTP/WS 路由；把 Binance 原始响应 normalize 成稳定 DTO
+  liang/binance_gateway    现货公共 REST 网关（唯一出口）
+  liang/futures_gateway    合约公共 REST 网关 + Demo 签名客户端
+  liang/cli.py             CLI + build_client(demo 签名)
+  liang/backtest/          回测子系统（见 finance-quant.md）
         │  HTTP + WS
         ▼
 Frontend (Vue 3/Vite)       frontend/src/  vite dev :7584/5173

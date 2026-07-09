@@ -11,14 +11,14 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
-from spot_mvp.backtest.engine.runtime.live import (
+from liang.backtest.engine.runtime.live import (
     LiveOrderGateway,
     LiveRuntimeSession,
     account_view_from_dict,
     intent_to_futures_payload,
     position_view_from_dict,
 )
-from spot_mvp.backtest.engine.runtime.types import OrderIntent, OrderStatus
+from liang.backtest.engine.runtime.types import OrderIntent, OrderStatus
 
 
 def _bars(n: int, start: float = 100.0) -> list[list[Any]]:
@@ -37,7 +37,7 @@ class FakeAdapter:
     def __init__(self, *, klines_rows, mark=61000.0, funding=0.0001,
                  account=None, positions=None) -> None:
         # klines()/mark_price() map raw rows the way the real adapter does.
-        from spot_mvp.futures_adapter import normalize_futures_kline_bar
+        from liang.futures_adapter import normalize_futures_kline_bar
         self._bars = [normalize_futures_kline_bar(r) for r in klines_rows]
         self._mark = mark
         self._funding = funding

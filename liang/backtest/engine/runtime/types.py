@@ -4,7 +4,7 @@ These are the engine-agnostic data types a strategy sees and produces when it
 runs on the *imperative* runtime: it calls ``ctx.orders.place(OrderIntent)`` and
 reads back ``OrderView`` / ``AccountView`` / ``PositionView`` snapshots. They are
 deliberately plain dataclasses (no engine imports) so the same contract can back
-a future Binance demo/testnet adapter unchanged — see
+backtest, demo, or live exchange adapters unchanged — see
 ``docs/strategy-engine-implementation-plan.md`` §4 and the deep-research report's
 ``ctx.*`` tables.
 
@@ -63,7 +63,7 @@ class OrderStatus(str, Enum):
 
 
 OrderSide = str          # "BUY" | "SELL"
-OrderType = str          # "MARKET" | "LIMIT" (STOP variants reserved for later)
+OrderType = str          # "MARKET" | "LIMIT" | STOP/TAKE_PROFIT variants
 PositionSideT = str      # "BOTH" | "LONG" | "SHORT"
 
 
@@ -72,10 +72,10 @@ class OrderIntent:
     """A strategy's request to trade, expressed through ``ctx.orders.place``.
 
     Cross-market by design (spot + usdm_futures); the adapter maps it to a
-    venue request. This increment's runtime honours MARKET / LIMIT, ``post_only``
-    (GTX/maker-only), ``reduce_only`` and ``close_position``; the remaining
-    fields are carried for forward-compatibility and validated but not all acted
-    on yet (STOP/TP triggers land with the order-type expansion).
+    venue request. This runtime honours MARKET / LIMIT, STOP/TAKE_PROFIT
+    variants, ``post_only`` (GTX/maker-only), ``reduce_only`` and
+    ``close_position``; the remaining fields are carried for forward-
+    compatibility and validated but not all acted on yet.
     """
 
     symbol: str

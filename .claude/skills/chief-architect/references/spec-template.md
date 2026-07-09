@@ -17,15 +17,15 @@
 ## 2. 背景与现状定位
 - 涉及的层：☐ Backend ☐ Frontend ☐ Orchestration ☐ Backtest
 - 相关现有代码（符号/路由，非行号）：
-  - `spot_mvp/...` <做什么>
+  - `liang/...` <做什么>
   - `frontend/src/...` <做什么>
 - 相关文档：`docs/system-design/<0x>.md` <哪节>
 
 ## 3. 要改的文件清单（精确、跨层列全）
 | 文件 | 符号/路由 | 改什么 |
 |---|---|---|
-| `spot_mvp/api.py` | `<route>` | <加 DTO / route / normalize> |
-| `spot_mvp/...` | `<fn>` | <...> |
+| `liang/api.py` | `<route>` | <加 DTO / route / normalize> |
+| `liang/...` | `<fn>` | <...> |
 | `frontend/src/api.js` | `<call>` | <调用点> |
 | `frontend/src/...` | `<component>` | <消费字段> |
 | `tests/...` | — | <断言> |

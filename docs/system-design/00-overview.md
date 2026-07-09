@@ -47,7 +47,7 @@ Liang Trading Workbench 是一个**面向 Binance Demo 环境的现货交易与�
            ▼                                        ▼
 ┌────────────────────────────┐        ┌────────────────────────────────┐
 │  Backend  (Python/FastAPI) │        │  Frontend  (Vue 3/Vite)        │
-│  spot_mvp/api.py           │        │  frontend/src/App.vue          │
+│  liang/api.py           │        │  frontend/src/App.vue          │
 │  uvicorn :8000             │◀──────▶│  vite dev :7584 (或 5173)      │
 │                            │  HTTP  │                                │
 │  /api/market/*  公共行情    │  + WS  │  api.js: 当前 origin → 8000 回退 │
@@ -68,7 +68,7 @@ Liang Trading Workbench 是一个**面向 Binance Demo 环境的现货交易与�
 
 **关键分层原则**【约束】：
 - 前端**只**调本地后端路由，**绝不**直连 Binance。见 `docs/binance_interface_coverage.md:67`。
-- 所有 Binance 公共 REST 走 `spot_mvp.binance_gateway.BinancePublicRestGateway`（`spot_mvp/binance_gateway.py:93`）。
+- 所有 Binance 公共 REST 走 `liang.binance_gateway.BinancePublicRestGateway`（`liang/binance_gateway.py:93`）。
 - 后端把 Binance 原始响应**规范化**成稳定 DTO 再给前端。
 
 ---
@@ -77,14 +77,14 @@ Liang Trading Workbench 是一个**面向 Binance Demo 环境的现货交易与�
 
 | 进程 | 启动命令 | 默认端口 | 由谁启动 |
 |---|---|---|---|
-| backend | `.\.venv\Scripts\python.exe -m uvicorn spot_mvp.api:app --host {host} --port {port}` | **8000** | manager / ctl / 手动 |
+| backend | `.\.venv\Scripts\python.exe -m uvicorn liang.api:app --host {host} --port {port}` | **8000** | manager / ctl / 手动 |
 | frontend (dev) | `npm.cmd run dev` | **7584**（`config.toml`）/ 7586（`app.go` 默认）/ 5173（Vite 默认 & ctl） | manager / ctl / 手动 |
 
 > ⚠️ **端口有三处来源，值不一致**【现状 · 注意】：
 > - `config.toml:19` frontend port = **7584**
 > - `cmd/workbench-manager/app.go` 默认 = **7586**（`defaultConfig`）
 > - `cmd/workbenchctl/main.go:23` 固定 = **5173**
-> - 后端 CORS 白名单（`spot_mvp/api.py:75`）放行 5173 / 7584 / 7586。
+> - 后端 CORS 白名单（`liang/api.py:75`）放行 5173 / 7584 / 7586。
 >
 > 改端口时**四处都要顾到**：`config.toml`、`app.go` 默认、`workbenchctl` 常量、`api.py` CORS。
 > 见 [06-playbooks](./06-playbooks.md#改端口).
@@ -105,14 +105,14 @@ Liang Trading Workbench 是一个**面向 Binance Demo 环境的现货交易与�
   └─ 实时推送:  WS /ws/market?symbol&interval&depth&include{Depth,Trades,Kline}
                  → 后端连 Binance 公共 WS（combined stream）→ 规范化 → 转发给浏览器
 ```
-- 后端 WS 处理：`spot_mvp/api.py:297` `market_ws`，上游连接 `connect_public_market_stream`（`api.py:362`）。
+- 后端 WS 处理：`liang/api.py:297` `market_ws`，上游连接 `connect_public_market_stream`（`api.py:362`）。
 - 前端 WS 客户端：`frontend/src/App.vue:871` `connectMarketStream`，带指数退避重连。
 
 ### 4.2 Demo 交易（需凭证）
 
 ```text
 App.vue 下单票 → POST /api/orders/test | /api/orders/place | /api/orders/cancel-all
-  → 后端 build_client(require_credentials=True) （spot_mvp/cli.py:34）
+  → 后端 build_client(require_credentials=True) （liang/cli.py:34）
   → binance-sdk-spot Spot 客户端，base_path = demo-api.binance.com（签名）
   → 规范化响应 → 前端
 ```
@@ -146,7 +146,7 @@ App.vue 下单票 → POST /api/orders/test | /api/orders/place | /api/orders/ca
 | 编排 | Wails GUI + 终端 TUI，本机启停 | —— |
 | 多用户 / 鉴权 | 无（单机单用户） | 非目标 |
 
-> **【现状 · 易错点】** `POST /api/backtests` 创建的「任务」在 `build_backtest_task`（`spot_mvp/api.py:1193`）里
+> **【现状 · 易错点】** `POST /api/backtests` 创建的「任务」在 `build_backtest_task`（`liang/api.py:1193`）里
 > **一次性同步跑完**，把进度/日志/成交事件**预先塞进 `task["events"]`**；`/stream` 只是把这批事件按 SSE 依次吐出，
 > 并非实时。改造成真异步时要重写这套机制。任务只存**内存** `BACKTEST_TASKS`（`api.py:70`），重启即丢。
 

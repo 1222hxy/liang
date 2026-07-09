@@ -95,7 +95,7 @@ func defaultConfigNoNormalize() Config {
 			StopTimeoutSec:     10,
 			Workdir:            ".",
 			Command:            `.\.venv\Scripts\python.exe`,
-			Args:               []string{"-m", "uvicorn", "spot_mvp.api:app", "--host", "{host}", "--port", "{port}"},
+			Args:               []string{"-m", "uvicorn", "liang.api:app", "--host", "{host}", "--port", "{port}"},
 		},
 		Frontend: ServiceConfig{
 			Enabled:            true,
@@ -154,12 +154,12 @@ func ProjectRoot() (string, error) {
 		return "", err
 	}
 	for {
-		if exists(filepath.Join(wd, "spot_mvp")) && exists(filepath.Join(wd, "frontend")) {
+		if exists(filepath.Join(wd, "liang")) && exists(filepath.Join(wd, "frontend")) {
 			return wd, nil
 		}
 		parent := filepath.Dir(wd)
 		if parent == wd {
-			return "", errors.New("could not find project root with spot_mvp and frontend directories")
+			return "", errors.New("could not find project root with liang and frontend directories")
 		}
 		wd = parent
 	}

@@ -19,13 +19,18 @@ in a later pass; the normalized dicts returned here are their single source.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from .cli import to_jsonable
+from .exchange.modes import MarketType, TradingMode
+from .exchange.safety import LiveTradingSafety, reject_backtest_network_mode
 from .futures_gateway import (
     FUTURES_DEMO_REST_BASE_URL,
+    FUTURES_CREDENTIAL_ENVS,
+    FUTURES_REST_BASE_URLS,
     build_futures_client,
+    futures_response_payload,
     futures_public_rest_gateway,
     place_futures_order,
 )
@@ -43,7 +48,7 @@ def _optional_int(value: Any) -> int | None:
     return int(value)
 
 
-# ─── Normalizers (single source; re-exported by spot_mvp.api) ───────────────
+# ─── Normalizers (single source; re-exported by liang.api) ───────────────
 
 
 def normalize_futures_trade(data: dict[str, Any]) -> dict[str, Any]:
@@ -121,10 +126,16 @@ def normalize_futures_mark_price(data: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def normalize_futures_account(data: dict[str, Any]) -> dict[str, Any]:
+def normalize_futures_account(
+    data: dict[str, Any],
+    *,
+    base_url: str = FUTURES_DEMO_REST_BASE_URL,
+    mode: TradingMode | str = TradingMode.DEMO,
+) -> dict[str, Any]:
     assets = data.get("assets", []) if isinstance(data.get("assets"), list) else []
     return {
-        "baseUrl": FUTURES_DEMO_REST_BASE_URL,
+        "baseUrl": base_url,
+        "mode": TradingMode.parse(mode).value,
         "totalWalletBalance": _optional_float(data.get("totalWalletBalance")) or 0.0,
         "totalMarginBalance": _optional_float(data.get("totalMarginBalance")) or 0.0,
         "totalUnrealizedProfit": _optional_float(data.get("totalUnrealizedProfit")) or 0.0,
@@ -253,15 +264,68 @@ class FuturesExchangeAdapter:
     ``funding_rate_history`` is public and needs no credentials.
     """
 
-    environment: str = "demo"
+    environment: TradingMode | str = TradingMode.DEMO
+    safety: LiveTradingSafety = field(default_factory=LiveTradingSafety.from_env)
+    venue: str = field(default="binance", init=False)
+    market: MarketType = field(default=MarketType.USDM_FUTURES, init=False)
+
+    def __post_init__(self) -> None:
+        self.environment = TradingMode.parse(self.environment)
+        reject_backtest_network_mode(self.environment)
+        self.safety.validate_mode(self.environment)
+
+    @property
+    def mode(self) -> TradingMode:
+        return self.environment
+
+    @property
+    def base_url(self) -> str:
+        return FUTURES_REST_BASE_URLS[self.mode.value]
+
+    @property
+    def credential_env_names(self) -> tuple[str, str]:
+        return FUTURES_CREDENTIAL_ENVS[self.mode.value]
+
+    def client(self, *, require_credentials: bool = True):
+        return build_futures_client(
+            require_credentials=require_credentials,
+            environment=self.mode,
+            safety=self.safety,
+        )
 
     def _client(self):
-        return build_futures_client(require_credentials=True, environment=self.environment)
+        return self.client(require_credentials=True)
+
+    def public(self):
+        return futures_public_rest_gateway()
+
+    def response_payload(self, response: Any) -> dict[str, Any]:
+        return futures_response_payload(response, environment=self.mode)
+
+    def validate_write(
+        self,
+        *,
+        confirmation: str | None,
+        order_notional: float | None = None,
+        leverage: float | None = None,
+        reduces_exposure: bool = False,
+    ) -> None:
+        self.safety.validate_write(
+            self.mode,
+            confirmation=confirmation,
+            order_notional=order_notional,
+            leverage=leverage,
+            reduces_exposure=reduces_exposure,
+        )
 
     # --- signed account/position/order reads ---------------------------------
     def account(self) -> dict[str, Any]:
         data = to_jsonable(self._client().rest_api.account_information_v3().data())
-        return normalize_futures_account(data if isinstance(data, dict) else {})
+        return normalize_futures_account(
+            data if isinstance(data, dict) else {},
+            base_url=self.base_url,
+            mode=self.mode,
+        )
 
     def positions(self, *, symbol: str | None = None) -> list[dict[str, Any]]:
         kwargs = {"symbol": symbol} if symbol else {}
@@ -275,13 +339,23 @@ class FuturesExchangeAdapter:
         rows = rows if isinstance(rows, list) else []
         return [normalize_futures_order(item) for item in rows]
 
+    def position_mode(self) -> dict[str, Any]:
+        data = to_jsonable(self._client().rest_api.get_current_position_mode().data())
+        data = data if isinstance(data, dict) else {}
+        return {"dualSidePosition": bool(data.get("dualSidePosition"))}
+
+    def order_history(self, *, symbol: str, limit: int = 100) -> list[dict[str, Any]]:
+        rows = to_jsonable(self._client().rest_api.all_orders(symbol=symbol, limit=limit).data())
+        rows = rows if isinstance(rows, list) else []
+        return [normalize_futures_order(item) for item in rows]
+
     # --- public market reads -------------------------------------------------
     async def mark_price(self, *, symbol: str) -> dict[str, Any]:
-        payload = await futures_public_rest_gateway().premium_index(symbol=symbol)
+        payload = await self.public().premium_index(symbol=symbol)
         return normalize_futures_mark_price(payload if isinstance(payload, dict) else {})
 
     async def klines(self, *, symbol: str, interval: str, limit: int = 500) -> list[dict[str, Any]]:
-        rows = await futures_public_rest_gateway().klines(symbol=symbol, interval=interval, limit=limit)
+        rows = await self.public().klines(symbol=symbol, interval=interval, limit=limit)
         return [normalize_futures_kline_bar(item) for item in rows]
 
     # --- signed reads ---------------------------------------------------------
@@ -312,15 +386,112 @@ class FuturesExchangeAdapter:
 
     # --- public reads ---------------------------------------------------------
     async def funding_rate_history(self, *, symbol: str, limit: int = 100) -> list[dict[str, Any]]:
-        payload = await futures_public_rest_gateway().funding_rate(symbol=symbol, limit=limit)
+        payload = await self.public().funding_rate(symbol=symbol, limit=limit)
         return [normalize_futures_funding_rate(item) for item in payload]
 
     # --- writes ---------------------------------------------------------------
-    def place_order(self, payload: dict[str, Any]) -> Any:
+    def place_order(
+        self,
+        payload: dict[str, Any],
+        *,
+        live_confirmation: str | None = None,
+        reference_price: float | None = None,
+    ) -> Any:
         """Place an order from a pre-built /fapi/v1/order payload (snake_case keys)."""
+        quantity = _optional_float(payload.get("quantity"))
+        reference_price = (
+            _optional_float(payload.get("price"))
+            or _optional_float(payload.get("stop_price"))
+            or _optional_float(reference_price)
+        )
+        notional = (
+            quantity * reference_price
+            if quantity is not None and reference_price is not None
+            else None
+        )
+        self.validate_write(
+            confirmation=live_confirmation,
+            order_notional=notional,
+            reduces_exposure=_truthy(payload.get("reduce_only"))
+            or _truthy(payload.get("close_position")),
+        )
         return place_futures_order(self._client(), payload)
 
-    def cancel_order(self, *, symbol: str, order_id: int, recv_window: int | None = None) -> Any:
+    def cancel_order(
+        self,
+        *,
+        symbol: str,
+        order_id: int,
+        recv_window: int | None = None,
+        live_confirmation: str | None = None,
+    ) -> Any:
+        self.validate_write(confirmation=live_confirmation, reduces_exposure=True)
         return self._client().rest_api.cancel_order(
             symbol=symbol, order_id=order_id, recv_window=recv_window
         )
+
+    def cancel_all_orders(
+        self,
+        *,
+        symbol: str,
+        recv_window: int | None = None,
+        live_confirmation: str | None = None,
+    ) -> Any:
+        self.validate_write(confirmation=live_confirmation, reduces_exposure=True)
+        return self._client().rest_api.cancel_all_open_orders(
+            symbol=symbol,
+            recv_window=recv_window,
+        )
+
+    def change_leverage(
+        self,
+        *,
+        symbol: str,
+        leverage: int,
+        recv_window: int | None = None,
+        live_confirmation: str | None = None,
+    ) -> Any:
+        self.validate_write(
+            confirmation=live_confirmation,
+            leverage=leverage,
+            reduces_exposure=True,
+        )
+        return self._client().rest_api.change_initial_leverage(
+            symbol=symbol,
+            leverage=leverage,
+            recv_window=recv_window,
+        )
+
+    def change_margin_type(
+        self,
+        *,
+        symbol: str,
+        margin_type: Any,
+        recv_window: int | None = None,
+        live_confirmation: str | None = None,
+    ) -> Any:
+        self.validate_write(confirmation=live_confirmation, reduces_exposure=True)
+        return self._client().rest_api.change_margin_type(
+            symbol=symbol,
+            margin_type=margin_type,
+            recv_window=recv_window,
+        )
+
+    def change_position_mode(
+        self,
+        *,
+        dual_side_position: bool,
+        recv_window: int | None = None,
+        live_confirmation: str | None = None,
+    ) -> Any:
+        self.validate_write(confirmation=live_confirmation, reduces_exposure=True)
+        return self._client().rest_api.change_position_mode(
+            dual_side_position=("true" if dual_side_position else "false"),
+            recv_window=recv_window,
+        )
+
+
+def _truthy(value: Any) -> bool:
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "on"}
+    return bool(value)

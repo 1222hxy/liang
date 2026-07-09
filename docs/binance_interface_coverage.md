@@ -1,6 +1,10 @@
 # Binance Interface Coverage
 
-Scope: this project is a simulated trading and Binance demo/testnet workbench. Public market data can use Binance public endpoints. Account, order, and trade data must use Binance demo API credentials only.
+Scope: Binance is the first implementation behind the project's swappable
+exchange-adapter boundary. Public market data uses public endpoints. Signed
+account, order, and trade access defaults to demo; live requires explicit mode
+selection, a live enable flag, a per-write confirmation phrase, configured
+notional/leverage limits, and separate live credentials.
 
 ## Public Market REST
 
@@ -64,4 +68,4 @@ Next:
 
 ## Backend Direction
 
-All Binance public REST calls should go through `spot_mvp.binance_gateway.BinancePublicRestGateway`. FastAPI routes should normalize gateway responses into stable UI-facing DTOs. Frontend pages should call local API routes only; they should not call Binance directly.
+All Binance public REST calls should go through `liang.binance_gateway.BinancePublicRestGateway`. FastAPI routes should normalize gateway responses into stable UI-facing DTOs. Frontend pages should call local API routes only; they should not call Binance directly.

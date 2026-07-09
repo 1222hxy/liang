@@ -1,0 +1,240 @@
+"""Pluggable matching strategy — how a resting/queued order meets a bar.
+
+The gateway owns order *state* (the lifecycle state machine, the account legs,
+the audit trail); the matcher owns the *decision* of whether an order fills
+this bar, at what price, and how much. Splitting them keeps the gateway a thin
+state driver and lets a future tick/REST reconcile matcher swap in for the live
+adapter without the gateway changing.
+
+``BarMatcher`` is the default bar-level price/quantity matcher. It adds two
+things the old code lacked:
+  * conditional orders (STOP_MARKET / TAKE_PROFIT_MARKET / STOP / TAKE_PROFIT),
+  * participation-limited partial fills (PARTIALLY_FILLED over several bars).
+
+Order latency is handled by ``runtime.latency`` before the gateway calls the
+matcher, so matching policies stay focused on execution semantics.
+
+Trigger direction is inferred from order type + side, not an extra field. A
+STOP fires when price runs *against* the side (a SELL stop fires on a dip below
+the trigger); a TAKE_PROFIT fires when price runs *with* the side (a SELL TP
+fires on a rally above the trigger). This matches Binance futures semantics, so
+the same ``OrderIntent`` reaches a live adapter unchanged.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from enum import Enum
+from typing import Any, Protocol
+
+from .types import OrderIntent, OrderStatus, OrderView
+
+
+class MatchOutcome(str, Enum):
+    """What the matcher decided for one order against one bar."""
+
+    SKIP = "SKIP"            # not triggered / no matcher action this bar
+    REST = "REST"            # stay/transition to WORKING; no fill this bar
+    FILL = "FILL"            # fill (fully or partially) at fill_price
+    REJECT = "REJECT"        # hard reject (post-only-would-take, bad limit, ...)
+    EXPIRE = "EXPIRE"        # IOC remainder or unfilled FOK - terminal EXPIRED
+
+
+@dataclass
+class MatchDecision:
+    """The matcher's verdict for one order on one bar.
+
+    ``fill_quantity`` is ``None`` for a full fill of whatever remains; a positive
+    float for a partial fill this bar. ``is_maker`` is a hint the gateway passes
+    to the broker (resting limits maker, triggered/market orders taker).
+    """
+
+    outcome: MatchOutcome
+    fill_price: float | None = None
+    fill_quantity: float | None = None
+    is_maker: bool = False
+    reject_reason: str = ""
+
+
+class MatchingStrategy(Protocol):
+    """Decide how one order meets one bar - the swappable matching policy.
+
+    The gateway calls this once per eligible active order per bar. It is
+    stateless w.r.t. the account (it never mutates anything); it only reads the
+    order's current ``view``/``intent`` and the bar.
+    """
+
+    def evaluate(
+        self,
+        view: OrderView,
+        intent: OrderIntent,
+        bar: dict[str, Any],
+        bar_index: int,
+    ) -> MatchDecision: ...
+
+
+_LIMIT_TYPES = frozenset({"LIMIT"})
+_STOP_MARKET_TYPES = frozenset({"STOP_MARKET", "TAKE_PROFIT_MARKET"})
+_STOP_LIMIT_TYPES = frozenset({"STOP", "TAKE_PROFIT"})
+
+
+def _triggered(otype: str, side: str, trigger: float | None, high: float, low: float) -> bool:
+    """Did this bar's range hit the trigger, in the direction the type implies?
+
+    STOP fires adverse (SELL stop on a dip, BUY stop on a rally); TAKE_PROFIT
+    fires favourable (SELL TP on a rally, BUY TP on a dip). A ``None`` trigger
+    never fires (the gateway rejects trigger-less conditionals up front).
+    """
+    if trigger is None:
+        return False
+    if otype in ("STOP", "STOP_MARKET"):
+        return (low <= trigger) if side == "SELL" else (high >= trigger)
+    # TAKE_PROFIT / TAKE_PROFIT_MARKET
+    return (high >= trigger) if side == "SELL" else (low <= trigger)
+
+
+def _crosses(side: str, limit_price: float, ref: float) -> bool:
+    """Would a buy limit fill at or below ref (sell at or above)?"""
+    return ref <= limit_price if side == "BUY" else ref >= limit_price
+
+
+def _crosses_intrabar(side: str, limit_price: float, high: float, low: float) -> bool:
+    return low <= limit_price if side == "BUY" else high >= limit_price
+
+
+@dataclass
+class BarMatcher:
+    """Default matching policy: bar-by-bar, with conditional and partial fills.
+
+    ``max_participation`` caps each bar's fill to ``participation * bar_volume``
+    so a large resting limit bleeds into the book over several bars instead of
+    filling in one clip. ``1.0`` (default) means full fills - identical to the
+    pre-matcher engine, so every existing backtest is byte-for-byte unchanged.
+    Partial participation applies to LIMIT and limit-variant conditional orders
+    only; MARKET and market-variant conditionals fill fully at their reference
+    price (a market order sweeps, it does not rest).
+    """
+
+    max_participation: float = 1.0
+
+    def evaluate(
+        self,
+        view: OrderView,
+        intent: OrderIntent,
+        bar: dict[str, Any],
+        bar_index: int,
+    ) -> MatchDecision:
+        del bar_index
+
+        otype = view.type or "MARKET"
+        high = float(bar["high"])
+        low = float(bar["low"])
+        open_price = float(bar["open"])
+        volume = float(bar.get("volume", 0.0))
+
+        if otype == "MARKET":
+            return MatchDecision(MatchOutcome.FILL, fill_price=open_price, is_maker=False)
+
+        if otype in _LIMIT_TYPES:
+            return self._eval_limit(view, intent, open_price, high, low, volume)
+
+        if otype in _STOP_MARKET_TYPES:
+            # Market-variant conditionals never rest: trigger then fill fully.
+            if _triggered(otype, view.side, intent.trigger_price, high, low):
+                return MatchDecision(
+                    MatchOutcome.FILL, fill_price=float(intent.trigger_price), is_maker=False)
+            return MatchDecision(MatchOutcome.SKIP)
+
+        if otype in _STOP_LIMIT_TYPES:
+            return self._eval_conditional_limit(view, intent, otype, open_price, high, low, volume)
+
+        return MatchDecision(MatchOutcome.REJECT, reject_reason=f"unsupported-type:{otype}")
+
+    def _eval_limit(
+        self,
+        view: OrderView,
+        intent: OrderIntent,
+        open_price: float,
+        high: float,
+        low: float,
+        volume: float,
+    ) -> MatchDecision:
+        price = view.price
+        if price is None or price <= 0:
+            return MatchDecision(MatchOutcome.REJECT, reject_reason="limit-missing-price")
+        marketable = _crosses(view.side, price, open_price)
+        # post_only rejects only on the entry bar (ACCEPTED), never on a resting
+        # order that happens to gap through its price.
+        if view.status == OrderStatus.ACCEPTED and intent.post_only and marketable:
+            return MatchDecision(MatchOutcome.REJECT, reject_reason="post-only-would-take")
+        crossed = marketable or _crosses_intrabar(view.side, price, high, low)
+        if not crossed:
+            if view.status == OrderStatus.ACCEPTED:
+                tif = (intent.time_in_force or "GTC").upper()
+                if tif in ("IOC", "FOK"):
+                    return MatchDecision(MatchOutcome.EXPIRE, reject_reason=f"{tif}-unfilled")
+            return MatchDecision(MatchOutcome.REST)
+        return self._limited_fill(view, intent, price, volume)
+
+    def _eval_conditional_limit(
+        self,
+        view: OrderView,
+        intent: OrderIntent,
+        otype: str,
+        open_price: float,
+        high: float,
+        low: float,
+        volume: float,
+    ) -> MatchDecision:
+        price = view.price
+        if price is None or price <= 0:
+            return MatchDecision(MatchOutcome.REJECT, reject_reason="conditional-limit-missing-price")
+        # Already triggered: behave as a plain resting limit.
+        if view.status == OrderStatus.WORKING:
+            return self._eval_limit(view, intent, open_price, high, low, volume)
+        # Waiting on the trigger.
+        if not _triggered(otype, view.side, intent.trigger_price, high, low):
+            return MatchDecision(MatchOutcome.SKIP)
+        # Triggered this bar: see if the limit is already marketable/crossed.
+        marketable = _crosses(view.side, price, open_price)
+        if intent.post_only and marketable:
+            return MatchDecision(MatchOutcome.REJECT, reject_reason="post-only-would-take")
+        if marketable or _crosses_intrabar(view.side, price, high, low):
+            return self._limited_fill(view, intent, price, volume)
+        tif = (intent.time_in_force or "GTC").upper()
+        if tif in ("IOC", "FOK"):
+            return MatchDecision(MatchOutcome.EXPIRE, reject_reason=f"{tif}-unfilled")
+        return MatchDecision(MatchOutcome.REST)
+
+    def _limited_fill(
+        self,
+        view: OrderView,
+        intent: OrderIntent,
+        price: float,
+        volume: float,
+    ) -> MatchDecision:
+        remaining = max(view.orig_qty - view.executed_qty, 0.0)
+        qty = self._partial_qty(view, volume)
+        tif = (intent.time_in_force or "GTC").upper()
+        if tif == "FOK" and qty is not None and qty + 1e-12 < remaining:
+            return MatchDecision(MatchOutcome.EXPIRE, reject_reason="FOK-unfilled")
+        if qty == 0.0:
+            if view.status == OrderStatus.ACCEPTED and tif in ("IOC", "FOK"):
+                return MatchDecision(MatchOutcome.EXPIRE, reject_reason=f"{tif}-unfilled")
+            return MatchDecision(MatchOutcome.REST)
+        return MatchDecision(MatchOutcome.FILL, fill_price=price, fill_quantity=qty, is_maker=True)
+
+    def _partial_qty(self, view: OrderView, volume: float) -> float | None:
+        """Per-bar fill cap; ``None`` means fill everything that remains."""
+        if self.max_participation >= 1.0:
+            return None
+        remaining = max(view.orig_qty - view.executed_qty, 0.0)
+        if remaining <= 0:
+            return None
+        cap = self.max_participation * volume
+        if cap <= 0:
+            return 0.0
+        return min(remaining, cap)
+
+
+__all__ = ["BarMatcher", "MatchDecision", "MatchOutcome", "MatchingStrategy"]

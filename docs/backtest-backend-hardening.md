@@ -11,13 +11,13 @@
 用户最初反馈："回测功能现在写得太垃圾了"，随后确认三项整改范围，均已实现并通过验证：
 
 ### 1. 策略引擎去伪存真
-- **文件**：`spot_mvp/backtest/analysis.py`
+- **文件**：`liang/backtest/analysis.py`
 - 删除了 `simulate_strategy` 中的 `scheduled_entry` 伪造开仓逻辑（原先无论真实信号是否触发，都会周期性强制开仓，标记 `entryReason: "scheduled-sample"`）。
 - 允许零交易结果：`cost_warnings` 新增 `trade_count` 参数，零交易时返回专属提示："当前参数下策略未产生任何真实信号，报告仅反映无操作的空仓结果，不代表策略有效或无效。"
 - `load_price_bars` 从原来的裸 `except Exception: pass` 静默降级，改为返回 4 元组 `(bars, data_files, mode, fallback_reason)`，失败原因会经 `generate_analysis_bundle` → `build_analysis_report` → `build_report_logs` 一路传递，最终写入报告的 `source.notes` / 日志中的 `fallbackReason` 字段，mock 数据不再能被误认成真实回放。
 
 ### 2. 修复假进度条 / 假任务系统
-- **文件**：`spot_mvp/api.py`
+- **文件**：`liang/api.py`
 - `create_backtest` 改为 `async def`：立即创建 `status="queued"` 的任务记录并存入 `BACKTEST_TASKS`，用 `asyncio.create_task(run_backtest_task(...))` 触发真实后台执行，请求立即返回，不再同步阻塞。
 - 新增 `run_backtest_task`：真实分阶段推进（`loading` → `simulating`（50%）→ `completed`（100%）/`failed`），用 `await asyncio.to_thread(generate_analysis_bundle, ...)` 把 CPU/IO 密集操作丢到线程池，避免阻塞事件循环。
 - `/api/backtests/{backtest_id}/stream` 改为：先重放该任务已发生的历史事件（`task["events"]`），再从 `task["queue"]` 里 `await` 实时事件，直到 `completed`/`error`，并通过 `request.is_disconnected()` 处理客户端断开。
@@ -48,7 +48,7 @@
 ### 待实现清单与关键代码位置
 
 #### Critical #1 — `BACKTEST_TASKS` 内存泄漏，无淘汰、无取消
-- `spot_mvp/api.py:84` — 模块级 `BACKTEST_TASKS: dict[str, dict[str, Any]] = {}`，无上限、无 TTL。
+- `liang/api.py:84` — 模块级 `BACKTEST_TASKS: dict[str, dict[str, Any]] = {}`，无上限、无 TTL。
 - 任务创建于 `create_backtest`（约 1540-1556 行），`task["runner"]` 保存了 `asyncio.Task` 句柄，但从未被 `await`/`cancel()`。
 - **需要设计**：淘汰策略（TTL？还是最大数量 + LRU？），以及/或者一个显式的取消端点，调用 `task["runner"].cancel()` 并移除该条目。
 
@@ -58,7 +58,7 @@
 - **需要**：改成兜底 `except Exception as exc:`，确保任何异常都能让状态收敛并推送事件；目前异常信息只有 `str(exc)`，可考虑额外记录 traceback 便于排查（不一定要暴露给客户端）。
 
 #### Critical #3 — 并发相同参数回测的报告文件互相覆盖
-- `report_filename()`（`spot_mvp/backtest/analysis.py:2148`）：
+- `report_filename()`（`liang/backtest/analysis.py:2148`）：
   ```python
   def report_filename(report: dict[str, Any]) -> str:
       source = report["source"]
@@ -81,7 +81,7 @@
 - **需要**：拒绝非正数的 `initialBalance`；给 `capitalFraction` 限定合理范围；`strategyId` 未命中预设集合时直接 400，而不是静默改写成默认策略。
 
 #### High #6 — Binance 下载无重试/限流处理
-- `spot_mvp/backtest/binance_data.py` 的 `fetch_json`（32-36 行）与 `download_public_zip`（48-74 行）都是单次 `urllib.request.urlopen`（30s/60s 裸超时），没有重试、没有指数退避、没有对 429/`Retry-After` 的处理。
+- `liang/backtest/binance_data.py` 的 `fetch_json`（32-36 行）与 `download_public_zip`（48-74 行）都是单次 `urllib.request.urlopen`（30s/60s 裸超时），没有重试、没有指数退避、没有对 429/`Retry-After` 的处理。
 - 用到的两个公开数据源：`BINANCE_REST_BASE_URL = "https://api.binance.com"`（12 行）、`BINANCE_PUBLIC_DATA_BASE_URL = "https://data.binance.vision/data/spot"`（13 行）——这些是 Binance 公开行情镜像，和项目"仅使用 demo API"的账户交易约束是两回事，**加固时不能引入任何新的带凭证/实盘交易网络路径**，只能在这两个既有公开端点上做重试/退避。
 - **需要**：加入有限次数的重试（例如 3 次）+ 指数退避，识别 HTTP 429/5xx 并尊重 `Retry-After` 响应头（如果存在）。
 

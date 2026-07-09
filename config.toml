@@ -11,7 +11,7 @@ start_timeout_seconds = 25
 stop_timeout_seconds = 10
 workdir = '.'
 command = '.\.venv\Scripts\python.exe'
-args = ['-m', 'uvicorn', 'spot_mvp.api:app', '--host', '{host}', '--port', '{port}']
+args = ['-m', 'uvicorn', 'liang.api:app', '--host', '{host}', '--port', '{port}']
 
 [frontend]
 enabled = true

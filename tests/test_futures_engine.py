@@ -9,10 +9,10 @@ from __future__ import annotations
 
 from copy import deepcopy
 
-from spot_mvp.backtest.engine.broker import CostModel, ExchangeRules, Fill
-from spot_mvp.backtest.engine.futures import FuturesEngineConfig, run_futures_backtest
-from spot_mvp.backtest.engine.futures.position import FuturesAccount
-from spot_mvp.backtest.engine.strategy import Strategy, StrategyContext, TargetPosition
+from liang.backtest.engine.broker import CostModel, ExchangeRules, Fill
+from liang.backtest.engine.futures import FuturesEngineConfig, run_futures_backtest
+from liang.backtest.engine.futures.position import FuturesAccount
+from liang.backtest.engine.strategy import Strategy, StrategyContext, TargetPosition
 
 
 def _bars(closes, *, start=1_700_000_000, step=3600, spread=0.5, volume=1000.0):
@@ -148,7 +148,7 @@ def test_fees_reduce_pnl():
 
 
 def test_futures_report_has_additive_fields():
-    from spot_mvp.backtest.analysis import STRATEGY_PRESETS, build_analysis_report, build_mock_price_bars
+    from liang.backtest.analysis import STRATEGY_PRESETS, build_analysis_report, build_mock_price_bars
 
     bars = build_mock_price_bars(symbol="BTCUSDT", interval="1h",
                                  start_date="2025-01-01", end_date="2025-01-15")
@@ -169,7 +169,7 @@ def test_futures_report_has_additive_fields():
 
 def test_spot_report_untouched_by_futures_fields():
     """Spot reports must not leak any futures-only keys (zero-regression guard)."""
-    from spot_mvp.backtest.analysis import STRATEGY_PRESETS, build_analysis_report, build_mock_price_bars
+    from liang.backtest.analysis import STRATEGY_PRESETS, build_analysis_report, build_mock_price_bars
 
     bars = build_mock_price_bars(symbol="BTCUSDT", interval="1h",
                                  start_date="2025-01-01", end_date="2025-01-15")

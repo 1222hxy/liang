@@ -13,8 +13,8 @@ from copy import deepcopy
 
 import pytest
 
-from spot_mvp.backtest.analysis import STRATEGY_PRESETS, build_mock_price_bars
-from spot_mvp.backtest.validation.overfitting import (
+from liang.backtest.analysis import STRATEGY_PRESETS, build_mock_price_bars
+from liang.backtest.validation.overfitting import (
     _norm_cdf,
     _norm_ppf,
     _periodic_sharpe,

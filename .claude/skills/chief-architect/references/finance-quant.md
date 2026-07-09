@@ -32,7 +32,7 @@
 - 现货 Binance 默认约 0.1%（0.001），BNB 抵扣、VIP 等级会降。合约 taker 通常高于 maker（如 U 本位 0.02%/0.04% 量级）。**费率来源必须在 spec 里写死**（默认？VIP？BNB 抵扣？）。
 
 ### 本仓库对应
-- `spot_mvp/backtest/fees.py`：`FeeSchedule(maker=0.001, taker=0.001)`，`maker_fee/taker_fee = |price*qty| * rate`。
+- `liang/backtest/fees.py`：`FeeSchedule(maker=0.001, taker=0.001)`，`maker_fee/taker_fee = |price*qty| * rate`。
 - HftBacktest 回放里通过 `.trading_value_fee_model(maker_fee, taker_fee)` 注入（`hft_runner.py`）。
 - CLI/回测参数 `--maker-fee` / `--taker-fee`（`README.md` backtest run）。
 - 报告里 `summary.fees`、`costAudit.totalFeeCost`、每笔 `trades[].fees`。
@@ -78,7 +78,7 @@ Binance 每个交易对有硬性下单规则，**违反直接被拒**，回测�
 向上取整可能超出可用余额或造成超买；交易所对超精度的价格/数量直接拒单。统一 `ROUND_DOWN` 保守且可复现。
 
 ### 本仓库对应
-- `spot_mvp/backtest/filters.py`：`SymbolRules.from_exchange_info` 解析 filters；`quantize_price`/`quantize_quantity` 用 `_floor_to_step`（`ROUND_DOWN`）；`validate_notional` 判断 `price*qty >= min_notional`。
+- `liang/backtest/filters.py`：`SymbolRules.from_exchange_info` 解析 filters；`quantize_price`/`quantize_quantity` 用 `_floor_to_step`（`ROUND_DOWN`）；`validate_notional` 判断 `price*qty >= min_notional`。
 - 前端下单同理：`roundDownStep`/`roundDownPrecision`（`App.vue`）。
 - exchangeInfo 来源：现货公共 REST；合约 `/fapi/v1/exchangeInfo`（`futures_gateway.py:58`）。
 
@@ -146,7 +146,7 @@ Binance 每个交易对有硬性下单规则，**违反直接被拒**，回测�
 
 ## 6. 合约特有 (USD-M Futures) —— 只在涉及合约时
 
-本仓库有 U 本位合约的**公共行情**通道（`spot_mvp/futures_gateway.py`，`/api/futures/*`），签名端点 `https://demo-fapi.binance.com`。**合约下单目前未实现**——新增前先确认在范围内且不越红线（仍只能 Demo）。
+本仓库有 U 本位合约的**公共行情**通道（`liang/futures_gateway.py`，`/api/futures/*`），签名端点 `https://demo-fapi.binance.com`。**合约下单目前未实现**——新增前先确认在范围内且不越红线（仍只能 Demo）。
 
 | 概念 | 说明 | 设计要点 |
 |---|---|---|
