@@ -8,6 +8,7 @@ the additive futures report fields. Funding/liquidation are out of scope here.
 from __future__ import annotations
 
 from copy import deepcopy
+import math
 
 from liang.backtest.engine.broker import CostModel, ExchangeRules, Fill
 from liang.backtest.engine.futures import FuturesEngineConfig, run_futures_backtest
@@ -47,7 +48,21 @@ class _ConstantTarget(Strategy):
             target_fraction=self.params["fraction"],
             leverage=self.params.get("leverage", 1.0),
             stop_pct=self.params.get("stopPct"),
+            take_pct=self.params.get("takePct"),
+            trail_pct=self.params.get("trailPct"),
         )
+
+
+class _TargetsByIndex(Strategy):
+    id = "test-targets-by-index"
+    market = "futures"
+
+    def prepare(self, bars):
+        pass
+
+    def decide(self, ctx: StrategyContext) -> TargetPosition:
+        target = self.params.get("targets", {}).get(ctx.index, self.params.get("default", 0.0))
+        return TargetPosition(target_fraction=target, reason=f"target-{ctx.index}")
 
 
 def _fill(side, price, qty):
@@ -85,6 +100,15 @@ def test_long_unrealized_pnl_sign():
     assert abs(pos.initial_margin - 1000.0) < 1e-9  # 3000 / 3
     assert abs(pos.unrealized_pnl(110.0) - 300.0) < 1e-9
     assert abs(pos.unrealized_pnl(90.0) + 300.0) < 1e-9
+
+
+def test_nonpositive_equity_with_open_position_reports_infinite_exposure():
+    acc = FuturesAccount(initial_capital=100.0, leverage=1, max_position_fraction=1,
+                         max_total_exposure=1)
+    acc.open(_fill("BUY", 100.0, 2.0), side_sign=1, time=0, index=0, reason="t",
+             leverage=1, mark_price=100.0, stop=None, take=None, trail=None)
+    assert acc.equity(50.0) == 0.0
+    assert math.isinf(acc.exposure(50.0))
 
 
 # --- engine end-to-end tests -------------------------------------------------
@@ -145,6 +169,97 @@ def test_fees_reduce_pnl():
     assert trade["fees"] > 0
     assert trade["pnl"] < 500.0
     assert result.total_fees > 0
+
+
+def test_end_of_range_close_bypasses_min_notional_for_existing_position():
+    bars = _bars([100.0, 100.0, 90.0])
+    cfg = FuturesEngineConfig(
+        initial_capital=10_000,
+        rules=ExchangeRules(tick_size=0.01, step_size=0.01, min_notional=1_000.0),
+        cost=CostModel(0.0, 0.0, "percent", 0.0),
+        leverage=1,
+        max_position_fraction=1.0,
+        max_total_exposure=1.0,
+    )
+    result = run_futures_backtest(
+        bars, _ConstantTarget({"fraction": 0.1, "leverage": 1}), cfg
+    )
+    assert len(result.trades) == 1
+    assert result.trades[0]["exitReason"] == "end-of-range"
+    assert result.trades[0]["exitPrice"] == 90.0
+    assert result.final_capital == 9_900.0
+
+
+def test_reverse_closes_old_position_before_opening_new_side():
+    bars = _bars([100.0, 100.0, 90.0, 90.0])
+    bars[2].update(open=90.0, high=91.0, low=89.0, close=90.0)
+    cfg = FuturesEngineConfig(
+        initial_capital=10_000,
+        rules=ExchangeRules(tick_size=0.01, step_size=0.01, min_notional=1_000.0),
+        cost=CostModel(0.0, 0.0, "percent", 0.0),
+        leverage=1,
+        max_position_fraction=1.0,
+        max_total_exposure=1.0,
+    )
+    strategy = _TargetsByIndex({
+        "targets": {0: 0.1, 1: -0.2},
+        "default": -0.2,
+    })
+    result = run_futures_backtest(bars, strategy, cfg)
+    assert len(result.trades) == 2
+    assert result.trades[0]["direction"] == "LONG"
+    assert result.trades[0]["exitReason"] == "reverse"
+    assert result.trades[0]["pnl"] == -100.0
+    assert result.trades[1]["direction"] == "SHORT"
+    assert result.final_capital == 9_900.0
+
+
+def test_long_stop_gap_down_executes_at_open_not_bar_extreme():
+    bars = _bars([100.0, 100.0, 91.0])
+    bars[2].update(open=90.0, high=92.0, low=88.0, close=91.0)
+    cfg = FuturesEngineConfig(
+        initial_capital=10_000,
+        rules=ExchangeRules(0.01, 0.01, 0.0),
+        cost=CostModel(0.0, 0.0, "percent", 0.0),
+    )
+    result = run_futures_backtest(
+        bars, _ConstantTarget({"fraction": 0.5, "stopPct": 0.01}), cfg
+    )
+    assert result.trades[0]["exitReason"] == "stop-loss"
+    assert result.trades[0]["exitPrice"] == 90.0
+
+
+def test_short_stop_gap_up_executes_at_open_not_bar_extreme():
+    bars = _bars([100.0, 100.0, 109.0])
+    bars[2].update(open=110.0, high=112.0, low=108.0, close=109.0)
+    cfg = FuturesEngineConfig(
+        initial_capital=10_000,
+        rules=ExchangeRules(0.01, 0.01, 0.0),
+        cost=CostModel(0.0, 0.0, "percent", 0.0),
+    )
+    result = run_futures_backtest(
+        bars, _ConstantTarget({"fraction": -0.5, "stopPct": 0.01}), cfg
+    )
+    assert result.trades[0]["exitReason"] == "stop-loss"
+    assert result.trades[0]["exitPrice"] == 110.0
+
+
+def test_trailing_stop_cannot_use_same_bar_new_high_before_same_bar_low():
+    bars = _bars([100.0, 100.0, 108.0])
+    bars[1].update(open=100.0, high=120.0, low=100.0, close=112.0)
+    bars[2].update(open=112.0, high=113.0, low=107.0, close=108.0)
+    cfg = FuturesEngineConfig(
+        initial_capital=10_000,
+        rules=ExchangeRules(0.01, 0.01, 0.0),
+        cost=CostModel(0.0, 0.0, "percent", 0.0),
+    )
+    result = run_futures_backtest(
+        bars, _ConstantTarget({"fraction": 0.5, "trailPct": 0.1}), cfg
+    )
+    assert len(result.trades) == 1
+    assert result.trades[0]["exitTime"] == bars[2]["time"]
+    assert result.trades[0]["exitReason"] == "trailing-stop"
+    assert result.trades[0]["exitPrice"] == 108.0
 
 
 def test_futures_report_has_additive_fields():

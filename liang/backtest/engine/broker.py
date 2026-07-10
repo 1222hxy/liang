@@ -108,6 +108,7 @@ class Broker:
         bar_volume: float,
         is_maker: bool = False,
         price_limit: float | None = None,
+        enforce_min_notional: bool = True,
     ) -> Fill:
         requested_quantity = max(requested_quantity, 0.0)
         raw_fill_price = self.cost.apply_slippage(reference_price, side, requested_quantity, bar_volume)
@@ -137,7 +138,7 @@ class Broker:
                 rejected=True,
                 reject_reason="quantity floored to zero",
             )
-        if not self.rules.meets_min_notional(fill_price, quantity):
+        if enforce_min_notional and not self.rules.meets_min_notional(fill_price, quantity):
             return Fill(
                 side=side,
                 signal_price=reference_price,

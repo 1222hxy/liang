@@ -86,11 +86,12 @@ class FuturesAccount:
         return self.wallet_balance + unrealized
 
     def exposure(self, mark_price: float) -> float:
+        if self.position is None:
+            return 0.0
         equity = self.equity(mark_price)
         if equity <= 0:
-            return 0.0
-        notional = self.position.notional(mark_price) if self.position else 0.0
-        return notional / equity
+            return float("inf")
+        return self.position.notional(mark_price) / equity
 
     def leverage_used(self, mark_price: float) -> float:
         """Effective leverage = notional / equity (0 when flat)."""
@@ -123,6 +124,8 @@ class FuturesAccount:
              trail: float | None) -> None:
         if fill.quantity <= 0 or side_sign == 0:
             return
+        if self.position is not None:
+            raise RuntimeError("cannot open a new futures position before closing the existing position")
         self.wallet_balance -= fill.fee
         self.total_fees += fill.fee
         self.total_slippage += fill.slippage_cost

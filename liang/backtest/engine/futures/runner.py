@@ -68,12 +68,15 @@ def run_futures_backtest(bars: list[dict[str, Any]], strategy: Strategy,
             _reconcile(pending, account, broker, bar, index, open_price, volume, orders, markers)
             pending = None
 
-        # 2) Intrabar protective exits on the current signed position.
-        account.update_excursions(high, low)
+        # 2) Intrabar protective exits on the current signed position.  A
+        # trailing level may only use excursions observed before this bar; OHLC
+        # data does not reveal whether this bar's high happened before its low.
         if account.position is not None:
-            exit_price, exit_reason = _check_protective_exit(account, high, low)
+            exit_price, exit_reason = _check_protective_exit(account, open_price, high, low)
             if exit_price is not None:
                 _close(account, broker, bar, index, exit_price, exit_reason, volume, orders, markers)
+            elif account.position is not None:
+                account.update_excursions(high, low)
 
         # 3) Time-based exit.
         if account.position is not None and config.max_hold_bars is not None:
@@ -146,7 +149,10 @@ def _reconcile(target: TargetPosition, account: FuturesAccount, broker: Broker,
     if current is not None and current.sign == desired_sign:
         return  # already holding the desired side
     if current is not None:  # opposite sign -> reverse
-        _close(account, broker, bar, index, open_price, "reverse", volume, orders, markers)
+        if not _close(
+            account, broker, bar, index, open_price, "reverse", volume, orders, markers
+        ):
+            return
     _open(target, desired_sign, account, broker, bar, index, open_price, volume, orders, markers)
 
 
@@ -184,28 +190,35 @@ def _open(target: TargetPosition, side_sign: int, account: FuturesAccount, broke
 
 def _close(account: FuturesAccount, broker: Broker, bar: dict[str, Any], index: int,
            reference_price: float, exit_reason: str, volume: float,
-           orders: list[dict[str, Any]], markers: list[dict[str, Any]]) -> None:
+           orders: list[dict[str, Any]], markers: list[dict[str, Any]]) -> bool:
     pos = account.position
     if pos is None:
-        return
+        return True
     direction = pos.side
     # Closing a long sells; closing a short buys.
     order_side: Side = "SELL" if pos.sign > 0 else "BUY"
     qty = abs(pos.quantity)
     fill = broker.build_fill(side=order_side, reference_price=reference_price,
-                             requested_quantity=qty, bar_volume=volume, is_maker=False)
+                             requested_quantity=qty, bar_volume=volume, is_maker=False,
+                             enforce_min_notional=False)
     _record_order(orders, bar, order_side, reference_price, fill.quantity, fill,
                   rejected=fill.rejected, reason=fill.reject_reason or exit_reason)
     if fill.rejected:
-        return
+        return False
     trade = account.close(fill, time=int(bar["time"]), index=index, exit_reason=exit_reason)
     if trade is not None:
         markers.append({"time": int(bar["time"]), "price": fill.fill_price,
                         "label": f"X{len(account.trades)}",
                         "action": "exit", "side": order_side, "direction": direction})
+    return account.position is None
 
 
-def _check_protective_exit(account: FuturesAccount, high: float, low: float) -> tuple[float | None, str]:
+def _check_protective_exit(
+    account: FuturesAccount,
+    open_price: float,
+    high: float,
+    low: float,
+) -> tuple[float | None, str]:
     pos = account.position
     if pos is None:
         return None, ""
@@ -213,21 +226,21 @@ def _check_protective_exit(account: FuturesAccount, high: float, low: float) -> 
         if pos.trail_pct is not None:
             trail_level = pos.highest_price * (1 - pos.trail_pct)
             if low <= trail_level:
-                return min(trail_level, high), "trailing-stop"
+                return (open_price if open_price <= trail_level else trail_level), "trailing-stop"
         if pos.stop_price is not None and low <= pos.stop_price:
-            return min(pos.stop_price, high), "stop-loss"
+            return (open_price if open_price <= pos.stop_price else pos.stop_price), "stop-loss"
         if pos.take_price is not None and high >= pos.take_price:
-            return max(pos.take_price, low), "take-profit"
+            return (open_price if open_price >= pos.take_price else pos.take_price), "take-profit"
         return None, ""
     # short
     if pos.trail_pct is not None:
         trail_level = pos.lowest_price * (1 + pos.trail_pct)
         if high >= trail_level:
-            return max(trail_level, low), "trailing-stop"
+            return (open_price if open_price >= trail_level else trail_level), "trailing-stop"
     if pos.stop_price is not None and high >= pos.stop_price:
-        return max(pos.stop_price, low), "stop-loss"
+        return (open_price if open_price >= pos.stop_price else pos.stop_price), "stop-loss"
     if pos.take_price is not None and low <= pos.take_price:
-        return min(pos.take_price, high), "take-profit"
+        return (open_price if open_price <= pos.take_price else pos.take_price), "take-profit"
     return None, ""
 
 

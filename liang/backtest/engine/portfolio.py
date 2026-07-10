@@ -56,9 +56,11 @@ class Portfolio:
         return self.cash + self.position_quantity * mark_price
 
     def exposure(self, mark_price: float) -> float:
+        if self.lot is None:
+            return 0.0
         equity = self.equity(mark_price)
         if equity <= 0:
-            return 0.0
+            return float("inf")
         return (self.position_quantity * mark_price) / equity
 
     # --- sizing ----------------------------------------------------------
