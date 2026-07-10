@@ -13,6 +13,17 @@ workdir = '.'
 command = '.\.venv\Scripts\python.exe'
 args = ['-m', 'uvicorn', 'liang.api:app', '--host', '{host}', '--port', '{port}']
 
+[collector]
+enabled = true
+host = '127.0.0.1'
+port = 8010
+kill_on_port_conflict = false
+start_timeout_seconds = 25
+stop_timeout_seconds = 10
+workdir = '.'
+command = '.\.venv\Scripts\python.exe'
+args = ['-m', 'liang.marketdata.l1.daemon', '--host', '{host}', '--port', '{port}', '--output-root', 'data/l1', '--symbols', 'BTCUSDT']
+
 [frontend]
 enabled = true
 host = '127.0.0.1'

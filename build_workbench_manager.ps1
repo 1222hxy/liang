@@ -12,6 +12,9 @@ if (-not $env:GOPROXY) {
     $env:GOPROXY = "https://goproxy.cn,direct"
 }
 
+go build -o "bin\l1-parquet.exe" ".\cmd\l1-parquet"
+Write-Host "Built bin\l1-parquet.exe"
+
 Push-Location "cmd\workbench-manager\frontend"
 npm run build
 Pop-Location

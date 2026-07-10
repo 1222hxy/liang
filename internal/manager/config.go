@@ -14,6 +14,7 @@ const DefaultLogLines = 500
 type Config struct {
 	Workbench WorkbenchConfig `toml:"workbench" json:"workbench"`
 	Backend   ServiceConfig   `toml:"backend" json:"backend"`
+	Collector ServiceConfig   `toml:"collector" json:"collector"`
 	Frontend  ServiceConfig   `toml:"frontend" json:"frontend"`
 	Logs      LogConfig       `toml:"logs" json:"logs"`
 }
@@ -97,6 +98,17 @@ func defaultConfigNoNormalize() Config {
 			Command:            `.\.venv\Scripts\python.exe`,
 			Args:               []string{"-m", "uvicorn", "liang.api:app", "--host", "{host}", "--port", "{port}"},
 		},
+		Collector: ServiceConfig{
+			Enabled:            true,
+			Host:               "127.0.0.1",
+			Port:               8010,
+			KillOnPortConflict: false,
+			StartTimeoutSec:    25,
+			StopTimeoutSec:     10,
+			Workdir:            ".",
+			Command:            `.\.venv\Scripts\python.exe`,
+			Args:               []string{"-m", "liang.marketdata.l1.daemon", "--host", "{host}", "--port", "{port}", "--output-root", "data/l1", "--symbols", "BTCUSDT"},
+		},
 		Frontend: ServiceConfig{
 			Enabled:            true,
 			Host:               "127.0.0.1",
@@ -118,6 +130,7 @@ func NormalizeConfig(cfg *Config) {
 		cfg.Workbench.Name = defaults.Workbench.Name
 	}
 	normalizeService(&cfg.Backend, defaults.Backend)
+	normalizeService(&cfg.Collector, defaults.Collector)
 	normalizeService(&cfg.Frontend, defaults.Frontend)
 	if cfg.Logs.MaxLines <= 0 {
 		cfg.Logs.MaxLines = defaults.Logs.MaxLines

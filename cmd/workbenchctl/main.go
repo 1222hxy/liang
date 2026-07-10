@@ -59,9 +59,13 @@ func runTUI(mgr *manager.Manager) {
 			toggle(mgr, manager.BackendServiceName)
 		case "f", "frontend":
 			toggle(mgr, manager.FrontendServiceName)
+		case "l", "collector":
+			toggle(mgr, manager.CollectorServiceName)
 		case "1":
 			selected = manager.BackendServiceName
 		case "2":
+			selected = manager.CollectorServiceName
+		case "3":
 			selected = manager.FrontendServiceName
 		case "c", "clear":
 			mgr.ClearLogs(selected)
@@ -91,6 +95,7 @@ func draw(mgr *manager.Manager, selected string) {
 	fmt.Println(strings.Repeat("=", 72))
 	fmt.Printf("project: %s\n", status.ProjectRoot)
 	fmt.Printf("backend:  %s/api/health\n", status.BackendURL)
+	fmt.Printf("collector:%s/health\n", status.CollectorURL)
 	fmt.Printf("frontend: %s\n\n", status.FrontendURL)
 
 	fmt.Println("Services")
@@ -115,7 +120,7 @@ func draw(mgr *manager.Manager, selected string) {
 	}
 
 	fmt.Println()
-	fmt.Println("Commands: s=start all  p=pause all  r=restart all  b=backend  f=frontend  1/2=logs  c=clear logs  q=quit")
+	fmt.Println("Commands: s=start all  p=pause all  r=restart all  b=backend  l=collector  f=frontend  1/2/3=logs  c=clear logs  q=quit")
 	fmt.Println(strings.Repeat("-", 72))
 	fmt.Printf("Logs: %s\n", selected)
 	logs, _ := mgr.Logs(selected)

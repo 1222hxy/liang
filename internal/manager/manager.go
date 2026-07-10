@@ -11,17 +11,19 @@ import (
 )
 
 const (
-	BackendServiceName  = "backend"
-	FrontendServiceName = "frontend"
+	BackendServiceName   = "backend"
+	CollectorServiceName = "collector"
+	FrontendServiceName  = "frontend"
 )
 
 // AppStatus is the aggregate status surfaced to any UI.
 type AppStatus struct {
-	ProjectRoot string           `json:"projectRoot"`
-	ConfigPath  string           `json:"configPath"`
-	BackendURL  string           `json:"backendUrl"`
-	FrontendURL string           `json:"frontendUrl"`
-	Services    []StatusSnapshot `json:"services"`
+	ProjectRoot  string           `json:"projectRoot"`
+	ConfigPath   string           `json:"configPath"`
+	BackendURL   string           `json:"backendUrl"`
+	CollectorURL string           `json:"collectorUrl"`
+	FrontendURL  string           `json:"frontendUrl"`
+	Services     []StatusSnapshot `json:"services"`
 }
 
 // Manager owns configuration and the managed services. It is UI-agnostic: any
@@ -103,16 +105,19 @@ func (m *Manager) SaveConfigText(value string) error {
 func (m *Manager) Status() AppStatus {
 	m.configMu.RLock()
 	backend := m.config.Backend
+	collector := m.config.Collector
 	frontend := m.config.Frontend
 	m.configMu.RUnlock()
 
 	return AppStatus{
-		ProjectRoot: m.root,
-		ConfigPath:  m.configPath,
-		BackendURL:  ServiceURL(backend),
-		FrontendURL: ServiceURL(frontend),
+		ProjectRoot:  m.root,
+		ConfigPath:   m.configPath,
+		BackendURL:   ServiceURL(backend),
+		CollectorURL: ServiceURL(collector),
+		FrontendURL:  ServiceURL(frontend),
 		Services: []StatusSnapshot{
 			m.mustService(BackendServiceName).snapshot(),
+			m.mustService(CollectorServiceName).snapshot(),
 			m.mustService(FrontendServiceName).snapshot(),
 		},
 	}
@@ -120,7 +125,7 @@ func (m *Manager) Status() AppStatus {
 
 func (m *Manager) StartAll() error {
 	var errs []string
-	for _, name := range []string{BackendServiceName, FrontendServiceName} {
+	for _, name := range []string{BackendServiceName, CollectorServiceName, FrontendServiceName} {
 		if err := m.StartService(name); err != nil {
 			errs = append(errs, fmt.Sprintf("%s: %v", name, err))
 		}
@@ -129,7 +134,7 @@ func (m *Manager) StartAll() error {
 }
 
 func (m *Manager) StopAll() error {
-	for _, name := range []string{FrontendServiceName, BackendServiceName} {
+	for _, name := range []string{FrontendServiceName, CollectorServiceName, BackendServiceName} {
 		if svc := m.service(name); svc != nil {
 			svc.stop()
 		}
@@ -146,7 +151,7 @@ func (m *Manager) RestartAll() error {
 func (m *Manager) ForceRestartAll() error {
 	_ = m.StopAll()
 	var errs []string
-	for _, name := range []string{BackendServiceName, FrontendServiceName} {
+	for _, name := range []string{BackendServiceName, CollectorServiceName, FrontendServiceName} {
 		if err := m.ForceStartService(name); err != nil {
 			errs = append(errs, fmt.Sprintf("%s: %v", name, err))
 		}
@@ -253,8 +258,9 @@ func (m *Manager) rebuildServices() {
 	defer m.servicesMu.Unlock()
 	if m.services == nil {
 		m.services = map[string]*Service{
-			BackendServiceName:  newService(BackendServiceName, m.root, cfg.Backend, maxLogs),
-			FrontendServiceName: newService(FrontendServiceName, m.root, cfg.Frontend, maxLogs),
+			BackendServiceName:   newService(BackendServiceName, m.root, cfg.Backend, maxLogs),
+			CollectorServiceName: newService(CollectorServiceName, m.root, cfg.Collector, maxLogs),
+			FrontendServiceName:  newService(FrontendServiceName, m.root, cfg.Frontend, maxLogs),
 		}
 		return
 	}
@@ -262,6 +268,11 @@ func (m *Manager) rebuildServices() {
 		svc.updateConfig(cfg.Backend, maxLogs)
 	} else {
 		m.services[BackendServiceName] = newService(BackendServiceName, m.root, cfg.Backend, maxLogs)
+	}
+	if svc := m.services[CollectorServiceName]; svc != nil {
+		svc.updateConfig(cfg.Collector, maxLogs)
+	} else {
+		m.services[CollectorServiceName] = newService(CollectorServiceName, m.root, cfg.Collector, maxLogs)
 	}
 	if svc := m.services[FrontendServiceName]; svc != nil {
 		svc.updateConfig(cfg.Frontend, maxLogs)
@@ -280,6 +291,9 @@ func (m *Manager) envFor(name string) []string {
 		"LIANG_BACKEND_URL="+backendURL,
 		"LIANG_BACKEND_HOST="+cfg.Backend.Host,
 		"LIANG_BACKEND_PORT="+strconv.Itoa(cfg.Backend.Port),
+		"LIANG_COLLECTOR_URL="+ServiceURL(cfg.Collector),
+		"LIANG_COLLECTOR_HOST="+cfg.Collector.Host,
+		"LIANG_COLLECTOR_PORT="+strconv.Itoa(cfg.Collector.Port),
 		"LIANG_FRONTEND_HOST="+cfg.Frontend.Host,
 		"LIANG_FRONTEND_PORT="+strconv.Itoa(cfg.Frontend.Port),
 	)

@@ -57,6 +57,14 @@ function serviceByName(name) {
   return status.value?.services?.find((service) => service.name === name) || null
 }
 
+function serviceDescription(name) {
+  return {
+    backend: 'API 服务',
+    collector: 'L1 行情采集',
+    frontend: '前端工作台',
+  }[name] || name
+}
+
 async function call(method, ...args) {
   const api = await waitForAPI()
   if (!api || !api[method]) {
@@ -266,7 +274,7 @@ function badgeVariant(state) {
         >
           <CardHeader class="service-head">
             <div>
-              <CardDescription>{{ service.name === 'backend' ? 'API 服务' : '前端工作台' }}</CardDescription>
+              <CardDescription>{{ serviceDescription(service.name) }}</CardDescription>
               <CardTitle class="service-url">{{ service.url }}</CardTitle>
             </div>
             <Badge :variant="badgeVariant(service.state)">
