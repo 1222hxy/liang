@@ -9,11 +9,13 @@ from pathlib import Path
 from threading import Thread
 from typing import Any, Awaitable, Callable, TypeVar
 
+from liang.futures_adapter import FuturesExchangeAdapter
 from liang.futures_gateway import (
     BinanceFuturesPublicRestGateway,
     futures_public_rest_gateway,
 )
 from liang.network import ensure_binance_no_proxy
+from .engine.futures.risk import BUILTIN_LEVERAGE_BRACKETS, normalize_brackets
 
 BINANCE_REST_BASE_URL = "https://api.binance.com"
 BINANCE_PUBLIC_DATA_BASE_URL = "https://data.binance.vision/data/spot"
@@ -24,12 +26,17 @@ BINANCE_MAX_RETRY_ATTEMPTS = 3
 BINANCE_RETRY_BACKOFF_SECONDS = 1.0
 FUNDING_DEFAULT_INTERVAL_HOURS = 8
 FUNDING_PAGE_LIMIT = 1000
+MARK_KLINE_PAGE_LIMIT = 1500
 
 _T = TypeVar("_T")
 
 
 class FundingDataUnavailableError(RuntimeError):
     """Historical funding data is unavailable or does not cover the request."""
+
+
+class MarkPriceDataUnavailableError(RuntimeError):
+    """Historical mark-price bars are unavailable or incomplete."""
 
 
 def _parse_retry_after_seconds(value: str | None) -> float | None:
@@ -316,6 +323,161 @@ def fetch_funding_rates(
         ],
         "cachePath": str(cache_path.as_posix()),
     }
+
+
+def _normalize_mark_kline_rows(rows: list[Any]) -> list[dict[str, Any]]:
+    normalized: list[dict[str, Any]] = []
+    for row in rows:
+        if not isinstance(row, (list, tuple)) or len(row) < 7:
+            continue
+        normalized.append({
+            "time": int(row[0]) // 1000,
+            "open": float(row[1]),
+            "high": float(row[2]),
+            "low": float(row[3]),
+            "close": float(row[4]),
+            "closeTime": int(row[6]) // 1000,
+        })
+    return sorted(normalized, key=lambda item: item["time"])
+
+
+def fetch_mark_price_klines(
+    symbol: str,
+    interval: str,
+    start: int | float | str | date | datetime,
+    end: int | float | str | date | datetime,
+    *,
+    output_dir: Path = Path("data/mark"),
+    gateway: BinanceFuturesPublicRestGateway | None = None,
+) -> dict[str, Any]:
+    """Fetch and tail-cache USD-M historical mark-price bars."""
+    normalized_symbol = symbol.upper()
+    start_ms = _funding_time_ms(start)
+    end_ms = _funding_time_ms(end)
+    if end_ms < start_ms:
+        raise ValueError("mark-price end must be on or after start")
+    cache_path = output_dir / f"{normalized_symbol}-{interval}.json"
+    payload: dict[str, Any] = {
+        "metadata": {
+            "symbol": normalized_symbol,
+            "interval": interval,
+            "coverageStartTime": None,
+            "coverageEndTime": None,
+            "updatedAt": None,
+            "source": "binance-usdm-public-rest",
+        },
+        "bars": [],
+    }
+    if cache_path.exists():
+        try:
+            payload = json.loads(cache_path.read_text(encoding="utf-8"))
+            if str(payload["metadata"].get("symbol", "")).upper() != normalized_symbol:
+                raise ValueError("symbol does not match cache filename")
+            if payload["metadata"].get("interval") != interval:
+                raise ValueError("interval does not match cache filename")
+            payload["bars"] = sorted(payload["bars"], key=lambda row: int(row["time"]))
+        except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
+            raise MarkPriceDataUnavailableError(f"Invalid mark-price cache {cache_path}: {exc}") from exc
+    metadata = payload["metadata"]
+    coverage_start = metadata.get("coverageStartTime")
+    coverage_end = metadata.get("coverageEndTime")
+    if coverage_start is not None and start_ms < int(coverage_start):
+        raise MarkPriceDataUnavailableError(
+            f"Mark-price cache {cache_path} does not cover requested start {start_ms}."
+        )
+    if coverage_end is None or int(coverage_end) < end_ms:
+        public = gateway or futures_public_rest_gateway()
+        cursor = start_ms if coverage_end is None else int(coverage_end) + 1
+        fetched: list[dict[str, Any]] = []
+        try:
+            while cursor <= end_ms:
+                page = _normalize_mark_kline_rows(_run_async(
+                    lambda cursor=cursor: public.mark_price_klines(
+                        symbol=normalized_symbol,
+                        interval=interval,
+                        limit=MARK_KLINE_PAGE_LIMIT,
+                        start_time=cursor,
+                        end_time=end_ms,
+                    )
+                ))
+                if not page:
+                    break
+                fetched.extend(page)
+                last_open_ms = int(page[-1]["time"]) * 1000
+                if len(page) < MARK_KLINE_PAGE_LIMIT or last_open_ms >= end_ms:
+                    break
+                if last_open_ms < cursor:
+                    raise MarkPriceDataUnavailableError("Mark-price pagination did not advance.")
+                cursor = last_open_ms + 1
+            if not fetched and not payload["bars"]:
+                raise MarkPriceDataUnavailableError(
+                    f"No mark-price bars returned for {normalized_symbol} {interval}."
+                )
+            merged = {int(row["time"]): row for row in [*payload["bars"], *fetched]}
+            payload["bars"] = [merged[key] for key in sorted(merged)]
+            metadata["coverageStartTime"] = start_ms if coverage_start is None else int(coverage_start)
+            metadata["coverageEndTime"] = end_ms
+            metadata["updatedAt"] = int(time.time())
+            _write_funding_cache(cache_path, payload)
+        except MarkPriceDataUnavailableError:
+            raise
+        except Exception as exc:
+            raise MarkPriceDataUnavailableError(
+                f"Unable to load mark-price bars for {normalized_symbol} {interval}: {exc}"
+            ) from exc
+    return {
+        "metadata": dict(metadata),
+        "bars": [
+            row for row in payload["bars"]
+            if start_ms <= int(row["time"]) * 1000 <= end_ms
+        ],
+        "cachePath": str(cache_path.as_posix()),
+    }
+
+
+def fetch_leverage_brackets(
+    symbol: str,
+    *,
+    output_dir: Path = Path("data/brackets"),
+    adapter: Any | None = None,
+) -> dict[str, Any]:
+    """Load a signed demo bracket snapshot, with explicit BTC/ETH fallback."""
+    normalized_symbol = symbol.upper()
+    cache_path = output_dir / f"{normalized_symbol}.json"
+    if cache_path.exists():
+        try:
+            payload = json.loads(cache_path.read_text(encoding="utf-8"))
+            payload["brackets"] = normalize_brackets(payload["brackets"])
+            return {**payload, "cachePath": str(cache_path.as_posix())}
+        except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
+            raise ValueError(f"Invalid leverage-bracket cache {cache_path}: {exc}") from exc
+    source = "venue-snapshot"
+    try:
+        boundary = adapter or FuturesExchangeAdapter(environment="demo")
+        rows = boundary.leverage_brackets(symbol=normalized_symbol)
+        brackets = normalize_brackets(rows[0]["brackets"] if rows else [])
+    except Exception as exc:
+        builtin = BUILTIN_LEVERAGE_BRACKETS.get(normalized_symbol)
+        if builtin is None:
+            raise RuntimeError(
+                f"Unable to load leverage brackets for {normalized_symbol}; no built-in fallback: {exc}"
+            ) from exc
+        source = "builtin"
+        brackets = normalize_brackets(builtin)
+    serializable = [
+        {**row, "notionalCap": min(float(row["notionalCap"]), 1e30)}
+        for row in brackets
+    ]
+    payload = {
+        "metadata": {
+            "symbol": normalized_symbol,
+            "source": source,
+            "updatedAt": int(time.time()),
+        },
+        "brackets": serializable,
+    }
+    _write_funding_cache(cache_path, payload)
+    return {**payload, "cachePath": str(cache_path.as_posix())}
 
 
 def download_public_zip(

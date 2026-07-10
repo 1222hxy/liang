@@ -18,6 +18,7 @@ from .. import indicators
 from ..broker import CostModel
 from ..futures.position import FuturesAccount
 from .contracts import AccountRead, DataRead, PositionRead
+from .resample import resample_complete_bars, timeframe_seconds
 from .types import (
     AccountType,
     AccountView,
@@ -40,6 +41,9 @@ class DataProvider(DataRead):
         self._indicator_cache: dict[tuple[Any, ...], Any] = {}
         self._indicator_cache_bars = bars
         self._indicator_cache_length = len(bars)
+        self._base_timeframe = str(bars[0].get("interval") or "") if bars else ""
+        self._resample_cache: dict[tuple[str, int], list[dict[str, Any]]] = {}
+        self._resample_full_cache: dict[str, list[dict[str, Any]]] = {}
 
     # The runner advances these each bar before calling the strategy.
     def _advance(self, index: int, mark_price: float, funding_rate: float) -> None:
@@ -71,15 +75,32 @@ class DataProvider(DataRead):
         return self._bars[self._index]
 
     def bars(self, timeframe: str | None = None, limit: int | None = None) -> list[dict[str, Any]]:
-        """Return visible history ``bars[0..index]`` (optionally the last ``limit``).
-
-        ``timeframe`` is accepted for forward-compatibility (multi-timeframe is
-        not modelled this increment); passing a different one is ignored.
-        """
+        """Return visible base bars or complete upward-resampled bars."""
+        visible = self._bars[: self._index + 1]
+        if timeframe is not None and timeframe != self._base_timeframe:
+            if not self._base_timeframe:
+                raise ValueError("base bar timeframe is unavailable")
+            cache_key = (str(timeframe), self._index)
+            if cache_key not in self._resample_cache:
+                target = str(timeframe)
+                if target not in self._resample_full_cache:
+                    self._resample_full_cache[target] = resample_complete_bars(
+                        self._bars,
+                        base_timeframe=self._base_timeframe,
+                        target_timeframe=target,
+                    )
+                visible_end = int(self._bars[self._index]["time"]) + timeframe_seconds(
+                    self._base_timeframe
+                )
+                target_seconds = timeframe_seconds(target)
+                self._resample_cache[cache_key] = [
+                    bar for bar in self._resample_full_cache[target]
+                    if int(bar["time"]) + target_seconds <= visible_end
+                ]
+            visible = self._resample_cache[cache_key]
         if limit is not None and limit > 0:
-            start = max(0, self._index + 1 - limit)
-            return self._bars[start : self._index + 1]
-        return self._bars[: self._index + 1]
+            return visible[-limit:]
+        return visible
 
     def value(self, field: str = "close", offset: int = 0) -> float | None:
         """Read a bar field ``offset`` bars back from the current one (0 = now)."""
@@ -96,7 +117,13 @@ class DataProvider(DataRead):
         """Latest settled funding rate visible in the current funding period."""
         return self._funding_rate
 
-    def indicator(self, name: str, source: Sequence[float] | None = None, **kwargs: Any) -> Any:
+    def indicator(
+        self,
+        name: str,
+        source: Sequence[float] | None = None,
+        timeframe: str | None = None,
+        **kwargs: Any,
+    ) -> Any:
         """Compute a named indicator and return the value visible at this bar.
 
         Reuses ``engine.indicators`` (the same causal implementations the
@@ -109,6 +136,18 @@ class DataProvider(DataRead):
         """
         key = name.lower()
         if source is None:
+            if timeframe is not None and timeframe != self._base_timeframe:
+                aggregated = self.bars(timeframe=timeframe)
+                if not aggregated:
+                    return None
+                cache_key = ("timeframe", timeframe, self._index, *_indicator_cache_key(key, kwargs))
+                if cache_key not in self._indicator_cache:
+                    self._indicator_cache[cache_key] = _indicator_series(
+                        key,
+                        [float(bar["close"]) for bar in aggregated],
+                        kwargs,
+                    )
+                return _last_value(self._indicator_cache[cache_key])
             self._refresh_indicator_cache()
             cache_key = _indicator_cache_key(key, kwargs)
             if cache_key not in self._indicator_cache:
@@ -128,6 +167,8 @@ class DataProvider(DataRead):
         ):
             return
         self._indicator_cache.clear()
+        self._resample_cache.clear()
+        self._resample_full_cache.clear()
         self._indicator_cache_bars = self._bars
         self._indicator_cache_length = len(self._bars)
 
@@ -173,8 +214,7 @@ class AccountProvider(AccountRead):
 
     @property
     def maint_margin(self) -> float:
-        # Maintenance margin is not modelled yet (funding/liq increment); 0.0.
-        return 0.0
+        return self._account.maint_margin(self._mark_price)
 
     @property
     def unrealized_pnl(self) -> float:
@@ -246,9 +286,9 @@ class PositionProvider(PositionRead):
             leverage=pos.leverage,
             margin_mode=self._account.margin_mode,
             initial_margin=pos.initial_margin,
-            maint_margin=0.0,
+            maint_margin=self._account.maint_margin(mark),
             break_even_price=pos.entry_price,
-            liquidation_price=None,
+            liquidation_price=self._account.liquidation_price(),
             updated_at=self._time,
         )
 

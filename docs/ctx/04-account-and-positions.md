@@ -58,13 +58,14 @@ AccountView(
 equity = wallet_balance + unrealized_pnl
 initial_margin = open_position_margin + working_order_reserved_margin
 available_balance = max(equity - initial_margin, 0)
-maint_margin = 0
+maint_margin = abs(position_qty) * mark_price * bracket_rate - bracket_cum
 ```
 
 限制：
 
 - 只有一个 `FuturesAccount`；
-- 维持保证金和强平尚未建模；
+- K 线回测已按当前 bracket 快照建模维持保证金和全仓强平；
+- 强平使用 mark OHLC 保守判定并优先于止损，属于 bar 内路径近似；
 - 历史资金费已结算进 wallet、`totalFunding` 和持仓交易归属；
 - 余额列表主要投影 quote asset；
 - 财务值仍为 `float`；
@@ -95,9 +96,9 @@ maint_margin = 0
 | `fee_maker` / `fee_taker` | 配置费率 | 配置费率 | `L1EngineConfig.cost` 配置费率 |
 | `available_balance` | 近似建模：权益减仓位及活动挂单初始保证金 | 交易所账户快照 | 近似值：当前直接等于 `equity`，尚未扣保证金 |
 | `initial_margin` | 单净仓位及可计算挂单保证金 | 交易所账户/仓位快照 | 占位 `0.0` |
-| `maint_margin` | 占位 `0.0` | 交易所账户/仓位快照 | 占位 `0.0` |
+| `maint_margin` | 当前 bracket 快照计算值 | 交易所账户/仓位快照 | 占位 `0.0` |
 | `break_even_price` | 近似为 `entry_price`，未计手续费和资金费 | 交易所仓位快照（字段可用时） | 占位 `None` |
-| `liquidation_price` | 占位 `None`，强平/MMR 尚未建模 | 交易所仓位快照（字段可用时） | 占位 `None` |
+| `liquidation_price` | 单净仓全仓模型推算值 | 交易所仓位快照（字段可用时） | 占位 `None` |
 | `ctx.data.funding_rate()` | 启用模型时返回最近已生效历史费率；关闭时 `0.0` | adapter 返回的最新费率 | 占位 `0.0` |
 
 依赖“占位”字段的策略必须显式处理能力缺失。例如，使用强平价做预警时先判断
@@ -129,9 +130,9 @@ PositionView(
     leverage=5.0,
     margin_mode="isolated",
     initial_margin=121.0,
-    maint_margin=0.0,
+    maint_margin=242.0,
     break_even_price=60000.0,
-    liquidation_price=None,
+    liquidation_price=48210.0,
     updated_at=1700000000,
 )
 ```

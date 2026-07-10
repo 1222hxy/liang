@@ -1,6 +1,6 @@
 # Funding 到策略契约收口实施计划
 
-> 状态：**执行中（阶段 A–C 已完成，阶段 D 待开始）**
+> 状态：**执行中（阶段 A–E 已完成，阶段 F 待开始）**
 >
 > 基线日期：2026-07-10
 >
@@ -145,7 +145,7 @@ public REST adapter。
 - demo/live 仍服从现有订单 capability 与 live 安全门；
 - 阶段 C 定向测试：162 passed。
 
-## 阶段 D：维持保证金与强平模拟
+## 阶段 D：维持保证金与强平模拟【已完成：2026-07-10】
 
 目标：高杠杆回测具备可信的维护保证金与强平行为。
 
@@ -174,7 +174,15 @@ public REST adapter。
 
 本阶段不做 ADL、逐仓独立钱包、多资产追加保证金和 bracket 历史演化。
 
-## 阶段 E：多周期向上聚合
+实现结果：
+
+- demo 签名 adapter 快照与 BTC/ETH 内置 bracket 降级均写入来源元数据；
+- mark-price K 线按尾部增量缓存，缺失时报告明确标记 ordinary-close fallback；
+- 两条 bar runner 共用维护保证金、强平价和强平记账实现；
+- `LIQUIDATION` 事件拆分 taker fee、insurance fee 和保险基金吸收的穿仓缺口；
+- 阶段 D 定向测试：9 passed。
+
+## 阶段 E：多周期向上聚合【已完成：2026-07-10】
 
 目标：真实支持“高周期定方向、低周期执行”，并保持无前视。
 
@@ -196,6 +204,13 @@ public REST adapter。
 - 单周期路径零回归。
 
 本阶段不做向下钻取、多数据源独立加载和跨 symbol 对齐。
+
+实现结果：
+
+- `ctx.data.bars(timeframe=...)` 支持分钟/小时/日周期向上整数倍聚合；
+- 聚合序列只暴露连续且完整收盘的 UTC 高周期桶；
+- `indicator(..., timeframe=...)` 与 façade `history(unit=...)` 共用聚合缓存；
+- 阶段 E 定向测试：6 passed。
 
 ## 阶段 F：文档与契约收口
 

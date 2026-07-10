@@ -16,6 +16,14 @@ from typing import Any
 from ..broker import Fill
 
 
+DEFAULT_MAINTENANCE_BRACKETS: tuple[dict[str, Any], ...] = ({
+    "notionalFloor": 0.0,
+    "notionalCap": float("inf"),
+    "maintMarginRatio": 0.004,
+    "cum": 0.0,
+},)
+
+
 @dataclass
 class FuturesPosition:
     """A single signed position lot (long if qty>0, short if qty<0)."""
@@ -71,7 +79,12 @@ class FuturesAccount:
     total_precision_loss: float = field(default=0.0, init=False)
     total_funding: float = field(default=0.0, init=False)
     funding_events: list[dict[str, Any]] = field(default_factory=list, init=False)
-    liquidation_count: int = field(default=0, init=False)      # reserved (0 this increment)
+    liquidation_count: int = field(default=0, init=False)
+    total_liquidation_fees: float = field(default=0.0, init=False)
+    liquidation_events: list[dict[str, Any]] = field(default_factory=list, init=False)
+    maintenance_brackets: list[dict[str, Any]] = field(
+        default_factory=lambda: [dict(row) for row in DEFAULT_MAINTENANCE_BRACKETS]
+    )
     max_leverage_used: float = field(default=0.0, init=False)
 
     def __post_init__(self) -> None:
@@ -97,6 +110,119 @@ class FuturesAccount:
     def leverage_used(self, mark_price: float) -> float:
         """Effective leverage = notional / equity (0 when flat)."""
         return self.exposure(mark_price)
+
+    def maintenance_bracket(self, mark_price: float) -> dict[str, Any]:
+        notional = self.position.notional(mark_price) if self.position else 0.0
+        brackets = sorted(
+            self.maintenance_brackets,
+            key=lambda item: float(item.get("notionalFloor", 0.0)),
+        )
+        for bracket in brackets:
+            cap = float(bracket.get("notionalCap", float("inf")))
+            if notional <= cap:
+                return bracket
+        return brackets[-1]
+
+    def maint_margin(self, mark_price: float) -> float:
+        if self.position is None:
+            return 0.0
+        bracket = self.maintenance_bracket(mark_price)
+        return max(
+            self.position.notional(mark_price)
+            * float(bracket.get("maintMarginRatio", 0.0))
+            - float(bracket.get("cum", 0.0)),
+            0.0,
+        )
+
+    def margin_balance(self, mark_price: float) -> float:
+        return self.equity(mark_price)
+
+    def liquidation_price(self) -> float | None:
+        pos = self.position
+        if pos is None or pos.quantity == 0:
+            return None
+        quantity = abs(pos.quantity)
+        for bracket in sorted(
+            self.maintenance_brackets,
+            key=lambda item: float(item.get("notionalFloor", 0.0)),
+        ):
+            rate = float(bracket.get("maintMarginRatio", 0.0))
+            cumulative = float(bracket.get("cum", 0.0))
+            if pos.sign > 0:
+                denominator = quantity * (1.0 - rate)
+                price = (quantity * pos.entry_price - self.wallet_balance - cumulative) / denominator
+            else:
+                denominator = quantity * (1.0 + rate)
+                price = (self.wallet_balance + quantity * pos.entry_price + cumulative) / denominator
+            if denominator <= 0:
+                continue
+            floor = float(bracket.get("notionalFloor", 0.0))
+            cap = float(bracket.get("notionalCap", float("inf")))
+            notional = quantity * price
+            if price > 0 and floor <= notional <= cap:
+                return price
+        return None
+
+    def liquidate(
+        self,
+        mark_price: float,
+        *,
+        time: int,
+        index: int,
+        taker_fee_rate: float,
+        insurance_fee_rate: float,
+    ) -> dict[str, Any] | None:
+        pos = self.position
+        if pos is None:
+            return None
+        quantity = abs(pos.quantity)
+        side = "SELL" if pos.sign > 0 else "BUY"
+        taker_fee = quantity * mark_price * max(float(taker_fee_rate), 0.0)
+        insurance_fee = quantity * mark_price * max(float(insurance_fee_rate), 0.0)
+        fill = Fill(
+            side=side,
+            signal_price=mark_price,
+            fill_price=mark_price,
+            requested_quantity=quantity,
+            quantity=quantity,
+            notional=quantity * mark_price,
+            fee=taker_fee + insurance_fee,
+            slippage_cost=0.0,
+            precision_loss=0.0,
+            is_maker=False,
+        )
+        position_qty = pos.quantity
+        maint_margin = self.maint_margin(mark_price)
+        trade = self.close(
+            fill,
+            time=time,
+            index=index,
+            exit_reason="liquidation",
+            liquidation=True,
+        )
+        if trade is None:
+            return None
+        self.total_liquidation_fees += taker_fee + insurance_fee
+        deficit_absorbed = max(-self.wallet_balance, 0.0)
+        if deficit_absorbed:
+            self.wallet_balance = 0.0
+        trade["liquidationTakerFee"] = round(taker_fee, 8)
+        trade["liquidationInsuranceFee"] = round(insurance_fee, 8)
+        trade["netCapitalAfterTrade"] = round(self.wallet_balance, 8)
+        event = {
+            "eventType": "LIQUIDATION",
+            "time": int(time),
+            "markPrice": float(mark_price),
+            "positionQty": float(position_qty),
+            "notional": quantity * mark_price,
+            "maintMargin": maint_margin,
+            "takerFee": taker_fee,
+            "insuranceFee": insurance_fee,
+            "walletDeficitAbsorbed": deficit_absorbed,
+            "walletBalance": self.wallet_balance,
+        }
+        self.liquidation_events.append(event)
+        return event
 
     def settle_funding(
         self,

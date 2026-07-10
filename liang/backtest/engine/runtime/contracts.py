@@ -69,6 +69,7 @@ class DataRead(Protocol):
         self,
         name: str,
         source: Sequence[float] | None = None,
+        timeframe: str | None = None,
         **kwargs: Any,
     ) -> Any: ...
 

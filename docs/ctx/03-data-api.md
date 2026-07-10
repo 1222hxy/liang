@@ -2,7 +2,7 @@
 
 ## 1. 当前契约
 
-**状态：有限可用**
+**状态：当前可用（单 symbol bar 数据与向上多周期聚合）**
 
 当前 `DataProvider` 面向单标的、单 K 线序列：
 
@@ -16,7 +16,7 @@ ctx.data.bars(timeframe=None, limit=None)
 ctx.data.value(field="close", offset=0)
 ctx.data.mark_price()
 ctx.data.funding_rate()
-ctx.data.indicator(name, source=None, **kwargs)
+ctx.data.indicator(name, source=None, timeframe=None, **kwargs)
 ```
 
 `ctx.now` 和 `ctx.index` 是上述 Provider 的便捷转发。
@@ -69,17 +69,15 @@ bars = ctx.data.bars(timeframe=None, limit=100)
 - 只返回 `0..ctx.index` 的可见窗口；
 - `limit` 为正数时返回末尾 `limit` 根；
 - `limit=None` 返回全部当前可见历史；
-- `timeframe` 目前仅为前向兼容参数；
-- 传入不同 `timeframe` 不会重采样，也不会报错。
+- 不传 `timeframe` 或传入基础周期时返回基础 bar；
+- 更高周期按 UTC 桶聚合，OHLCV 规则为首 open、最高 high、最低 low、末 close、
+  volume 求和；
+- 只有包含全部连续基础 bar 的完整收盘桶可见，当前未走完的桶不可见；
+- 目标周期必须是基础周期整数倍，否则立即抛出 `ValueError`；
+- 不支持从高周期向下钻取。
 
-因此当前策略不能把：
-
-```python
-ctx.data.bars(timeframe="5m")
-```
-
-理解为真的获得 5 分钟数据。只有运行输入本身就是 5 分钟 bar 时，结果才是
-5 分钟序列。
+例如，基础输入为 `5m` 时，`bars(timeframe="1h")` 只返回已经收齐 12 根
+基础 bar 的小时桶；不会返回正在形成的小时 bar。
 
 建议用法：
 
@@ -122,7 +120,10 @@ funding = ctx.data.funding_rate()
 
 当前 USD-M 行为：
 
-- 回测 `mark_price()` 当前等于本 bar close；
+- 配置历史 mark-price K 线时，回测 `mark_price()` 返回与普通 bar 开盘时间对齐的
+  mark close；
+- mark K 线缺失时退化为普通 close，报告用 `markPriceFallback=true` 和
+  `markPriceSource="ordinary-close-fallback"` 明确标注；
 - 开启历史 funding 模型时，回测 `funding_rate()` 返回当前决策点最近已生效的
   结算费率，不暴露未来费率；
 - Binance 历史回测会加载并缓存 funding；缓存缺失且网络失败时明确报错；
@@ -139,6 +140,7 @@ funding = ctx.data.funding_rate()
 
 ```python
 value = ctx.data.indicator("ema", period=20)
+hourly = ctx.data.indicator("ema", timeframe="1h", period=20)
 ```
 
 如果不传 `source`，默认使用全部当前可见 close。当前支持：
@@ -162,8 +164,8 @@ if fast is None or slow is None:
     return
 ```
 
-当前每次调用会基于可见序列计算，没有公开的指标缓存契约。策略不要依赖内部
-缓存行为。
+指定 `timeframe` 时，指标只在已完整聚合的高周期 close 序列上计算。缓存键包含
+周期、参数和当前可见 index；策略不要依赖内部缓存对象本身。
 
 ## 7. 长期数据模型
 
@@ -304,7 +306,7 @@ if snapshot is None or snapshot.is_stale:
 | 内置指标 | 可用 | 缓存、注册表和结果元数据 |
 | mark | USD-M 可用 | 市场能力化 |
 | funding | Binance 历史回测与实时读取可用；mock 可关闭 | 历史序列查询和 live 统一事件 |
-| 多 timeframe | 参数占位 | 正式支持并校验 |
+| 多 timeframe | 向上整数倍聚合可用 | 扩展多数据源、跨 symbol 对齐 |
 | 多 symbol | 不支持 | 对齐窗口 |
 | tick/depth | 不支持 | 规划中 |
 | partial bar | 实时默认丢弃 | 显式配置 |

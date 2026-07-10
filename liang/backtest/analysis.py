@@ -13,7 +13,16 @@ from pathlib import Path
 from typing import Any, Callable
 from zipfile import ZipFile
 
-from .binance_data import date_range, download_public_zip, fetch_funding_rates, utc_date
+from .binance_data import (
+    MarkPriceDataUnavailableError,
+    date_range,
+    download_public_zip,
+    fetch_funding_rates,
+    fetch_leverage_brackets,
+    fetch_mark_price_klines,
+    utc_date,
+)
+from .engine.futures.risk import BUILTIN_LEVERAGE_BRACKETS
 
 REPORT_VERSION = "1.0"
 ANALYSIS_NOTES = [
@@ -249,6 +258,7 @@ def generate_analysis_bundle(
         selected = [preset for preset in STRATEGY_PRESETS
                     if strategies is None or preset["id"] in strategies]
     funding_data = None
+    risk_data = None
     if mode == "binance-download" and any(
         (item.get("market") or item.get("parameters", {}).get("market")) == "futures"
         for item in selected
@@ -259,6 +269,7 @@ def generate_analysis_bundle(
             int(bars[-1]["time"]),
             output_dir=data_root / "funding",
         )
+        risk_data = _load_futures_risk_data(symbol, interval, bars, data_root)
     created: list[dict[str, Any]] = []
     for preset in selected:
         report = build_analysis_report(
@@ -271,6 +282,7 @@ def generate_analysis_bundle(
             source_mode=mode,
             fallback_reason=fallback_reason,
             funding_data=funding_data,
+            risk_data=risk_data,
             on_progress=on_progress,
         )
         path = reports_root / report_filename(report, unique_suffix=uuid.uuid4().hex[:8])
@@ -392,6 +404,38 @@ def generate_l1_analysis_bundle(
     }
 
 
+def _load_futures_risk_data(
+    symbol: str,
+    interval: str,
+    bars: list[dict[str, Any]],
+    data_root: Path,
+) -> dict[str, Any]:
+    brackets = fetch_leverage_brackets(symbol, output_dir=data_root / "brackets")
+    try:
+        marks = fetch_mark_price_klines(
+            symbol,
+            interval,
+            int(bars[0]["time"]),
+            int(bars[-1]["time"]),
+            output_dir=data_root / "mark",
+        )
+        mark_metadata = {**marks["metadata"], "fallback": False}
+        mark_bars = marks["bars"]
+    except MarkPriceDataUnavailableError as exc:
+        mark_metadata = {
+            "source": "ordinary-close-fallback",
+            "fallback": True,
+            "reason": str(exc),
+        }
+        mark_bars = []
+    return {
+        "brackets": brackets["brackets"],
+        "bracketMetadata": brackets["metadata"],
+        "markBars": mark_bars,
+        "markMetadata": mark_metadata,
+    }
+
+
 def _l1_root_from_dataset_path(path: Path) -> Path:
     path = path.resolve()
     if path.name.startswith("symbol="):
@@ -469,6 +513,7 @@ def generate_validation_bundle(
         selected = [preset for preset in STRATEGY_PRESETS
                     if strategies is None or preset["id"] in strategies]
     funding_data = None
+    risk_data = None
     if mode == "binance-download" and any(
         (item.get("market") or item.get("parameters", {}).get("market")) == "futures"
         for item in selected
@@ -479,6 +524,7 @@ def generate_validation_bundle(
             int(bars[-1]["time"]),
             output_dir=data_root / "funding",
         )
+        risk_data = _load_futures_risk_data(symbol, interval, bars, data_root)
     created: list[dict[str, Any]] = []
     for preset in selected:
         report = build_validation_report(
@@ -491,6 +537,7 @@ def generate_validation_bundle(
             source_mode=mode,
             fallback_reason=fallback_reason,
             funding_data=funding_data,
+            risk_data=risk_data,
             validation_config=validation_config,
             on_validation_progress=on_progress,
         )
@@ -1576,10 +1623,24 @@ def build_analysis_report(
     source_mode: str,
     fallback_reason: str | None = None,
     funding_data: dict[str, Any] | None = None,
+    risk_data: dict[str, Any] | None = None,
     on_progress: Callable[[int, int], None] | None = None,
 ) -> dict[str, Any]:
     if len(bars) < 12:
         raise ValueError("Need at least 12 price bars to build a backtest analysis report.")
+    if risk_data is None and strategy.get("market") == "futures":
+        risk_data = {
+            "brackets": BUILTIN_LEVERAGE_BRACKETS.get(symbol.upper(), []),
+            "bracketMetadata": {
+                "source": "builtin" if symbol.upper() in BUILTIN_LEVERAGE_BRACKETS else "engine-default"
+            },
+            "markBars": [],
+            "markMetadata": {
+                "source": "ordinary-close-fallback",
+                "fallback": True,
+                "reason": "historical mark-price bars were not supplied",
+            },
+        }
     simulation = simulate_strategy(
         bars=bars,
         strategy={
@@ -1587,6 +1648,7 @@ def build_analysis_report(
             "_interval": interval,
             "_symbol": symbol,
             "_funding_data": funding_data,
+            "_risk_data": risk_data,
         },
         initial_capital=initial_capital,
         on_progress=on_progress,
@@ -1741,6 +1803,7 @@ def build_validation_report(
     source_mode: str,
     fallback_reason: str | None = None,
     funding_data: dict[str, Any] | None = None,
+    risk_data: dict[str, Any] | None = None,
     validation_config: dict[str, Any] | None = None,
     on_validation_progress: Callable[[str, int], None] | None = None,
 ) -> dict[str, Any]:
@@ -1755,6 +1818,7 @@ def build_validation_report(
         source_mode=source_mode,
         fallback_reason=fallback_reason,
         funding_data=funding_data,
+        risk_data=risk_data,
     )
     from .validation.runner import run_validation
 
@@ -1765,6 +1829,7 @@ def build_validation_report(
             "_interval": interval,
             "_symbol": symbol,
             "_funding_data": funding_data,
+            "_risk_data": risk_data,
         },
         initial_capital=initial_capital,
         trades=report.get("trades") or [],
@@ -1831,6 +1896,15 @@ def _augment_futures_report(
         for event in simulation.get("events", [])
         if event.get("eventType") == "FUNDING"
     ]
+    report["series"]["liquidations"] = [
+        {
+            "time": event["time"],
+            "value": event["markPrice"],
+            "insuranceFee": event["insuranceFee"],
+        }
+        for event in simulation.get("events", [])
+        if event.get("eventType") == "LIQUIDATION"
+    ]
     report["events"] = simulation.get("events", [])
     report["configSnapshot"]["dataset"]["marketType"] = "futures"
     report["configSnapshot"].setdefault("futures", {
@@ -1838,10 +1912,13 @@ def _augment_futures_report(
         "marginMode": report["strategy"]["marginMode"],
         "fundingModelled": bool(futures_summary.get("fundingModelled", False)),
         "fundingIntervalHours": futures_summary.get("fundingIntervalHours"),
-        "liquidationModelled": False,
+        "liquidationModelled": bool(futures_summary.get("liquidationModelled", False)),
+        "bracketSource": futures_summary.get("bracketSource"),
+        "markPriceSource": futures_summary.get("markPriceSource"),
+        "markPriceFallback": futures_summary.get("markPriceFallback", True),
     })
     report["costAudit"]["totalFunding"] = futures_summary.get("totalFunding", 0.0)
-    report["costAudit"]["totalLiquidationFees"] = 0.0
+    report["costAudit"]["totalLiquidationFees"] = futures_summary.get("totalLiquidationFees", 0.0)
     report["meta"]["engine"] = "futures-bar-engine"
     report["meta"]["engineFeatures"] = [
         "signed-position-long-short",
@@ -1850,6 +1927,8 @@ def _augment_futures_report(
         "next-open-execution",
         "intrabar-stop-take-trail",
         "historical-funding-settlement",
+        "maintenance-margin-liquidation",
+        "historical-mark-price",
         "maker-taker-fees",
     ]
 
@@ -1865,6 +1944,8 @@ def _augment_futures_report(
             "imperative-ctx-orders",
             "order-lifecycle-state-machine",
             "historical-funding-settlement",
+            "maintenance-margin-liquidation",
+            "historical-mark-price",
             "maker-taker-fees",
         ]
         report["orderLifecycle"] = simulation.get("orderLifecycle", [])
@@ -2490,6 +2571,17 @@ def _funding_config(strategy: dict[str, Any], params: dict[str, Any]) -> dict[st
     }
 
 
+def _risk_config(strategy: dict[str, Any], params: dict[str, Any]) -> dict[str, Any]:
+    risk_data = strategy.get("_risk_data") or {}
+    return {
+        "maintenance_brackets": list(risk_data.get("brackets") or []),
+        "bracket_metadata": dict(risk_data.get("bracketMetadata") or {}),
+        "mark_price_bars": list(risk_data.get("markBars") or []),
+        "mark_price_metadata": dict(risk_data.get("markMetadata") or {}),
+        "liquidation_insurance_fee": float(params.get("liquidationInsuranceFee", 0.005)),
+    }
+
+
 def _simulate_futures_strategy(
     *,
     bars: list[dict[str, Any]],
@@ -2534,6 +2626,7 @@ def _simulate_futures_strategy(
         max_total_exposure=float(params.get("maxTotalExposure", float(params.get("leverage", 1.0)))),
         max_hold_bars=params.get("maxHoldBars"),
         **_funding_config(strategy, params),
+        **_risk_config(strategy, params),
     )
 
     result = run_futures_backtest(bars, engine_strategy, config, on_progress)
@@ -2604,6 +2697,7 @@ def _simulate_runtime_strategy(
         max_total_exposure=float(params.get("maxTotalExposure", float(params.get("leverage", 1.0)))),
         max_hold_bars=params.get("maxHoldBars"),
         **_funding_config(strategy, params),
+        **_risk_config(strategy, params),
     )
 
     runtime = run_runtime_backtest(bars, engine_strategy, config, symbol=symbol,
@@ -2698,6 +2792,7 @@ def _simulate_script_strategy(
         max_total_exposure=float(params.get("maxTotalExposure", float(params.get("leverage", 1.0)))),
         max_hold_bars=params.get("maxHoldBars"),
         **_funding_config(strategy, params),
+        **_risk_config(strategy, params),
     )
 
     # A crash inside the user's initialize/handle_data must not 500 the API.

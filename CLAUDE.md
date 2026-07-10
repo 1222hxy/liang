@@ -34,8 +34,8 @@ Orchestration (Go)  ──启动/停止──▶  Backend (Python/FastAPI :8000)
 | `liang/binance_gateway.py` `futures_gateway.py` `cli.py` `network.py` | Binance 网关、CLI、网络层 |
 | `liang/backtest/` | 回测：`analysis.py` `binance_data.py` `fees.py` `filters.py` `hft_*.py` |
 | `liang/backtest/engine/` | 现货回测引擎：`runner` `broker` `portfolio` `metrics` `indicators` `strategy(_builtin)` |
-| `liang/backtest/engine/futures/` | 合约回测引擎（建设中：符号仓位/杠杆/保证金/mark price/强平/funding） |
-| `liang/backtest/engine/runtime/` | 统一 `ctx.*` 策略运行时；`scheduler.py` 负责 UTC 调度，`dispatcher.py` 负责订单/成交回调 |
+| `liang/backtest/engine/futures/` | 合约回测引擎；`risk.py` 负责 bracket、mark bar 强平，`funding.py` 负责资金费 |
+| `liang/backtest/engine/runtime/` | 统一 `ctx.*` 策略运行时；`scheduler.py` 调度，`dispatcher.py` 回调，`resample.py` 多周期聚合 |
 | `frontend/src/` | Vue 3 前端：`App.vue`、`api.js`、`components/backtest/*`、`components/futures/*` |
 | `cmd/workbench-manager/` | Go Wails GUI 管理器（`app.go` `tray.go` `memory.go`） |
 | `cmd/workbenchctl/` | Go 终端 TUI 管理器 |

@@ -140,6 +140,10 @@ ctx.orders.place({
 
 这只是输入兼容层。文档和新策略优先使用 `OrderIntent` 与 `snake_case`。
 
+报告事件的 `eventType` 使用稳定大写名称：`FUNDING` 表示资金费结算，
+`LIQUIDATION` 表示引擎强平，`CALLBACK_ERROR` 表示策略事件回调失败。新增事件
+不得复用订单 `reject_reason` 表达财务事实。
+
 ## 7. 返回对象应只读、可序列化、可审计
 
 当前 view 使用普通 `dataclass`，Provider 也按只读方式暴露，但 Python 层尚未

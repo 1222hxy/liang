@@ -392,14 +392,14 @@ class FacadeRuntime:
     def history(self, security: str, count: int, field: str = "close",
                 unit: str | None = None) -> list[float]:
         self._check_symbol(security)
-        bars = self.ctx.data.bars(limit=int(count))
+        bars = self.ctx.data.bars(timeframe=unit, limit=int(count))
         return [float(b[field]) for b in bars if field in b]
 
     def attribute_history(self, security: str, count: int,
                           fields: Sequence[str] = ("close",),
                           unit: str | None = None) -> dict[str, list[float]]:
         self._check_symbol(security)
-        bars = self.ctx.data.bars(limit=int(count))
+        bars = self.ctx.data.bars(timeframe=unit, limit=int(count))
         return {f: [float(b[f]) for b in bars if f in b] for f in fields}
 
     def get_current_data(self) -> dict[str, _BarData]:

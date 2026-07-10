@@ -95,6 +95,27 @@ class BinanceFuturesPublicRestGateway:
             label="kline",
         )
 
+    async def mark_price_klines(
+        self,
+        *,
+        symbol: str,
+        interval: str,
+        limit: int,
+        start_time: int | None = None,
+        end_time: int | None = None,
+    ) -> list[Any]:
+        return await self._list_endpoint(
+            "/fapi/v1/markPriceKlines",
+            params={
+                "symbol": symbol,
+                "interval": interval,
+                "limit": limit,
+                "startTime": start_time,
+                "endTime": end_time,
+            },
+            label="mark-price kline",
+        )
+
     async def depth(self, *, symbol: str, limit: int) -> dict[str, Any]:
         payload = await self.get_json("/fapi/v1/depth", params={"symbol": symbol, "limit": limit})
         if not isinstance(payload, dict):

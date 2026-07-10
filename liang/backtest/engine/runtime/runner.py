@@ -21,7 +21,8 @@ from ..futures.common import (
     finalize_futures_result,
 )
 from ..futures.funding import FundingSchedule, settle_funding_points
-from ..futures.position import FuturesAccount
+from ..futures.position import DEFAULT_MAINTENANCE_BRACKETS, FuturesAccount
+from ..futures.risk import MarkPriceSchedule, liquidate_if_needed
 from .context import OrdersFacade, RuntimeContext
 from .dispatcher import RuntimeEventDispatcher
 from .latency import BarLatencyEngine
@@ -59,6 +60,9 @@ def run_runtime_backtest(bars: list[dict[str, Any]], strategy: Any, config: Futu
         margin_mode=config.margin_mode,
         max_position_fraction=config.max_position_fraction,
         max_total_exposure=config.max_total_exposure,
+        maintenance_brackets=config.maintenance_brackets or [
+            dict(row) for row in DEFAULT_MAINTENANCE_BRACKETS
+        ],
     )
     matcher = BarMatcher(
         max_participation=config.max_participation,
@@ -94,6 +98,7 @@ def run_runtime_backtest(bars: list[dict[str, Any]], strategy: Any, config: Futu
         enabled=config.funding_enabled,
         metadata=config.funding_metadata,
     )
+    marks = MarkPriceSchedule(config.mark_price_bars)
     initialized = False
 
     for index, bar in enumerate(bars):
@@ -102,13 +107,29 @@ def run_runtime_backtest(bars: list[dict[str, Any]], strategy: Any, config: Futu
         volume = float(bar.get("volume", 0.0))
         time = int(bar["time"])
         previous_time = int(bars[index - 1]["time"]) if index > 0 else None
+        mark_bar = marks.at(bar)
         before_open, at_open = funding.crossed(previous_time, time)
 
-        settle_funding_points(account, before_open, mark_price=open_price)
+        settle_funding_points(account, before_open, mark_price=mark_bar["open"])
+        liquidation = liquidate_if_needed(
+            account, mark_bar, time=time, index=index, cost=config.cost,
+            insurance_fee_rate=config.liquidation_insurance_fee,
+        )
+        if liquidation is not None:
+            gateway.expire_all(now=time, reason="liquidation")
+            gateway.markers.append(_liquidation_marker(liquidation, account.liquidation_count))
 
         # 1) Match orders queued on the PREVIOUS close, at THIS bar's open/range.
-        gateway.match(bar, broker, index)
-        settle_funding_points(account, at_open, mark_price=open_price)
+        if liquidation is None:
+            gateway.match(bar, broker, index)
+        settle_funding_points(account, at_open, mark_price=mark_bar["open"])
+        liquidation = liquidate_if_needed(
+            account, mark_bar, time=time, index=index, cost=config.cost,
+            insurance_fee_rate=config.liquidation_insurance_fee,
+        )
+        if liquidation is not None:
+            gateway.expire_all(now=time, reason="liquidation")
+            gateway.markers.append(_liquidation_marker(liquidation, account.liquidation_count))
 
         # 2) Time-based exit (engine-initiated, before the strategy speaks).
         if account.position is not None and config.max_hold_bars is not None:
@@ -116,10 +137,10 @@ def run_runtime_backtest(bars: list[dict[str, Any]], strategy: Any, config: Futu
                 gateway.force_close(bar, broker, close, "time-exit", volume, index)
 
         # 3) Advance the read-only context to this close (mark price = close).
-        data._advance(index, close, funding.rate_at(time))
-        account_prov._advance(close, gateway.reserved_margin())
-        pos_prov._advance(close, time)
-        orders_facade._advance(time, close)
+        data._advance(index, mark_bar["close"], funding.rate_at(time))
+        account_prov._advance(mark_bar["close"], gateway.reserved_margin())
+        pos_prov._advance(mark_bar["close"], time)
+        orders_facade._advance(time, mark_bar["close"])
 
         # 4) Strategy decides on THIS close (orders queued for next open); the
         #    final bar liquidates so equity reflects a flat book.
@@ -141,7 +162,7 @@ def run_runtime_backtest(bars: list[dict[str, Any]], strategy: Any, config: Futu
             strategy.on_bar(ctx)
 
         # 5) Mark-to-market on this close.
-        equity = account.equity(close)
+        equity = account.equity(mark_bar["close"])
         peak_equity = max(peak_equity, equity)
         equity_series.append({"time": time, "value": round(equity, 6)})
         drawdown_series.append({
@@ -149,8 +170,8 @@ def run_runtime_backtest(bars: list[dict[str, Any]], strategy: Any, config: Futu
             "value": round(0.0 if peak_equity == 0 else equity / peak_equity - 1, 6),
             "amount": round(equity - peak_equity, 6),
         })
-        exposure_series.append({"time": time, "value": round(account.exposure(close), 6)})
-        leverage_series.append({"time": time, "value": round(account.leverage_used(close), 6)})
+        exposure_series.append({"time": time, "value": round(account.exposure(mark_bar["close"]), 6)})
+        leverage_series.append({"time": time, "value": round(account.leverage_used(mark_bar["close"]), 6)})
 
         if on_progress is not None and (index % progress_step == 0 or index == total - 1):
             on_progress(index + 1, total)
@@ -167,6 +188,17 @@ def run_runtime_backtest(bars: list[dict[str, Any]], strategy: Any, config: Futu
         order_events=[event.to_dict() for event in gateway.events],
         order_fills=[fill.to_dict() for fill in gateway.fill_records],
     )
+
+
+def _liquidation_marker(event: dict[str, Any], count: int) -> dict[str, Any]:
+    return {
+        "time": int(event["time"]),
+        "price": float(event["markPrice"]),
+        "label": f"LQ{count}",
+        "action": "liquidation",
+        "side": "SELL" if float(event["positionQty"]) > 0 else "BUY",
+        "direction": "LONG" if float(event["positionQty"]) > 0 else "SHORT",
+    }
 
 
 def _build_indicator_series(strategy: Any, bars: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:

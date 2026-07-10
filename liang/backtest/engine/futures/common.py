@@ -44,6 +44,11 @@ class FuturesEngineConfig:
     funding_enabled: bool = False
     funding_rates: list[dict[str, Any]] = field(default_factory=list)
     funding_metadata: dict[str, Any] = field(default_factory=dict)
+    maintenance_brackets: list[dict[str, Any]] = field(default_factory=list)
+    bracket_metadata: dict[str, Any] = field(default_factory=dict)
+    mark_price_bars: list[dict[str, Any]] = field(default_factory=list)
+    mark_price_metadata: dict[str, Any] = field(default_factory=dict)
+    liquidation_insurance_fee: float = 0.005
 
 
 @dataclass
@@ -111,6 +116,11 @@ def finalize_futures_result(
         "fundingModelled": config.funding_enabled,
         "fundingIntervalHours": config.funding_metadata.get("settlementIntervalHours"),
         "liquidationCount": account.liquidation_count,
+        "totalLiquidationFees": round(account.total_liquidation_fees, 8),
+        "liquidationModelled": bool(account.maintenance_brackets),
+        "bracketSource": config.bracket_metadata.get("source", "engine-default"),
+        "markPriceSource": config.mark_price_metadata.get("source", "ordinary-close-fallback"),
+        "markPriceFallback": bool(config.mark_price_metadata.get("fallback", not config.mark_price_bars)),
         "maxLeverageUsed": round(account.max_leverage_used, 6),
     }
     return FuturesEngineResult(
@@ -128,7 +138,10 @@ def finalize_futures_result(
         total_precision_loss=round(account.total_precision_loss, 6),
         metrics=metrics,
         futures=futures,
-        events=list(account.funding_events),
+        events=sorted(
+            [*account.funding_events, *account.liquidation_events],
+            key=lambda event: int(event.get("time", 0)),
+        ),
     )
 
 

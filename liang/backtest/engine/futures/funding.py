@@ -81,12 +81,12 @@ def settle_funding_points(
     *,
     mark_price: float,
 ) -> list[dict[str, Any]]:
-    """Settle each crossed point in order using the shared stage-A mark proxy."""
+    """Settle each crossed point using its historical mark when available."""
     events: list[dict[str, Any]] = []
     for point in points:
         event = account.settle_funding(
             rate=point.rate,
-            mark_price=mark_price,
+            mark_price=point.mark_price if point.mark_price is not None else mark_price,
             time=point.time,
         )
         if event is not None:

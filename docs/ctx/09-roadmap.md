@@ -59,6 +59,8 @@ Shadow 的专项能力矩阵和验收顺序见
 - `run_daily/weekly/monthly` 已按 UTC bar event time 跨点触发；
 - `ctx.on("fill" | "order_update", callback)` 与三后端共享 dispatcher；
 - 回调异常进入 `CALLBACK_ERROR`，不回滚成交事实；
+- 历史 funding、mark-price K 线、维护保证金与 bar 级强平；
+- `ctx.data.bars(timeframe=...)` 向上整数倍聚合与周期指标；
 - 聚宽风格脚本 loader 和单 symbol façade；
 - adapter registry；
 - `backtest/demo/live` 模式；
@@ -69,7 +71,7 @@ Shadow 的专项能力矩阵和验收顺序见
 - K 线 for-loop 仍是核心；
 - 缺统一 EventLog；
 - 当前时间是输入整数，没有统一纳秒 Clock；
-- 数据为单 symbol、单实际周期；
+- 数据仍为单 symbol；多周期只支持从基础 bar 向上整数倍聚合；
 - 回测账户为单净仓；
 - Spot adapter 尚未接到 `RuntimeContext`；
 - 实时 user stream、断线补偿、跨进程恢复和完整订单发现未接入；
@@ -79,7 +81,8 @@ Shadow 的专项能力矩阵和验收顺序见
 - scheduler 尚未实现 live misfire policy 和 occurrence 持久化；
 - L1 回调仍按 bar close 单次派发，不是 tick 级派发；
 - 财务值仍为 `float`；
-- 回测历史 funding 已完成；maintenance margin、liquidation 未完成。
+- 回测历史 funding、maintenance margin 和 liquidation 已完成；ADL、逐仓独立钱包
+  与 bracket 历史演化未实现。
 
 ## 3. 阶段 A：冻结文档与契约测试
 

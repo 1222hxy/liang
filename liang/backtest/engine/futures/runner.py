@@ -21,7 +21,8 @@ from ..broker import Broker, Side
 from ..strategy import Strategy, StrategyContext, TargetPosition
 from .common import FuturesEngineConfig, FuturesEngineResult, finalize_futures_result
 from .funding import FundingSchedule, settle_funding_points
-from .position import FuturesAccount
+from .position import DEFAULT_MAINTENANCE_BRACKETS, FuturesAccount
+from .risk import MarkPriceSchedule, liquidate_if_needed
 
 _EPS = 1e-9
 
@@ -41,6 +42,9 @@ def run_futures_backtest(bars: list[dict[str, Any]], strategy: Strategy,
         margin_mode=config.margin_mode,
         max_position_fraction=config.max_position_fraction,
         max_total_exposure=config.max_total_exposure,
+        maintenance_brackets=config.maintenance_brackets or [
+            dict(row) for row in DEFAULT_MAINTENANCE_BRACKETS
+        ],
     )
 
     equity_series: list[dict[str, Any]] = []
@@ -58,6 +62,7 @@ def run_futures_backtest(bars: list[dict[str, Any]], strategy: Strategy,
         enabled=config.funding_enabled,
         metadata=config.funding_metadata,
     )
+    marks = MarkPriceSchedule(config.mark_price_bars)
 
     pending: TargetPosition | None = None
 
@@ -69,11 +74,20 @@ def run_futures_backtest(bars: list[dict[str, Any]], strategy: Strategy,
         volume = float(bar.get("volume", 0.0))
         time = int(bar["time"])
         previous_time = int(bars[index - 1]["time"]) if index > 0 else None
+        mark_bar = marks.at(bar)
         before_open, at_open = funding.crossed(previous_time, time)
 
         # Funding points strictly between bar opens belong to the position
         # carried across the gap.
-        settle_funding_points(account, before_open, mark_price=open_price)
+        settle_funding_points(account, before_open, mark_price=mark_bar["open"])
+
+        liquidation = liquidate_if_needed(
+            account, mark_bar, time=time, index=index, cost=config.cost,
+            insurance_fee_rate=config.liquidation_insurance_fee,
+        )
+        if liquidation is not None:
+            pending = None
+            markers.append(_liquidation_marker(liquidation, account.liquidation_count))
 
         # 1) Reconcile to the target decided on the PREVIOUS close, at THIS open.
         if pending is not None:
@@ -82,7 +96,13 @@ def run_futures_backtest(bars: list[dict[str, Any]], strategy: Strategy,
 
         # Orders intended to flatten at this open execute before an exactly
         # coincident funding settlement.
-        settle_funding_points(account, at_open, mark_price=open_price)
+        settle_funding_points(account, at_open, mark_price=mark_bar["open"])
+        liquidation = liquidate_if_needed(
+            account, mark_bar, time=time, index=index, cost=config.cost,
+            insurance_fee_rate=config.liquidation_insurance_fee,
+        )
+        if liquidation is not None:
+            markers.append(_liquidation_marker(liquidation, account.liquidation_count))
 
         # 2) Intrabar protective exits on the current signed position.  A
         # trailing level may only use excursions observed before this bar; OHLC
@@ -105,8 +125,8 @@ def run_futures_backtest(bars: list[dict[str, Any]], strategy: Strategy,
             bar=bar,
             bars=bars,
             position=account.position_quantity,
-            equity=account.equity(close),
-            mark_price=close,
+            equity=account.equity(mark_bar["close"]),
+            mark_price=mark_bar["close"],
             funding_rate=funding.rate_at(time),
             params=strategy.params,
         )
@@ -121,7 +141,7 @@ def run_futures_backtest(bars: list[dict[str, Any]], strategy: Strategy,
             pending = target
 
         # 5) Mark-to-market on this close (mark price = close this increment).
-        equity = account.equity(close)
+        equity = account.equity(mark_bar["close"])
         peak_equity = max(peak_equity, equity)
         equity_series.append({"time": time, "value": round(equity, 6)})
         drawdown_series.append({
@@ -129,8 +149,8 @@ def run_futures_backtest(bars: list[dict[str, Any]], strategy: Strategy,
             "value": round(0.0 if peak_equity == 0 else equity / peak_equity - 1, 6),
             "amount": round(equity - peak_equity, 6),
         })
-        exposure_series.append({"time": time, "value": round(account.exposure(close), 6)})
-        leverage_series.append({"time": time, "value": round(account.leverage_used(close), 6)})
+        exposure_series.append({"time": time, "value": round(account.exposure(mark_bar["close"]), 6)})
+        leverage_series.append({"time": time, "value": round(account.leverage_used(mark_bar["close"]), 6)})
 
         if on_progress is not None and (index % progress_step == 0 or index == total - 1):
             on_progress(index + 1, total)
@@ -139,6 +159,17 @@ def run_futures_backtest(bars: list[dict[str, Any]], strategy: Strategy,
         account, config, equity_series, drawdown_series, exposure_series,
         leverage_series, markers, orders, indicator_accum,
     )
+
+
+def _liquidation_marker(event: dict[str, Any], count: int) -> dict[str, Any]:
+    return {
+        "time": int(event["time"]),
+        "price": float(event["markPrice"]),
+        "label": f"LQ{count}",
+        "action": "liquidation",
+        "side": "SELL" if float(event["positionQty"]) > 0 else "BUY",
+        "direction": "LONG" if float(event["positionQty"]) > 0 else "SHORT",
+    }
 
 
 def _reconcile(target: TargetPosition, account: FuturesAccount, broker: Broker,
