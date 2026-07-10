@@ -627,6 +627,48 @@ def test_session_sync_populates_ctx():
     assert ctx.data.value("close") == 104.0
 
 
+def test_order_enabled_session_sync_reconciles_orders_and_trades():
+    adapter, session = _session(allow_orders=True)
+    ticket = session.order_gateway.place(
+        OrderIntent(
+            symbol="BTCUSDT",
+            side="BUY",
+            type="LIMIT",
+            quantity=0.2,
+            price=99.0,
+            client_order_id="session-reconcile",
+        ),
+        now=1,
+    )
+    adapter._open_orders = [{
+        "orderId": 999,
+        "clientOrderId": ticket.client_order_id,
+        "status": "PARTIALLY_FILLED",
+        "quantity": 0.2,
+        "executedQuantity": 0.1,
+        "updateTime": 2,
+    }]
+    adapter._trades = [{
+        "id": 10,
+        "orderId": 999,
+        "symbol": "BTCUSDT",
+        "side": "BUY",
+        "price": 99.0,
+        "quantity": 0.1,
+        "commission": 0.001,
+        "maker": True,
+        "time": 2_000,
+    }]
+
+    asyncio.run(session.sync())
+
+    view = session.order_gateway.get(ticket.client_order_id)
+    assert view is not None
+    assert view.status is OrderStatus.PARTIALLY_FILLED
+    assert view.executed_qty == 0.1
+    assert len(session.order_gateway.fills(ticket.client_order_id)) == 1
+
+
 def test_session_step_dispatches_strategy_and_places_dry_run():
     adapter, session = _session(allow_orders=False)
 
@@ -663,6 +705,42 @@ def test_session_step_deduplicates_same_closed_bar():
     second = asyncio.run(session.step(strat))
     assert first == second
     assert strat.calls == 1
+
+
+def test_session_repeats_prepare_once_for_each_new_closed_bar():
+    from liang.futures_adapter import normalize_futures_kline_bar
+
+    adapter, session = _session()
+
+    class Strat:
+        def __init__(self):
+            self.prepare_windows = []
+            self.calls = 0
+
+        def prepare(self, bars):
+            self.prepare_windows.append(
+                (len(bars), bars[-1]["time"], bars[-1]["close"])
+            )
+
+        def on_bar(self, ctx):
+            self.calls += 1
+
+    strat = Strat()
+    first = asyncio.run(session.step(strat))
+    duplicate = asyncio.run(session.step(strat))
+
+    adapter._bars.append(normalize_futures_kline_bar(_bars(6)[-1]))
+    second = asyncio.run(session.step(strat))
+    repeated_second = asyncio.run(session.step(strat))
+
+    assert duplicate == first
+    assert repeated_second == second
+    assert second != first
+    assert strat.calls == 2
+    assert strat.prepare_windows == [
+        (5, first, 104.0),
+        (6, second, 105.0),
+    ]
 
 
 def test_session_drops_a_single_unclosed_bar_and_clears_stale_data():
