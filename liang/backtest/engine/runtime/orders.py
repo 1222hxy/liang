@@ -41,6 +41,7 @@ from .types import (
     OrderTicket,
     OrderView,
     normalize_order_intent,
+    order_ticket_accepted,
 )
 from .validation import BAR_ORDER_CAPABILITIES, validate_order_intent
 
@@ -181,7 +182,7 @@ class BacktestOrderGateway(OrderGatewayLike):
         return OrderTicket(
             engine_order_id=v.engine_order_id, client_order_id=v.client_order_id,
             symbol=v.symbol, side=v.side, type=v.type, status=v.status,
-            accepted=v.status in (OrderStatus.ACCEPTED, OrderStatus.WORKING, OrderStatus.FILLED),
+            accepted=order_ticket_accepted(v.status),
             created_at=v.created_at, venue_order_id=v.venue_order_id,
             reject_reason=v.reject_reason,
         )

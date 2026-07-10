@@ -24,10 +24,9 @@ class OrderStatus(str, Enum):
     """Order lifecycle states (superset of Binance spot/futures semantics).
 
     ``UNKNOWN`` is the critical engine-internal state: a request that timed out
-    or returned a 5xx may have *succeeded* on the exchange. A backtest never
-    hits it naturally (no network), but the state and its reconcile path are
-    kept so the future demo adapter has one defined contract, not two. See the
-    deep-research report §"订单生命周期" and §"错误分类".
+    or returned an indeterminate transport result may have *succeeded* on the
+    exchange. A backtest never hits it naturally (no network); demo/live keeps
+    it active until polling or a future event stream reconciles the result.
     """
 
     DRAFT = "DRAFT"                     # created locally, not yet submitted
@@ -61,6 +60,16 @@ class OrderStatus(str, Enum):
             OrderStatus.PARTIALLY_FILLED,
             OrderStatus.UNKNOWN,
         )
+
+
+def order_ticket_accepted(status: OrderStatus) -> bool:
+    """Return whether an order command has not been definitively rejected.
+
+    This is deliberately weaker than venue acknowledgement or execution.
+    In particular, ``SUBMITTING`` and ``UNKNOWN`` remain accepted so callers do
+    not mistake an uncertain submission for a safe-to-retry rejection.
+    """
+    return status is not OrderStatus.REJECTED
 
 
 OrderSide = str          # "BUY" | "SELL"
@@ -98,10 +107,11 @@ class OrderIntent:
     """A strategy's request to trade, expressed through ``ctx.orders.place``.
 
     Cross-market by design (spot + usdm_futures); the adapter maps it to a
-    venue request. This runtime honours MARKET / LIMIT, STOP/TAKE_PROFIT
-    variants, ``post_only`` (GTX/maker-only), ``reduce_only`` and
-    ``close_position``; the remaining fields are carried for forward-
-    compatibility and validated but not all acted on yet.
+    venue request. Shared validation defines the common spelling, while each
+    backend declares execution capabilities. Bar/L1 currently support
+    STOP/TAKE_PROFIT variants; demo/live currently submits only MARKET/LIMIT.
+    Several remaining fields are validated or carried for forward
+    compatibility but are not acted on uniformly by every backend.
     """
 
     symbol: str
@@ -112,7 +122,7 @@ class OrderIntent:
     price: float | None = None                 # required for LIMIT
     trigger_price: float | None = None         # STOP/TP trigger (reserved)
     working_type: str = "LAST_PRICE"           # LAST_PRICE | MARK_PRICE
-    time_in_force: str | None = None           # GTC | IOC | FOK | GTX | GTD
+    time_in_force: str | None = None           # GTC | IOC | FOK | GTX
     post_only: bool = False                    # maker-only; reject if it would cross
     reduce_only: bool = False
     close_position: bool = False
@@ -186,11 +196,13 @@ class OrderView:
 class OrderTicket:
     """Returned the instant an order is submitted — a *tracking handle*, not a fill.
 
-    A ticket says "the engine accepted your command and assigned it these ids";
-    the order's final state must still be read from the event stream / ``OrderView``
-    (``ctx.orders.get``), never inferred from the ticket. Carries all three ids so
-    the caller can correlate across the engine, the client-order-id sent to a venue,
-    and the venue's own id once an adapter fills it in.
+    ``accepted`` is false only for a definitive local or venue rejection.  True
+    does not promise venue acknowledgement or execution: ``SUBMITTING`` and
+    ``UNKNOWN`` tickets are accepted tracking handles that still require
+    reconciliation.  The order's current/final state must be read from the event
+    stream or ``OrderView`` (``ctx.orders.get``), never inferred from this
+    submission-time snapshot.  The three ids correlate the engine, the
+    client-order-id sent to a venue, and the venue's own id once known.
     """
 
     engine_order_id: str

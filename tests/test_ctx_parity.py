@@ -48,6 +48,7 @@ from liang.backtest.engine.runtime.types import (
     OrderStatus,
     normalize_account_type,
     normalize_order_intent,
+    order_ticket_accepted,
 )
 
 
@@ -485,3 +486,10 @@ def test_gtx_is_a_shared_post_only_spelling_and_is_accepted_everywhere(
         "LIMIT",
         "BOTH",
     )
+
+
+@pytest.mark.parametrize("status", list(OrderStatus))
+def test_order_ticket_accepted_means_not_definitively_rejected(
+    status: OrderStatus,
+):
+    assert order_ticket_accepted(status) is (status is not OrderStatus.REJECTED)

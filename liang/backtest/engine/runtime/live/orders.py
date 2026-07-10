@@ -29,6 +29,7 @@ from ..types import (
     OrderTicket,
     OrderView,
     normalize_order_intent,
+    order_ticket_accepted,
 )
 from ..validation import (
     LIVE_ORDER_CAPABILITIES,
@@ -607,7 +608,7 @@ class LiveOrderGateway(OrderGatewayLike):
         return OrderTicket(
             engine_order_id=view.engine_order_id, client_order_id=view.client_order_id,
             symbol=view.symbol, side=view.side, type=view.type, status=view.status,
-            accepted=view.status is not OrderStatus.REJECTED,
+            accepted=order_ticket_accepted(view.status),
             created_at=view.created_at, venue_order_id=view.venue_order_id,
             reject_reason=view.reject_reason,
         )
