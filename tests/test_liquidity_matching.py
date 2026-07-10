@@ -794,6 +794,135 @@ def test_l1_close_position_is_clamped_against_fill_time_position():
     assert result.positions == []
 
 
+def test_l1_passive_reduction_budget_follows_actual_price_time_order():
+    account = ObservedFuturesAccount(1_000.0)
+    account.apply_fill(
+        symbol="BTCUSDT",
+        side="BUY",
+        position_side="BOTH",
+        price=100.0,
+        quantity=5.0,
+        fee=0.0,
+        is_maker=False,
+        execution_slippage=0.0,
+        time=0,
+        sequence=0,
+        reason="seed",
+    )
+    gateway = EventOrderGateway(
+        "BTCUSDT",
+        InstrumentPrecision.from_values(1.0, 1.0),
+        account,
+        L1EngineConfig(
+            rules=ExchangeRules(1.0, 1.0, 0.0),
+            cost=CostModel(0.0, 0.0, "percent", 0.0),
+            visible_queue_multiplier=0,
+        ),
+    )
+    gateway.advance_time(0)
+    close = gateway.place(
+        OrderIntent(
+            symbol="BTCUSDT",
+            side="SELL",
+            type="LIMIT",
+            quantity=5,
+            price=105,
+            reduce_only=True,
+        ),
+        now=0,
+        reference_price=100,
+    )
+    plain = gateway.place(
+        OrderIntent(
+            symbol="BTCUSDT",
+            side="SELL",
+            type="LIMIT",
+            quantity=4,
+            price=100,
+        ),
+        now=0,
+        reference_price=100,
+    )
+    gateway.on_event(_bbo(seq=1, bid=99, ask=101))
+
+    result = gateway.on_event(
+        _trade(seq=2, side="BUY", price=105, qty=9),
+    )
+
+    assert [(item.order_id, item.quantity_lots) for item in result.slices] == [
+        (plain.engine_order_id, 4),
+        (close.engine_order_id, 1),
+    ]
+    close_view = gateway.get(close.client_order_id)
+    assert close_view.executed_qty == 1
+    assert close_view.status is OrderStatus.EXPIRED
+    assert account.position("BOTH") is None
+
+
+def test_l1_plain_order_can_reverse_after_higher_priority_reduce_only_fill():
+    account = ObservedFuturesAccount(1_000.0)
+    account.apply_fill(
+        symbol="BTCUSDT",
+        side="BUY",
+        position_side="BOTH",
+        price=100.0,
+        quantity=5.0,
+        fee=0.0,
+        is_maker=False,
+        execution_slippage=0.0,
+        time=0,
+        sequence=0,
+        reason="seed",
+    )
+    gateway = EventOrderGateway(
+        "BTCUSDT",
+        InstrumentPrecision.from_values(1.0, 1.0),
+        account,
+        L1EngineConfig(
+            rules=ExchangeRules(1.0, 1.0, 0.0),
+            cost=CostModel(0.0, 0.0, "percent", 0.0),
+            visible_queue_multiplier=0,
+        ),
+    )
+    gateway.advance_time(0)
+    close = gateway.place(
+        OrderIntent(
+            symbol="BTCUSDT",
+            side="SELL",
+            type="LIMIT",
+            quantity=5,
+            price=100,
+            reduce_only=True,
+        ),
+        now=0,
+        reference_price=100,
+    )
+    plain = gateway.place(
+        OrderIntent(
+            symbol="BTCUSDT",
+            side="SELL",
+            type="LIMIT",
+            quantity=4,
+            price=105,
+        ),
+        now=0,
+        reference_price=100,
+    )
+    gateway.on_event(_bbo(seq=1, bid=99, ask=106))
+
+    result = gateway.on_event(
+        _trade(seq=2, side="BUY", price=105, qty=9),
+    )
+
+    assert [(item.order_id, item.quantity_lots) for item in result.slices] == [
+        (close.engine_order_id, 5),
+        (plain.engine_order_id, 4),
+    ]
+    position = account.position("BOTH")
+    assert position is not None
+    assert position.quantity == -4
+
+
 def test_l1_runtime_rejects_quantity_below_lot_step_as_order_event():
     class Strategy:
         params = {}

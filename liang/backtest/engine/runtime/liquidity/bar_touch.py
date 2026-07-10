@@ -88,17 +88,18 @@ class BarTouchLiquidityMatcher:
             bypass = self.market_fill_policy == "unlimited_fast" and order.order_type in {
                 "MARKET", "STOP_MARKET", "TAKE_PROFIT_MARKET",
             }
-            available = order.executable_remaining_lots if bypass else capacity
+            executable = state.executable_lots(order)
+            available = executable if bypass else capacity
             if order.time_in_force.upper() == "FOK" and (
-                order.executable_remaining_lots < order.remaining_lots
+                executable < order.remaining_lots
                 or available < order.remaining_lots
             ):
                 _terminate(order, "EXPIRED")
                 result.transitions.append(OrderTransition(order.order_id, "EXPIRED", "FOK-unfilled", event.event_id))
                 continue
-            quantity = min(order.executable_remaining_lots, available)
+            quantity = min(executable, available)
             if quantity <= 0:
-                if order.executable_remaining_lots == 0:
+                if state.executable_lots(order) == 0:
                     _terminate(order, "EXPIRED")
                     result.transitions.append(
                         OrderTransition(
@@ -115,6 +116,7 @@ class BarTouchLiquidityMatcher:
                     order.resting = True
                     result.transitions.append(OrderTransition(order.order_id, "WORKING", "zero-capacity", event.event_id))
                 continue
+            state.consume_execution(order, quantity)
             before = available if bypass else capacity
             if not bypass:
                 capacity -= quantity
@@ -136,7 +138,7 @@ class BarTouchLiquidityMatcher:
             if order.remaining_lots == 0:
                 _terminate(order, "FILLED")
                 result.transitions.append(OrderTransition(order.order_id, "FILLED", "fill", event.event_id))
-            elif order.executable_remaining_lots == 0:
+            elif state.executable_lots(order) == 0:
                 _terminate(order, "EXPIRED")
                 result.transitions.append(
                     OrderTransition(

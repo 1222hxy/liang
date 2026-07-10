@@ -66,6 +66,50 @@ class L1RuntimeResult:
     matching_mode: str = "l1_observed"
 
 
+@dataclass(slots=True)
+class _EventExecutionBudget:
+    """Simulate position changes in the exact order slices are emitted."""
+
+    position_mode: str
+    one_way_lots: int = 0
+    hedge_lots: dict[str, int] = field(default_factory=dict)
+
+    def available_lots(self, order: LiquidityOrder) -> int:
+        if self.position_mode == "hedge":
+            current = max(self.hedge_lots.get(order.position_side, 0), 0)
+            if self._hedge_is_opening(order):
+                return order.remaining_lots
+            return current
+        if not (order.reduce_only or order.close_position):
+            return order.remaining_lots
+        if self.one_way_lots > 0 and order.side == "SELL":
+            return self.one_way_lots
+        if self.one_way_lots < 0 and order.side == "BUY":
+            return -self.one_way_lots
+        return 0
+
+    def consume(self, order: LiquidityOrder, quantity_lots: int) -> None:
+        if self.position_mode == "hedge":
+            current = max(self.hedge_lots.get(order.position_side, 0), 0)
+            if self._hedge_is_opening(order):
+                self.hedge_lots[order.position_side] = current + quantity_lots
+            else:
+                self.hedge_lots[order.position_side] = max(
+                    current - quantity_lots,
+                    0,
+                )
+            return
+        self.one_way_lots += quantity_lots if order.side == "BUY" else -quantity_lots
+
+    @staticmethod
+    def _hedge_is_opening(order: LiquidityOrder) -> bool:
+        return (
+            order.position_side == "LONG" and order.side == "BUY"
+        ) or (
+            order.position_side == "SHORT" and order.side == "SELL"
+        )
+
+
 class EventDataProvider(DataProvider):
     def __init__(self, symbol: str, precision: InstrumentPrecision) -> None:
         super().__init__([], symbol, "usdm_futures")
@@ -435,8 +479,11 @@ class EventOrderGateway(OrderGatewayLike):
     def on_event(self, event: MarketEvent) -> MatchResult:
         self._now_ns = event.local_receive_ts_ns
         commands = self._commands.drain(event.local_receive_ts_ns)
-        self._refresh_reduction_limits(commands)
-        result = self._matcher.on_event(event, commands, self._state)
+        self._state.execution_budget = self._event_execution_budget()
+        try:
+            result = self._matcher.on_event(event, commands, self._state)
+        finally:
+            self._state.execution_budget = None
         for match_slice in result.slices:
             self._apply_slice(event, match_slice)
         for transition in result.transitions:
@@ -550,96 +597,24 @@ class EventOrderGateway(OrderGatewayLike):
                 reserved += order.remaining_lots
         return reserved
 
-    def _refresh_reduction_limits(
-        self,
-        commands: list[Any],
-    ) -> None:
-        for order in self._state.orders.values():
-            order.execution_limit_lots = None
-
-        active: dict[str, bool] = {}
-        terminal: dict[str, bool] = {}
-        activation_applied: dict[str, bool] = {}
-        activation_time: dict[str, int] = {}
-        for order in self._state.orders.values():
-            active[order.order_id] = (
-                order.active
-                and order.terminal_status is None
-                and order.remaining_lots > 0
-            )
-            terminal[order.order_id] = order.terminal_status is not None
-            activation_applied[order.order_id] = order.activation_applied
-            activation_time[order.order_id] = order.accepted_at_ns
-
-        for command in sorted(
-            commands,
-            key=lambda item: (item.effective_at_ns, item.sequence_id),
-        ):
-            order = self._state.orders.get(command.order_id)
-            if order is None or order.remaining_lots <= 0:
-                continue
-            if command.command_type is EffectiveCommandType.ACTIVATE:
-                if activation_applied[order.order_id]:
-                    continue
-                activation_applied[order.order_id] = True
-                if not terminal[order.order_id]:
-                    active[order.order_id] = True
-                    activation_time[order.order_id] = command.effective_at_ns
-            elif (
-                command.command_type is EffectiveCommandType.CANCEL
-                and not terminal[order.order_id]
-            ):
-                active[order.order_id] = False
-                terminal[order.order_id] = True
-
-        candidates = sorted(
-            (
-                order
-                for order in self._state.orders.values()
-                if active.get(order.order_id, False)
-            ),
-            key=lambda order: (
-                activation_time[order.order_id],
-                order.sequence_id,
-            ),
-        )
+    def _event_execution_budget(self) -> _EventExecutionBudget:
         if self._account.position_mode == "hedge":
-            budgets = {
-                side: self._position_lots(side)
-                for side in ("LONG", "SHORT")
-            }
-            for order in candidates:
-                position_side = order.position_side
-                closing = (
-                    position_side == "LONG" and order.side == "SELL"
-                ) or (
-                    position_side == "SHORT" and order.side == "BUY"
-                )
-                if not closing:
-                    continue
-                available = budgets.get(position_side, 0)
-                allocated = min(order.remaining_lots, available)
-                order.execution_limit_lots = order.executed_lots + allocated
-                budgets[position_side] = available - allocated
-            return
-
+            return _EventExecutionBudget(
+                position_mode="hedge",
+                hedge_lots={
+                    side: self._position_lots(side)
+                    for side in ("LONG", "SHORT")
+                },
+            )
         position = self._account.position("BOTH")
         signed_lots = 0
         if position is not None:
             magnitude = self._precision.quantity_to_lots(abs(position.quantity))
             signed_lots = magnitude if position.quantity > 0 else -magnitude
-        reducing_side = "SELL" if signed_lots > 0 else "BUY"
-        available = abs(signed_lots)
-        for order in candidates:
-            protected = order.reduce_only or order.close_position
-            if order.side != reducing_side or available <= 0:
-                if protected:
-                    order.execution_limit_lots = order.executed_lots
-                continue
-            allocated = min(order.remaining_lots, available)
-            if protected:
-                order.execution_limit_lots = order.executed_lots + allocated
-            available -= allocated
+        return _EventExecutionBudget(
+            position_mode="one_way",
+            one_way_lots=signed_lots,
+        )
 
     def _position_lots(self, position_side: str) -> int:
         position = self._account.position(position_side)

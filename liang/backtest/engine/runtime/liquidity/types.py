@@ -63,6 +63,14 @@ class LiquidityOrder:
         return min(remaining, max(self.execution_limit_lots - self.executed_lots, 0))
 
 
+class ExecutionBudget(Protocol):
+    """Per-event position budget consumed in the matcher's actual fill order."""
+
+    def available_lots(self, order: LiquidityOrder) -> int: ...
+
+    def consume(self, order: LiquidityOrder, quantity_lots: int) -> None: ...
+
+
 @dataclass(frozen=True, slots=True)
 class MatchSlice:
     order_id: str
@@ -100,6 +108,7 @@ class MatchResult:
 class MatchingState:
     orders: dict[str, LiquidityOrder] = field(default_factory=dict)
     metadata: dict[str, object] = field(default_factory=dict)
+    execution_budget: ExecutionBudget | None = field(default=None, repr=False)
 
     def active_orders(self, symbol: str) -> list[LiquidityOrder]:
         return [
@@ -107,6 +116,26 @@ class MatchingState:
             for order in self.orders.values()
             if order.symbol == symbol and order.active and order.remaining_lots > 0
         ]
+
+    def executable_lots(self, order: LiquidityOrder) -> int:
+        available = order.executable_remaining_lots
+        if self.execution_budget is not None:
+            available = min(
+                available,
+                max(self.execution_budget.available_lots(order), 0),
+            )
+        return max(available, 0)
+
+    def consume_execution(self, order: LiquidityOrder, quantity_lots: int) -> None:
+        if quantity_lots <= 0 or self.execution_budget is None:
+            return
+        available = self.execution_budget.available_lots(order)
+        if quantity_lots > available:
+            raise RuntimeError(
+                "execution budget exceeded: "
+                f"order={order.order_id} requested={quantity_lots} available={available}"
+            )
+        self.execution_budget.consume(order, quantity_lots)
 
 
 class LiquidityMatcher(Protocol):
@@ -121,6 +150,7 @@ class LiquidityMatcher(Protocol):
 __all__ = [
     "EffectiveCommandType",
     "EffectiveOrderCommand",
+    "ExecutionBudget",
     "LiquidityMatcher",
     "LiquidityOrder",
     "MatchResult",

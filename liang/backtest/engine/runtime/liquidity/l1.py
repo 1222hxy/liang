@@ -181,7 +181,7 @@ class L1ObservedLiquidityMatcher:
                     OrderTransition(order.order_id, "REJECTED", "post-only-would-take", event.event_id)
                 )
                 continue
-            executable = order.executable_remaining_lots
+            executable = state.executable_lots(order)
             if tif == "FOK" and (
                 executable < order.remaining_lots or available < order.remaining_lots
             ):
@@ -192,6 +192,7 @@ class L1ObservedLiquidityMatcher:
                 continue
             quantity = min(executable, available)
             if quantity > 0:
+                state.consume_execution(order, quantity)
                 before = available
                 after = available - quantity
                 if order.side == "BUY":
@@ -222,7 +223,7 @@ class L1ObservedLiquidityMatcher:
             if order.remaining_lots == 0:
                 self._terminate_order(order, "FILLED", state)
                 result.transitions.append(OrderTransition(order.order_id, "FILLED", "taker", event.event_id))
-            elif order.executable_remaining_lots == 0:
+            elif state.executable_lots(order) == 0:
                 self._terminate_order(order, "EXPIRED", state)
                 result.transitions.append(
                     OrderTransition(
@@ -277,9 +278,9 @@ class L1ObservedLiquidityMatcher:
                 self._sync_queue_level(key, level, state)
             if trade_remaining <= 0:
                 continue
-            quantity = min(order.executable_remaining_lots, trade_remaining)
+            quantity = min(state.executable_lots(order), trade_remaining)
             if quantity <= 0:
-                if order.remaining_lots > 0 and order.executable_remaining_lots == 0:
+                if order.remaining_lots > 0 and state.executable_lots(order) == 0:
                     self._terminate_order(order, "EXPIRED", state)
                     result.transitions.append(
                         OrderTransition(
@@ -290,6 +291,7 @@ class L1ObservedLiquidityMatcher:
                         )
                     )
                 continue
+            state.consume_execution(order, quantity)
             before = trade_remaining
             trade_remaining -= quantity
             order.executed_lots += quantity
@@ -311,7 +313,7 @@ class L1ObservedLiquidityMatcher:
             if order.remaining_lots == 0:
                 self._terminate_order(order, "FILLED", state)
                 result.transitions.append(OrderTransition(order.order_id, "FILLED", "passive-trade", event.event_id))
-            elif order.executable_remaining_lots == 0:
+            elif state.executable_lots(order) == 0:
                 self._terminate_order(order, "EXPIRED", state)
                 result.transitions.append(
                     OrderTransition(
@@ -340,7 +342,7 @@ class L1ObservedLiquidityMatcher:
                 continue
             reason = (
                 "reduction-limit-exhausted"
-                if order.executable_remaining_lots == 0
+                if state.executable_lots(order) == 0
                 else "immediate-order-unfilled"
             )
             self._terminate_order(order, "EXPIRED", state)
@@ -357,7 +359,7 @@ class L1ObservedLiquidityMatcher:
         for order in _price_time_orders(state.active_orders(event.symbol)):
             if not _conditional_ready(order):
                 continue
-            if order.remaining_lots <= 0 or order.executable_remaining_lots > 0:
+            if order.remaining_lots <= 0 or state.executable_lots(order) > 0:
                 continue
             self._terminate_order(order, "EXPIRED", state)
             result.transitions.append(
