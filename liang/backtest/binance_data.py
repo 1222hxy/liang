@@ -6,8 +6,13 @@ import urllib.request
 import zipfile
 from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Any
+from threading import Thread
+from typing import Any, Awaitable, Callable, TypeVar
 
+from liang.futures_gateway import (
+    BinanceFuturesPublicRestGateway,
+    futures_public_rest_gateway,
+)
 from liang.network import ensure_binance_no_proxy
 
 BINANCE_REST_BASE_URL = "https://api.binance.com"
@@ -17,6 +22,14 @@ BINANCE_WS_BASE_URL = "wss://stream.binance.com:9443/stream"
 BINANCE_RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 BINANCE_MAX_RETRY_ATTEMPTS = 3
 BINANCE_RETRY_BACKOFF_SECONDS = 1.0
+FUNDING_DEFAULT_INTERVAL_HOURS = 8
+FUNDING_PAGE_LIMIT = 1000
+
+_T = TypeVar("_T")
+
+
+class FundingDataUnavailableError(RuntimeError):
+    """Historical funding data is unavailable or does not cover the request."""
 
 
 def _parse_retry_after_seconds(value: str | None) -> float | None:
@@ -76,6 +89,233 @@ def fetch_exchange_info(symbol: str, output_dir: Path) -> Path:
     path = output_dir / f"{symbol}-exchangeInfo.json"
     path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
     return path
+
+
+def _funding_time_ms(value: int | float | str | date | datetime) -> int:
+    if isinstance(value, bool):
+        raise TypeError("funding time must not be a boolean")
+    if isinstance(value, (int, float)):
+        numeric = int(value)
+        return numeric if abs(numeric) >= 10_000_000_000 else numeric * 1000
+    if isinstance(value, str):
+        text = value.strip()
+        if text.lstrip("-").isdigit():
+            return _funding_time_ms(int(text))
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    elif isinstance(value, datetime):
+        parsed = value
+    elif isinstance(value, date):
+        parsed = datetime(value.year, value.month, value.day, tzinfo=timezone.utc)
+    else:
+        raise TypeError(f"unsupported funding time value: {type(value).__name__}")
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return int(parsed.timestamp() * 1000)
+
+
+def _run_async(factory: Callable[[], Awaitable[_T]]) -> _T:
+    """Run a small async gateway call from synchronous data-loading code."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(factory())
+
+    result: list[_T] = []
+    errors: list[BaseException] = []
+
+    def worker() -> None:
+        try:
+            result.append(asyncio.run(factory()))
+        except BaseException as exc:  # noqa: BLE001 - re-raised in caller thread
+            errors.append(exc)
+
+    thread = Thread(target=worker, daemon=True)
+    thread.start()
+    thread.join()
+    if errors:
+        raise errors[0]
+    return result[0]
+
+
+def _empty_funding_cache(symbol: str) -> dict[str, Any]:
+    return {
+        "metadata": {
+            "symbol": symbol,
+            "settlementIntervalHours": FUNDING_DEFAULT_INTERVAL_HOURS,
+            "coverageStartTime": None,
+            "coverageEndTime": None,
+            "updatedAt": None,
+            "source": "binance-usdm-public-rest",
+        },
+        "rates": [],
+    }
+
+
+def _read_funding_cache(path: Path, symbol: str) -> dict[str, Any] | None:
+    if not path.exists():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        metadata = payload["metadata"]
+        rates = payload["rates"]
+        if not isinstance(metadata, dict) or not isinstance(rates, list):
+            raise TypeError("metadata/rates have invalid types")
+        if str(metadata.get("symbol", "")).upper() != symbol:
+            raise ValueError("symbol does not match cache filename")
+        normalized = []
+        for row in rates:
+            normalized.append({
+                "fundingTime": int(row["fundingTime"]),
+                "fundingRate": float(row["fundingRate"]),
+                "markPrice": float(row.get("markPrice") or 0.0),
+            })
+        payload["rates"] = sorted(normalized, key=lambda item: item["fundingTime"])
+        return payload
+    except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
+        raise FundingDataUnavailableError(f"Invalid funding cache {path}: {exc}") from exc
+
+
+def _write_funding_cache(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path = path.with_suffix(f"{path.suffix}.tmp")
+    temp_path.write_text(
+        json.dumps(payload, indent=2, sort_keys=True),
+        encoding="utf-8",
+    )
+    temp_path.replace(path)
+
+
+def _funding_interval_hours(info: list[Any], symbol: str) -> int:
+    for row in info:
+        if isinstance(row, dict) and str(row.get("symbol", "")).upper() == symbol:
+            try:
+                hours = int(row.get("fundingIntervalHours", FUNDING_DEFAULT_INTERVAL_HOURS))
+            except (TypeError, ValueError):
+                break
+            return hours if hours > 0 else FUNDING_DEFAULT_INTERVAL_HOURS
+    return FUNDING_DEFAULT_INTERVAL_HOURS
+
+
+def _normalize_funding_rows(rows: list[Any]) -> list[dict[str, Any]]:
+    normalized: list[dict[str, Any]] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        normalized.append({
+            "fundingTime": int(row["fundingTime"]),
+            "fundingRate": float(row["fundingRate"]),
+            "markPrice": float(row.get("markPrice") or 0.0),
+        })
+    return sorted(normalized, key=lambda item: item["fundingTime"])
+
+
+def fetch_funding_rates(
+    symbol: str,
+    start: int | float | str | date | datetime,
+    end: int | float | str | date | datetime,
+    *,
+    output_dir: Path = Path("data/funding"),
+    gateway: BinanceFuturesPublicRestGateway | None = None,
+) -> dict[str, Any]:
+    """Fetch and cache Binance USD-M funding history for ``[start, end]``.
+
+    Existing caches are extended at the tail only. A network failure is allowed
+    only when the cache already covers the complete requested interval.
+    """
+    normalized_symbol = symbol.upper()
+    start_ms = _funding_time_ms(start)
+    end_ms = _funding_time_ms(end)
+    if end_ms < start_ms:
+        raise ValueError("funding end must be on or after start")
+
+    cache_path = output_dir / f"{normalized_symbol}.json"
+    cached = _read_funding_cache(cache_path, normalized_symbol)
+    payload = cached or _empty_funding_cache(normalized_symbol)
+    metadata = payload["metadata"]
+    coverage_start = metadata.get("coverageStartTime")
+    coverage_end = metadata.get("coverageEndTime")
+
+    if cached is not None and coverage_start is not None and start_ms < int(coverage_start):
+        raise FundingDataUnavailableError(
+            f"Funding cache {cache_path} starts at {coverage_start}, "
+            f"before-request backfill is disabled for requested start {start_ms}."
+        )
+    if coverage_end is not None and int(coverage_end) >= end_ms:
+        return {
+            "metadata": dict(metadata),
+            "rates": [
+                row for row in payload["rates"]
+                if start_ms <= int(row["fundingTime"]) <= end_ms
+            ],
+            "cachePath": str(cache_path.as_posix()),
+        }
+
+    public = gateway or futures_public_rest_gateway()
+    fetch_start = start_ms if coverage_end is None else max(start_ms, int(coverage_end) + 1)
+    try:
+        if cached is None:
+            info = _run_async(lambda: public.funding_info())
+            metadata["settlementIntervalHours"] = _funding_interval_hours(
+                info, normalized_symbol
+            )
+
+        fetched: list[dict[str, Any]] = []
+        cursor = fetch_start
+        while cursor <= end_ms:
+            page = _normalize_funding_rows(_run_async(lambda cursor=cursor: public.funding_rate(
+                symbol=normalized_symbol,
+                limit=FUNDING_PAGE_LIMIT,
+                start_time=cursor,
+                end_time=end_ms,
+            )))
+            if not page:
+                break
+            fetched.extend(page)
+            last_time = int(page[-1]["fundingTime"])
+            if len(page) < FUNDING_PAGE_LIMIT or last_time >= end_ms:
+                break
+            if last_time < cursor:
+                raise FundingDataUnavailableError(
+                    "Binance funding pagination did not advance."
+                )
+            cursor = last_time + 1
+
+        merged = {
+            int(row["fundingTime"]): row
+            for row in [*payload["rates"], *fetched]
+        }
+        payload["rates"] = [merged[key] for key in sorted(merged)]
+        metadata["coverageStartTime"] = (
+            start_ms if coverage_start is None else int(coverage_start)
+        )
+        metadata["coverageEndTime"] = end_ms
+        metadata["updatedAt"] = int(time.time())
+        _write_funding_cache(cache_path, payload)
+    except FundingDataUnavailableError:
+        raise
+    except Exception as exc:
+        if (
+            cached is not None
+            and coverage_start is not None
+            and coverage_end is not None
+            and int(coverage_start) <= start_ms
+            and int(coverage_end) >= end_ms
+        ):
+            pass
+        else:
+            raise FundingDataUnavailableError(
+                f"Unable to load funding data for {normalized_symbol} "
+                f"from {start_ms} to {end_ms}; no complete cache is available: {exc}"
+            ) from exc
+
+    return {
+        "metadata": dict(metadata),
+        "rates": [
+            row for row in payload["rates"]
+            if start_ms <= int(row["fundingTime"]) <= end_ms
+        ],
+        "cachePath": str(cache_path.as_posix()),
+    }
 
 
 def download_public_zip(

@@ -199,7 +199,7 @@ register_strategy(MyFundingCarry.id, lambda p: MyFundingCarry(p))
 | **mark price 历史** | `/fapi/v1/markPriceKlines` 或 premiumIndex 采集 | `data/futures/markprice/<SYMBOL>/<INTERVAL>/` | §3.1/§3.3 盯市与强平 |
 | **leverage bracket** | `/fapi/v1/leverageBracket`（需签名，Demo 可取）或静态快照 | `data/futures/brackets/<SYMBOL>.json` | §3.2 分档 MMR |
 
-- **【约束】** 数据缺失时的回退：mark price 缺 → 用 K 线 close 近似并在 `source.notes` 标注 + 降 `dataQualityScore`；funding 缺 → 记 0 并**显式警告**（不能静默当没有 funding）。
+- **【约束】** 数据缺失时的回退：mark price 缺 → 用 K 线 close 近似并在 `source.notes` 标注 + 降 `dataQualityScore`；启用 funding 时若缓存不完整且网络失败 → 明确报错，禁止按 0 继续；只有显式关闭 funding 模型的运行才使用 0。
 - CLI/API 入口仿现有 `analysis-data` / `prepare-data`（`cli.py:465`、`/api/backtests/analysis/prepare-data`）加合约版。
 
 ---
@@ -299,7 +299,7 @@ register_strategy(MyFundingCarry.id, lambda p: MyFundingCarry(p))
 | 0 接口地基（`TargetPosition`/`StrategyContext`/`market` + 现货适配层 + 零回归测试） | ✅ 完成 | `engine/strategy.py` 加三件套 + `decision_to_target`；现货 runner 未动，`test_futures_engine.py::test_spot_report_untouched_by_futures_fields` 守回归 |
 | 1 合约 K 线引擎（符号仓位/杠杆/逐仓/mark price，无 funding/强平）+ 最小前端看 SHORT | ✅ 完成 | 新建 `engine/futures/{position,runner,strategies_futures}.py`；`analysis.simulate_strategy` 按 market 分派 + `_augment_futures_report` 只增字段；两 preset `futures-ma-cross`/`futures-breakout-ls`；数据暂复用 `load_price_bars`，`mark_price≈close` |
 | 2 强平 + 分档 MMR（leverage bracket 下载） | ⬜ 未开始 | **下一步**。account 已留 `liquidation_count`/`total_funding` 钩子；强平判定要先于 `strategy.decide`（§3.3） |
-| 3 资金费率（funding 下载 + 每 8h 结算） | ⬜ 未开始 | `StrategyContext.funding_rate` 已留位；trade 已有 `fundingPaid` 字段（现为 0） |
+| 3 资金费率（funding 下载 + 按 symbol 周期结算） | ✅ 完成 | `/fapi/v1/fundingRate` 分页缓存、`fundingInfo` 周期元数据、两条 runner 共用结算、`FUNDING` 事件、trade `fundingPaid` 与报告 `totalFunding` 已接通；阶段 A 暂用当前 bar open 近似 mark |
 | 4 逐笔引擎插拔（`hft_runner.run_strategy_replay`） | ⬜ 未开始 | 统一接口 `decide(ctx)->TargetPosition` 已就绪，可驱动逐笔 |
 | 5 部分成交 + ADL + 全仓 cross | ⬜ 未开始 | 现单仓 all-or-nothing、仅 isolated |
 | 6 前端合约完整视图（funding/杠杆/强平 KPI 与图、wizard 合约配置步） | ⬜ 部分 | 已做：交易表 SHORT 过滤 + 图表 marker 按 LONG/SHORT 方向（开多/开空/平多/平空）。待做：KPI/series 图/wizard 合约步 |
@@ -335,7 +335,7 @@ register_strategy(MyFundingCarry.id, lambda p: MyFundingCarry(p))
 - [ ] 分档 MMR 用真实 bracket，不是单一常量；跨档时 MMR 跳变正确
 - [ ] 强平价手算与引擎一致（逐仓/全仓分别验）；强平用 mark price + intrabar high/low
 - [ ] 强平先于策略 decide，策略无法阻止
-- [ ] funding 每 8h 结算，方向正确（多头正费率付钱），`totalFunding` 手算一致
+- [x] funding 按 symbol 周期结算，方向正确（多头正费率付钱），`totalFunding` 手算一致
 - [ ] maker/taker 分开，开平两腿都扣，强平额外扣强平费
 - [ ] 盈亏/保证金/强平用 mark price，成交价用盘口+滑点，两者不混
 - [ ] 无未来函数：decide 用 t 收盘/当前时间戳，成交在之后

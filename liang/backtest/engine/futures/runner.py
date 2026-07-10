@@ -8,9 +8,9 @@ It keeps the same causality contract as the spot compatibility runner: a decisio
 made on bar *t*'s close and executed on bar *t+1*'s open; protective stops are
 evaluated against intrabar high/low. Positions are **signed** (long/short) and
 declared via ``TargetPosition`` — the engine reconciles the current position to
-the target each bar. This increment models isolated margin **without funding or
-liquidation** (those steps are intentionally skipped in the loop; the hooks are
-reserved). Reuses ``broker`` (fees/slippage/quantization) and ``metrics``.
+the target each bar. Historical funding is settled when bar opens cross funding
+timestamps; liquidation remains out of scope. Reuses ``broker``
+(fees/slippage/quantization) and ``metrics``.
 """
 
 from __future__ import annotations
@@ -20,6 +20,7 @@ from typing import Any, Callable
 from ..broker import Broker, Side
 from ..strategy import Strategy, StrategyContext, TargetPosition
 from .common import FuturesEngineConfig, FuturesEngineResult, finalize_futures_result
+from .funding import FundingSchedule, settle_funding_points
 from .position import FuturesAccount
 
 _EPS = 1e-9
@@ -52,6 +53,11 @@ def run_futures_backtest(bars: list[dict[str, Any]], strategy: Strategy,
     peak_equity = config.initial_capital
     total = len(bars)
     progress_step = max(1, total // 100)
+    funding = FundingSchedule(
+        config.funding_rates,
+        enabled=config.funding_enabled,
+        metadata=config.funding_metadata,
+    )
 
     pending: TargetPosition | None = None
 
@@ -62,11 +68,21 @@ def run_futures_backtest(bars: list[dict[str, Any]], strategy: Strategy,
         close = float(bar["close"])
         volume = float(bar.get("volume", 0.0))
         time = int(bar["time"])
+        previous_time = int(bars[index - 1]["time"]) if index > 0 else None
+        before_open, at_open = funding.crossed(previous_time, time)
+
+        # Funding points strictly between bar opens belong to the position
+        # carried across the gap.
+        settle_funding_points(account, before_open, mark_price=open_price)
 
         # 1) Reconcile to the target decided on the PREVIOUS close, at THIS open.
         if pending is not None:
             _reconcile(pending, account, broker, bar, index, open_price, volume, orders, markers)
             pending = None
+
+        # Orders intended to flatten at this open execute before an exactly
+        # coincident funding settlement.
+        settle_funding_points(account, at_open, mark_price=open_price)
 
         # 2) Intrabar protective exits on the current signed position.  A
         # trailing level may only use excursions observed before this bar; OHLC
@@ -91,7 +107,7 @@ def run_futures_backtest(bars: list[dict[str, Any]], strategy: Strategy,
             position=account.position_quantity,
             equity=account.equity(close),
             mark_price=close,
-            funding_rate=0.0,
+            funding_rate=funding.rate_at(time),
             params=strategy.params,
         )
         target = strategy.decide(ctx)

@@ -2,11 +2,10 @@
 
 Mirrors the spot ``portfolio.py`` but for a single **signed** position (long =
 positive qty, short = negative qty) with leverage. PnL, equity and margin all
-use the mark price (design doc §3.1/§8.3). This increment models **isolated
-margin without funding or liquidation** — those layers snap on later via the
-reserved hooks (``funding_rate`` in the context, ``fundingPaid`` in the trade
-record). Reversals are booked as close-then-open (two legs), so every closed
-trade is one clean entry→exit record.
+use the mark price (design doc §3.1/§8.3). Historical funding is settled into
+the wallet and attributed to the open lot; liquidation remains a later layer.
+Reversals are booked as close-then-open (two legs), so every closed trade is one
+clean entry→exit record.
 """
 
 from __future__ import annotations
@@ -31,6 +30,7 @@ class FuturesPosition:
     initial_margin: float           # notional / leverage at entry
     highest_price: float            # for MFE / trailing (long)
     lowest_price: float             # for MAE / trailing (short)
+    funding_paid: float = 0.0       # wallet impact: paid < 0, received > 0
     stop_price: float | None = None
     take_price: float | None = None
     trail_pct: float | None = None
@@ -69,7 +69,8 @@ class FuturesAccount:
     total_fees: float = field(default=0.0, init=False)
     total_slippage: float = field(default=0.0, init=False)
     total_precision_loss: float = field(default=0.0, init=False)
-    total_funding: float = field(default=0.0, init=False)      # reserved (0 this increment)
+    total_funding: float = field(default=0.0, init=False)
+    funding_events: list[dict[str, Any]] = field(default_factory=list, init=False)
     liquidation_count: int = field(default=0, init=False)      # reserved (0 this increment)
     max_leverage_used: float = field(default=0.0, init=False)
 
@@ -96,6 +97,40 @@ class FuturesAccount:
     def leverage_used(self, mark_price: float) -> float:
         """Effective leverage = notional / equity (0 when flat)."""
         return self.exposure(mark_price)
+
+    def settle_funding(
+        self,
+        rate: float,
+        mark_price: float,
+        time: int,
+    ) -> dict[str, Any] | None:
+        """Apply one funding settlement to the current signed position.
+
+        ``quantity * mark * rate`` is the amount owed by the position. The
+        wallet movement has the opposite sign, so positive-rate longs pay and
+        positive-rate shorts receive.
+        """
+        pos = self.position
+        if pos is None or pos.quantity == 0:
+            return None
+        payment = pos.quantity * float(mark_price) * float(rate)
+        wallet_delta = -payment
+        self.wallet_balance += wallet_delta
+        self.total_funding += wallet_delta
+        pos.funding_paid += wallet_delta
+        event = {
+            "eventType": "FUNDING",
+            "time": int(time),
+            "rate": float(rate),
+            "markPrice": float(mark_price),
+            "positionQty": float(pos.quantity),
+            "notional": abs(pos.quantity) * float(mark_price),
+            "payment": payment,
+            "walletDelta": wallet_delta,
+            "walletBalance": self.wallet_balance,
+        }
+        self.funding_events.append(event)
+        return event
 
     # --- sizing ----------------------------------------------------------
     def target_quantity(self, price: float, target_fraction: float, mark_price: float) -> float:
@@ -165,7 +200,7 @@ class FuturesAccount:
         self.wallet_balance += gross_pnl
         total_fee = pos.entry_fee + fill.fee
         total_slip = pos.entry_slippage + fill.slippage_cost
-        net_pnl = gross_pnl - total_fee
+        net_pnl = gross_pnl - total_fee + pos.funding_paid
         entry_notional = pos.entry_price * abs(pos.quantity)
         return_pct = net_pnl / entry_notional if entry_notional else 0.0
 
@@ -190,7 +225,7 @@ class FuturesAccount:
             "positionSide": side,
             "marginMode": self.margin_mode,
             "leverage": round(pos.leverage, 4),
-            "fundingPaid": 0.0,
+            "fundingPaid": round(pos.funding_paid, 8),
             "liquidation": liquidation,
             "entryTime": pos.entry_time,
             "exitTime": time,
@@ -285,9 +320,10 @@ class FuturesAccount:
         # for the trade record only (do NOT re-debit — same convention as close).
         entry_fee_portion = pos.entry_fee * frac
         entry_slip_portion = pos.entry_slippage * frac
+        funding_portion = pos.funding_paid * frac
         total_fee = entry_fee_portion + fill.fee
         total_slip = entry_slip_portion + fill.slippage_cost
-        net_pnl = gross_pnl - total_fee
+        net_pnl = gross_pnl - total_fee + funding_portion
         entry_notional = pos.entry_price * closed_abs
         return_pct = net_pnl / entry_notional if entry_notional else 0.0
 
@@ -311,7 +347,7 @@ class FuturesAccount:
             "positionSide": side,
             "marginMode": self.margin_mode,
             "leverage": round(pos.leverage, 4),
-            "fundingPaid": 0.0,
+            "fundingPaid": round(funding_portion, 8),
             "liquidation": False,
             "partial": True,
             "entryTime": pos.entry_time,
@@ -343,6 +379,7 @@ class FuturesAccount:
         pos.initial_margin *= (1 - frac)
         pos.entry_fee -= entry_fee_portion
         pos.entry_slippage -= entry_slip_portion
+        pos.funding_paid -= funding_portion
         return trade
 
     def update_excursions(self, high: float, low: float) -> None:

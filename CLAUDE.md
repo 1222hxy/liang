@@ -41,6 +41,7 @@ Orchestration (Go)  ──启动/停止──▶  Backend (Python/FastAPI :8000)
 | `internal/manager/` | Go 编排共享包（`manager` `config` `port` `service` `proc_*`） |
 | `tests/` | pytest：`test_api` `test_engine` `test_backtest_helpers` `test_binance_data` |
 | `docs/system-design/` | **权威系统设计文档，深入前先读这里** |
+| `docs/ctx/11-delivery-plan-funding-to-contract-closure.md` | 当前 A–F 实施计划：funding → state/scheduler → 回调 → 强平 → 多周期 → 文档收口 |
 | `config.toml` | 管理器配置（端口、启动命令） |
 
 ## 常用命令（Windows / bash shell）

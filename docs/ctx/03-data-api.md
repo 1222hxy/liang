@@ -123,11 +123,15 @@ funding = ctx.data.funding_rate()
 当前 USD-M 行为：
 
 - 回测 `mark_price()` 当前等于本 bar close；
-- 回测 `funding_rate()` 当前为 `0.0`，尚未模拟资金费事件；
+- 开启历史 funding 模型时，回测 `funding_rate()` 返回当前决策点最近已生效的
+  结算费率，不暴露未来费率；
+- Binance 历史回测会加载并缓存 funding；缓存缺失且网络失败时明确报错；
+- mock 或显式 `fundingEnabled: false` 时返回 `0.0`，表示本次运行关闭模型；
 - 实时 Provider 从 adapter 的 mark price 响应读取；
 - 实时 Provider 从同一响应读取最近 funding rate。
 
-不要把回测中的 `0.0` 理解为市场真实资金费率，也不要据此验证资金费策略。
+报告通过 `configSnapshot.futures.fundingModelled` 标记本次运行是否启用了历史
+资金费。模型关闭时不要把 `0.0` 理解为市场真实费率。
 
 长期 Spot 语义应返回 `None` 或明确的“不适用”值，而不是伪造合约字段。
 
@@ -299,7 +303,7 @@ if snapshot is None or snapshot.is_stale:
 | offset 字段读取 | 可用 | 增加 symbol/timeframe |
 | 内置指标 | 可用 | 缓存、注册表和结果元数据 |
 | mark | USD-M 可用 | 市场能力化 |
-| funding | 实时读取，回测未模拟 | 历史序列和结算事件 |
+| funding | Binance 历史回测与实时读取可用；mock 可关闭 | 历史序列查询和 live 统一事件 |
 | 多 timeframe | 参数占位 | 正式支持并校验 |
 | 多 symbol | 不支持 | 对齐窗口 |
 | tick/depth | 不支持 | 规划中 |

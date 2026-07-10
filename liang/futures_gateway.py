@@ -114,15 +114,37 @@ class BinanceFuturesPublicRestGateway:
     async def premium_index(self, *, symbol: str | None = None) -> Any:
         return await self.get_json("/fapi/v1/premiumIndex", params={"symbol": symbol} if symbol else None)
 
-    async def funding_rate(self, *, symbol: str, limit: int) -> list[Any]:
+    async def funding_rate(
+        self,
+        *,
+        symbol: str,
+        limit: int,
+        start_time: int | None = None,
+        end_time: int | None = None,
+    ) -> list[Any]:
         return await self._list_endpoint(
             "/fapi/v1/fundingRate",
-            params={"symbol": symbol, "limit": limit},
+            params={
+                "symbol": symbol,
+                "limit": limit,
+                "startTime": start_time,
+                "endTime": end_time,
+            },
             label="funding rate",
         )
 
+    async def funding_info(self) -> list[Any]:
+        return await self._list_endpoint(
+            "/fapi/v1/fundingInfo",
+            params={},
+            label="funding info",
+        )
+
     async def _list_endpoint(self, path: str, *, params: dict[str, Any], label: str) -> list[Any]:
-        payload = await self.get_json(path, params=params)
+        payload = await self.get_json(
+            path,
+            params={key: value for key, value in params.items() if value is not None},
+        )
         if not isinstance(payload, list):
             raise ValueError(f"Unexpected Binance futures {label} response.")
         return payload

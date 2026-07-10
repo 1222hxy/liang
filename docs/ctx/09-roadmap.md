@@ -1,5 +1,14 @@
 # `ctx` 契约演进路线
 
+> 当前工程实施顺序已细化为
+> [11-delivery-plan-funding-to-contract-closure.md](./11-delivery-plan-funding-to-contract-closure.md)
+> 的 A–F 阶段。本文继续作为长期架构路线；两者冲突时，以当前代码、测试和
+> A–F 实施文档中的明确验收边界为准。
+
+L1 采集、历史观察流动性撮合、实时模拟、Demo/Live user stream、合约账务与
+Shadow 的专项能力矩阵和验收顺序见
+[L1 实时模拟与交易能力差距路线图](../l1-realtime-trading-capability-roadmap.md)。
+
 ## 1. 目标形态
 
 ```text
@@ -65,7 +74,7 @@
 - 原生 `prepare()` 生命周期仍未跨后端统一；
 - `ctx.state/log/environment/risk/portfolio/accounts` 尚未成为原生对象；
 - 财务值仍为 `float`；
-- 回测 funding、maintenance margin、liquidation 未完成。
+- 回测历史 funding 已完成；maintenance margin、liquidation 未完成。
 
 ## 3. 阶段 A：冻结文档与契约测试
 

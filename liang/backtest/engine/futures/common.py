@@ -41,6 +41,9 @@ class FuturesEngineConfig:
     risk_max_leverage: float = 125.0
     risk_max_open_orders: int | None = None
     risk_max_order_notional: float | None = None
+    funding_enabled: bool = False
+    funding_rates: list[dict[str, Any]] = field(default_factory=list)
+    funding_metadata: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -59,6 +62,7 @@ class FuturesEngineResult:
     total_precision_loss: float
     metrics: dict[str, Any]
     futures: dict[str, Any]
+    events: list[dict[str, Any]]
 
 
 def finalize_futures_result(
@@ -104,6 +108,8 @@ def finalize_futures_result(
         "longTrades": sum(1 for trade in account.trades if trade["direction"] == "LONG"),
         "shortTrades": sum(1 for trade in account.trades if trade["direction"] == "SHORT"),
         "totalFunding": round(account.total_funding, 8),
+        "fundingModelled": config.funding_enabled,
+        "fundingIntervalHours": config.funding_metadata.get("settlementIntervalHours"),
         "liquidationCount": account.liquidation_count,
         "maxLeverageUsed": round(account.max_leverage_used, 6),
     }
@@ -122,6 +128,7 @@ def finalize_futures_result(
         total_precision_loss=round(account.total_precision_loss, 6),
         metrics=metrics,
         futures=futures,
+        events=list(account.funding_events),
     )
 
 

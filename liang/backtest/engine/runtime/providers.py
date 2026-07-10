@@ -93,7 +93,7 @@ class DataProvider(DataRead):
         return self._mark_price
 
     def funding_rate(self) -> float:
-        """Current funding-interval rate; 0.0 until funding is modelled."""
+        """Latest settled funding rate visible in the current funding period."""
         return self._funding_rate
 
     def indicator(self, name: str, source: Sequence[float] | None = None, **kwargs: Any) -> Any:

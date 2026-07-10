@@ -41,6 +41,7 @@
 | [08-examples.md](./08-examples.md) | 均线、合约多空、订单追踪和风险示例 |
 | [09-roadmap.md](./09-roadmap.md) | 从当前实现演进到稳定 `ctx` 契约的顺序 |
 | [10-current-contract-implementation.md](./10-current-contract-implementation.md) | A–F 分层记录当前实现、公共契约、测试锚点与剩余边界 |
+| [11-delivery-plan-funding-to-contract-closure.md](./11-delivery-plan-funding-to-contract-closure.md) | 当前执行中的 funding、state/scheduler、回调、强平、多周期和文档收口计划 |
 
 ## 当前顶层对象
 

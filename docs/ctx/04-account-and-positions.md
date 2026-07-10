@@ -65,7 +65,7 @@ maint_margin = 0
 
 - 只有一个 `FuturesAccount`；
 - 维持保证金和强平尚未建模；
-- 资金费尚未结算；
+- 历史资金费已结算进 wallet、`totalFunding` 和持仓交易归属；
 - 余额列表主要投影 quote asset；
 - 财务值仍为 `float`；
 - per-order leverage/margin mode 不会创建独立仓位账本。
@@ -98,7 +98,7 @@ maint_margin = 0
 | `maint_margin` | 占位 `0.0` | 交易所账户/仓位快照 | 占位 `0.0` |
 | `break_even_price` | 近似为 `entry_price`，未计手续费和资金费 | 交易所仓位快照（字段可用时） | 占位 `None` |
 | `liquidation_price` | 占位 `None`，强平/MMR 尚未建模 | 交易所仓位快照（字段可用时） | 占位 `None` |
-| `ctx.data.funding_rate()` | 占位 `0.0`，尚未结算资金费 | adapter 返回的最新费率 | 占位 `0.0` |
+| `ctx.data.funding_rate()` | 启用模型时返回最近已生效历史费率；关闭时 `0.0` | adapter 返回的最新费率 | 占位 `0.0` |
 
 依赖“占位”字段的策略必须显式处理能力缺失。例如，使用强平价做预警时先判断
 `liquidation_price is not None`，并为回测/L1 配置独立的风险阈值；不要让

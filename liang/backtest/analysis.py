@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Callable
 from zipfile import ZipFile
 
-from .binance_data import date_range, download_public_zip, utc_date
+from .binance_data import date_range, download_public_zip, fetch_funding_rates, utc_date
 
 REPORT_VERSION = "1.0"
 ANALYSIS_NOTES = [
@@ -248,6 +248,17 @@ def generate_analysis_bundle(
     else:
         selected = [preset for preset in STRATEGY_PRESETS
                     if strategies is None or preset["id"] in strategies]
+    funding_data = None
+    if mode == "binance-download" and any(
+        (item.get("market") or item.get("parameters", {}).get("market")) == "futures"
+        for item in selected
+    ):
+        funding_data = fetch_funding_rates(
+            symbol,
+            int(bars[0]["time"]) - 8 * 3600,
+            int(bars[-1]["time"]),
+            output_dir=data_root / "funding",
+        )
     created: list[dict[str, Any]] = []
     for preset in selected:
         report = build_analysis_report(
@@ -259,6 +270,7 @@ def generate_analysis_bundle(
             data_files=data_files,
             source_mode=mode,
             fallback_reason=fallback_reason,
+            funding_data=funding_data,
             on_progress=on_progress,
         )
         path = reports_root / report_filename(report, unique_suffix=uuid.uuid4().hex[:8])
@@ -456,6 +468,17 @@ def generate_validation_bundle(
     else:
         selected = [preset for preset in STRATEGY_PRESETS
                     if strategies is None or preset["id"] in strategies]
+    funding_data = None
+    if mode == "binance-download" and any(
+        (item.get("market") or item.get("parameters", {}).get("market")) == "futures"
+        for item in selected
+    ):
+        funding_data = fetch_funding_rates(
+            symbol,
+            int(bars[0]["time"]) - 8 * 3600,
+            int(bars[-1]["time"]),
+            output_dir=data_root / "funding",
+        )
     created: list[dict[str, Any]] = []
     for preset in selected:
         report = build_validation_report(
@@ -467,6 +490,7 @@ def generate_validation_bundle(
             data_files=data_files,
             source_mode=mode,
             fallback_reason=fallback_reason,
+            funding_data=funding_data,
             validation_config=validation_config,
             on_validation_progress=on_progress,
         )
@@ -1551,13 +1575,19 @@ def build_analysis_report(
     data_files: list[str],
     source_mode: str,
     fallback_reason: str | None = None,
+    funding_data: dict[str, Any] | None = None,
     on_progress: Callable[[int, int], None] | None = None,
 ) -> dict[str, Any]:
     if len(bars) < 12:
         raise ValueError("Need at least 12 price bars to build a backtest analysis report.")
     simulation = simulate_strategy(
         bars=bars,
-        strategy={**strategy, "_interval": interval, "_symbol": symbol},
+        strategy={
+            **strategy,
+            "_interval": interval,
+            "_symbol": symbol,
+            "_funding_data": funding_data,
+        },
         initial_capital=initial_capital,
         on_progress=on_progress,
     )
@@ -1710,6 +1740,7 @@ def build_validation_report(
     data_files: list[str],
     source_mode: str,
     fallback_reason: str | None = None,
+    funding_data: dict[str, Any] | None = None,
     validation_config: dict[str, Any] | None = None,
     on_validation_progress: Callable[[str, int], None] | None = None,
 ) -> dict[str, Any]:
@@ -1723,12 +1754,18 @@ def build_validation_report(
         data_files=data_files,
         source_mode=source_mode,
         fallback_reason=fallback_reason,
+        funding_data=funding_data,
     )
     from .validation.runner import run_validation
 
     validation = run_validation(
         bars=bars,
-        strategy={**strategy, "_interval": interval, "_symbol": symbol},
+        strategy={
+            **strategy,
+            "_interval": interval,
+            "_symbol": symbol,
+            "_funding_data": funding_data,
+        },
         initial_capital=initial_capital,
         trades=report.get("trades") or [],
         config=validation_config,
@@ -1784,11 +1821,23 @@ def _augment_futures_report(
         "maxLeverageUsed": futures_summary.get("maxLeverageUsed", 0.0),
     })
     report["series"]["leverage"] = simulation.get("leverageSeries", [])
+    report["series"]["funding"] = [
+        {
+            "time": event["time"],
+            "value": event["walletDelta"],
+            "rate": event["rate"],
+            "markPrice": event["markPrice"],
+        }
+        for event in simulation.get("events", [])
+        if event.get("eventType") == "FUNDING"
+    ]
+    report["events"] = simulation.get("events", [])
     report["configSnapshot"]["dataset"]["marketType"] = "futures"
     report["configSnapshot"].setdefault("futures", {
         "leverage": report["strategy"]["leverage"],
         "marginMode": report["strategy"]["marginMode"],
-        "fundingModelled": False,
+        "fundingModelled": bool(futures_summary.get("fundingModelled", False)),
+        "fundingIntervalHours": futures_summary.get("fundingIntervalHours"),
         "liquidationModelled": False,
     })
     report["costAudit"]["totalFunding"] = futures_summary.get("totalFunding", 0.0)
@@ -1800,6 +1849,7 @@ def _augment_futures_report(
         "mark-price-valuation",
         "next-open-execution",
         "intrabar-stop-take-trail",
+        "historical-funding-settlement",
         "maker-taker-fees",
     ]
 
@@ -1814,6 +1864,7 @@ def _augment_futures_report(
             "next-open-execution",
             "imperative-ctx-orders",
             "order-lifecycle-state-machine",
+            "historical-funding-settlement",
             "maker-taker-fees",
         ]
         report["orderLifecycle"] = simulation.get("orderLifecycle", [])
@@ -2423,6 +2474,22 @@ def simulate_strategy(
     }
 
 
+def _funding_config(strategy: dict[str, Any], params: dict[str, Any]) -> dict[str, Any]:
+    funding_data = strategy.get("_funding_data")
+    enabled = bool(params.get("fundingEnabled", funding_data is not None))
+    if funding_data is None:
+        return {
+            "funding_enabled": enabled,
+            "funding_rates": [],
+            "funding_metadata": {},
+        }
+    return {
+        "funding_enabled": enabled,
+        "funding_rates": list(funding_data.get("rates") or []),
+        "funding_metadata": dict(funding_data.get("metadata") or {}),
+    }
+
+
 def _simulate_futures_strategy(
     *,
     bars: list[dict[str, Any]],
@@ -2466,6 +2533,7 @@ def _simulate_futures_strategy(
         max_position_fraction=float(params.get("capitalFraction", 1.0)),
         max_total_exposure=float(params.get("maxTotalExposure", float(params.get("leverage", 1.0)))),
         max_hold_bars=params.get("maxHoldBars"),
+        **_funding_config(strategy, params),
     )
 
     result = run_futures_backtest(bars, engine_strategy, config, on_progress)
@@ -2485,6 +2553,7 @@ def _simulate_futures_strategy(
         "totalPrecisionLoss": result.total_precision_loss,
         "metrics": result.metrics,
         "futuresSummary": result.futures,
+        "events": result.events,
     }
 
 
@@ -2534,6 +2603,7 @@ def _simulate_runtime_strategy(
         max_position_fraction=float(params.get("capitalFraction", 1.0)),
         max_total_exposure=float(params.get("maxTotalExposure", float(params.get("leverage", 1.0)))),
         max_hold_bars=params.get("maxHoldBars"),
+        **_funding_config(strategy, params),
     )
 
     runtime = run_runtime_backtest(bars, engine_strategy, config, symbol=symbol,
@@ -2557,6 +2627,7 @@ def _simulate_runtime_strategy(
         "futuresSummary": result.futures,
         "orderLifecycle": runtime.order_events,
         "orderFills": runtime.order_fills,
+        "events": result.events,
         "_engineTag": "futures-runtime-engine",
     }
 
@@ -2626,6 +2697,7 @@ def _simulate_script_strategy(
         max_position_fraction=float(params.get("capitalFraction", 1.0)),
         max_total_exposure=float(params.get("maxTotalExposure", float(params.get("leverage", 1.0)))),
         max_hold_bars=params.get("maxHoldBars"),
+        **_funding_config(strategy, params),
     )
 
     # A crash inside the user's initialize/handle_data must not 500 the API.
@@ -2655,6 +2727,7 @@ def _simulate_script_strategy(
         "futuresSummary": result.futures,
         "orderLifecycle": runtime.order_events,
         "orderFills": runtime.order_fills,
+        "events": result.events,
         "_engineTag": "futures-runtime-engine",
     }
 

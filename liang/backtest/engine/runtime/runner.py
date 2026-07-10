@@ -20,6 +20,7 @@ from ..futures.common import (
     FuturesEngineResult,
     finalize_futures_result,
 )
+from ..futures.funding import FundingSchedule, settle_funding_points
 from ..futures.position import FuturesAccount
 from .context import OrdersFacade, RuntimeContext
 from .latency import BarLatencyEngine
@@ -86,14 +87,25 @@ def run_runtime_backtest(bars: list[dict[str, Any]], strategy: Any, config: Futu
     peak_equity = config.initial_capital
     total = len(bars)
     progress_step = max(1, total // 100)          # ~100 progress ticks, not one per bar
+    funding = FundingSchedule(
+        config.funding_rates,
+        enabled=config.funding_enabled,
+        metadata=config.funding_metadata,
+    )
 
     for index, bar in enumerate(bars):
+        open_price = float(bar["open"])
         close = float(bar["close"])
         volume = float(bar.get("volume", 0.0))
         time = int(bar["time"])
+        previous_time = int(bars[index - 1]["time"]) if index > 0 else None
+        before_open, at_open = funding.crossed(previous_time, time)
+
+        settle_funding_points(account, before_open, mark_price=open_price)
 
         # 1) Match orders queued on the PREVIOUS close, at THIS bar's open/range.
         gateway.match(bar, broker, index)
+        settle_funding_points(account, at_open, mark_price=open_price)
 
         # 2) Time-based exit (engine-initiated, before the strategy speaks).
         if account.position is not None and config.max_hold_bars is not None:
@@ -101,7 +113,7 @@ def run_runtime_backtest(bars: list[dict[str, Any]], strategy: Any, config: Futu
                 gateway.force_close(bar, broker, close, "time-exit", volume, index)
 
         # 3) Advance the read-only context to this close (mark price = close).
-        data._advance(index, close, 0.0)
+        data._advance(index, close, funding.rate_at(time))
         account_prov._advance(close, gateway.reserved_margin())
         pos_prov._advance(close, time)
         orders_facade._advance(time, close)
