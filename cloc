@@ -1,3 +1,5 @@
 # Project-level cloc options.
-# Run from the repository root: cloc --config=cloc .
+# Run from the repository root: cloc --config=cloc
+# Count only Git-tracked project files; omit ignored dependencies and local artifacts.
+--vcs=git
 --exclude-ext=json
