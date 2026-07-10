@@ -110,6 +110,7 @@ class BacktestExecutionEngine:
             requested_quantity=abs(pos.quantity),
             bar_volume=volume,
             is_maker=False,
+            enforce_min_notional=False,
         )
         self._record_order(view, order_side, reference_price, fill)
         if fill.rejected:
@@ -172,7 +173,8 @@ class BacktestExecutionEngine:
         order_side: Side = "SELL" if pos.sign > 0 else "BUY"
         direction = pos.side
         fill = self._build_fill(view, broker, side=order_side, reference_price=reference_price,
-                                requested_quantity=qty, bar_volume=volume, is_maker=is_maker)
+                                requested_quantity=qty, bar_volume=volume, is_maker=is_maker,
+                                enforce_min_notional=False)
         self._record_order(view, order_side, reference_price, fill)
         if fill.rejected:
             return ExecutionOutcome(OrderStatus.REJECTED, fill.reject_reason or "fill-rejected")
@@ -230,7 +232,8 @@ class BacktestExecutionEngine:
         order_side: Side = "SELL" if pos.sign > 0 else "BUY"
         direction = pos.side
         fill = self._build_fill(view, broker, side=order_side, reference_price=reference_price,
-                                requested_quantity=qty, bar_volume=volume, is_maker=is_maker)
+                                requested_quantity=qty, bar_volume=volume, is_maker=is_maker,
+                                enforce_min_notional=False)
         self._record_order(view, order_side, reference_price, fill)
         if fill.rejected:
             return ExecutionOutcome(OrderStatus.REJECTED, fill.reject_reason or "fill-rejected")
@@ -269,6 +272,7 @@ class BacktestExecutionEngine:
         close_fill = self._build_fill(
             view, broker, side=close_side, reference_price=reference_price,
             requested_quantity=pos_qty, bar_volume=volume, is_maker=is_maker,
+            enforce_min_notional=False,
         )
         self._record_order(view, close_side, reference_price, close_fill)
         if close_fill.rejected:
@@ -312,6 +316,7 @@ class BacktestExecutionEngine:
         requested_quantity: float,
         bar_volume: float,
         is_maker: bool,
+        enforce_min_notional: bool = True,
     ) -> Any:
         price_limit = view.price if view.type in _PRICE_LIMITED_TYPES else None
         return broker.build_fill(
@@ -321,6 +326,7 @@ class BacktestExecutionEngine:
             bar_volume=bar_volume,
             is_maker=is_maker,
             price_limit=price_limit,
+            enforce_min_notional=enforce_min_notional,
         )
 
     def _record_fill(self, view: OrderView, fill: Any, role: str, now: int) -> None:

@@ -58,7 +58,9 @@ def _fill(side, price, qty):
 def test_order_status_active_and_terminal_partitions():
     assert OrderStatus.WORKING.is_active and not OrderStatus.WORKING.is_terminal
     assert OrderStatus.FILLED.is_terminal and not OrderStatus.FILLED.is_active
-    assert OrderStatus.UNKNOWN.is_active is False and OrderStatus.UNKNOWN.is_terminal is False
+    # UNKNOWN may still exist at the venue after a timeout/5xx. It must remain
+    # in the active safety set until reconciliation proves a terminal state.
+    assert OrderStatus.UNKNOWN.is_active and not OrderStatus.UNKNOWN.is_terminal
 
 
 def test_order_intent_defaults():

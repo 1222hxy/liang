@@ -59,6 +59,7 @@ class OrderStatus(str, Enum):
             OrderStatus.ACCEPTED,
             OrderStatus.WORKING,
             OrderStatus.PARTIALLY_FILLED,
+            OrderStatus.UNKNOWN,
         )
 
 

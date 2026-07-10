@@ -61,9 +61,13 @@ class DataProvider(DataRead):
 
     @property
     def now(self) -> int:
+        if not self._bars:
+            return 0
         return int(self._bars[self._index]["time"])
 
     def current_bar(self) -> dict[str, Any]:
+        if not self._bars:
+            return {}
         return self._bars[self._index]
 
     def bars(self, timeframe: str | None = None, limit: int | None = None) -> list[dict[str, Any]]:
@@ -80,7 +84,7 @@ class DataProvider(DataRead):
     def value(self, field: str = "close", offset: int = 0) -> float | None:
         """Read a bar field ``offset`` bars back from the current one (0 = now)."""
         i = self._index - offset
-        if i < 0 or i > self._index:
+        if i < 0 or i > self._index or i >= len(self._bars):
             return None
         bar = self._bars[i]
         return None if field not in bar else float(bar[field])

@@ -144,6 +144,57 @@ def test_take_profit_market_closes_long():
     assert abs(acc.trades[0]["pnl"] - 5.0) < 1e-9
 
 
+def test_reduce_only_close_bypasses_min_notional_but_open_does_not():
+    broker = Broker(
+        ExchangeRules(tick_size=0.01, step_size=0.01, min_notional=1_000.0),
+        CostModel(0.0, 0.0, "percent", 0.0),
+    )
+    account = FuturesAccount(
+        initial_capital=10_000,
+        leverage=1,
+        max_position_fraction=1,
+        max_total_exposure=1,
+    )
+    gateway = BacktestOrderGateway("BTCUSDT", account, leverage=1, broker=broker)
+    bars = _raw_bars([
+        (100.0, 101.0, 99.0, 100.0),
+        (100.0, 101.0, 99.0, 100.0),
+        (100.0, 101.0, 99.0, 100.0),
+        (90.0, 91.0, 89.0, 90.0),
+    ])
+
+    too_small = gateway.place(
+        OrderIntent(symbol="BTCUSDT", side="BUY", type="MARKET", quantity=9.0),
+        now=bars[0]["time"],
+    )
+    gateway.match(bars[1], broker, 1)
+    assert gateway.get(too_small.client_order_id).status == OrderStatus.REJECTED
+    assert account.position is None
+
+    opened = gateway.place(
+        OrderIntent(symbol="BTCUSDT", side="BUY", type="MARKET", quantity=10.0),
+        now=bars[1]["time"],
+    )
+    gateway.match(bars[2], broker, 2)
+    assert gateway.get(opened.client_order_id).status == OrderStatus.FILLED
+    assert account.position is not None
+
+    closed = gateway.place(
+        OrderIntent(
+            symbol="BTCUSDT",
+            side="SELL",
+            type="MARKET",
+            quantity=10.0,
+            reduce_only=True,
+        ),
+        now=bars[2]["time"],
+    )
+    gateway.match(bars[3], broker, 3)
+    assert gateway.get(closed.client_order_id).status == OrderStatus.FILLED
+    assert account.position is None
+    assert account.trades[0]["exitPrice"] == 90.0
+
+
 # --- STOP (limit) --------------------------------------------------------
 
 def test_stop_limit_triggers_to_working_then_fills():
