@@ -96,15 +96,10 @@ const orderForm = reactive({
 })
 
 const backtestForm = reactive({
-  data: 'data/hft/BTCUSDT-quick-feed.npz',
-  output: 'reports/BTCUSDT-tiny-maker-web.npz',
   tickSize: 0.01,
   lotSize: 0.00001,
   makerFee: 0.001,
   takerFee: 0.001,
-  orderQty: 0.0001,
-  intervalNs: 1000000000,
-  maxSteps: 1000,
 })
 
 const tickerPrice = computed(() => ticker.value?.data?.price ?? '--')
@@ -268,13 +263,6 @@ async function selectReport(report) {
     reportSummary.value = await apiGet(
       `/api/backtests/report?path=${encodeURIComponent(report.path)}&kind=${encodeURIComponent(report.kind)}`,
     )
-  })
-}
-
-async function runTinyMaker() {
-  await withLoading('strategy', async () => {
-    reportSummary.value = await apiPost('/api/backtests/run-tiny-maker', { ...backtestForm })
-    await loadReports()
   })
 }
 

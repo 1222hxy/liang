@@ -1,7 +1,7 @@
 <script setup>
 import { computed, onMounted, reactive, ref } from 'vue'
-import { AlertTriangle, BarChart3, CandlestickChart, Database, Download, RefreshCw } from '@lucide/vue'
-import { apiDelete, apiDownload, apiGet, apiPost, apiStreamEvents } from '../../api'
+import { Activity, AlertTriangle, BarChart3, CandlestickChart, Database, Download, RefreshCw } from '@lucide/vue'
+import { apiDelete, apiDownload, apiGet, apiPost, apiPut, apiStreamEvents } from '../../api'
 import BacktestDatasetPanel from './BacktestDatasetPanel.vue'
 import BacktestEquityComparisonChart from './BacktestEquityComparisonChart.vue'
 import BacktestHistoryPanel from './BacktestHistoryPanel.vue'
@@ -32,14 +32,9 @@ const form = reactive({
   scriptLeverage: 2,
   scriptSource: '',
   dataPath: '',
-  hftStrategy: 'aggressive-replay',
-  tickSize: 0.01,
-  lotSize: 0.00001,
   makerFee: 0.001,
   takerFee: 0.001,
-  orderQty: 0.0001,
-  intervalNs: 1000000000,
-  maxSteps: 1000,
+  lotSize: 0.00001,
 })
 
 const loading = reactive({
@@ -47,10 +42,10 @@ const loading = reactive({
   report: false,
   prepare: false,
   generate: false,
-  hft: false,
   runner: false,
   validation: false,
   csv: false,
+  collector: false,
 })
 
 const SCRIPT_TEMPLATE = `# 手写脚本策略：定义 initialize(context) 与 handle_data(context, data)
@@ -76,7 +71,7 @@ const dataStatus = ref('')
 const runs = ref([])
 const datasets = ref([])
 const presets = ref([])
-const datasetInventory = ref({ hftDatasets: [], rawFeeds: [], binanceKlines: [], csvKlines: [] })
+const datasetInventory = ref({ hftDatasets: [], l1Datasets: [], rawFeeds: [], binanceKlines: [], csvKlines: [] })
 const report = ref(null)
 const selectedRunPath = ref('')
 const runnerTask = ref(null)
@@ -84,10 +79,38 @@ const runnerEvents = ref([])
 const activeSection = ref(initialBacktestSection())
 const csvImportResult = ref(null)
 const pendingDelete = ref(null)
+const collectorStatus = ref({ status: 'offline', watchlist: [], receiveSequence: 0 })
+const collectorWatchlist = ref('BTCUSDT')
+const isL1Report = computed(() => report.value?.meta?.engine === 'l1-observed-liquidity-engine')
 
 onMounted(async () => {
-  await Promise.all([loadRuns(), loadDatasets(), loadPresets()])
+  await Promise.all([loadRuns(), loadDatasets(), loadPresets(), loadCollectorStatus()])
 })
+
+async function loadCollectorStatus() {
+  loading.collector = true
+  try {
+    collectorStatus.value = await apiGet('/api/market-data/l1/collector')
+    collectorWatchlist.value = (collectorStatus.value.watchlist || []).join(', ')
+  } catch (_exc) {
+    collectorStatus.value = { status: 'offline', watchlist: [], receiveSequence: 0 }
+  } finally {
+    loading.collector = false
+  }
+}
+
+async function saveCollectorWatchlist() {
+  loading.collector = true
+  try {
+    const symbols = collectorWatchlist.value.split(',').map((item) => item.trim()).filter(Boolean)
+    await apiPut('/api/market-data/l1/collector/watchlist', { symbols })
+    await Promise.all([loadCollectorStatus(), loadDatasets()])
+  } catch (exc) {
+    error.value = friendlyError(exc)
+  } finally {
+    loading.collector = false
+  }
+}
 
 async function loadPresets() {
   try {
@@ -159,7 +182,7 @@ const workflowTabs = computed(() => [
   {
     id: 'data',
     label: '数据',
-    meta: `${datasetInventory.value.hftDatasets?.length || 0} HFT · ${datasetInventory.value.csvKlines?.length || 0} CSV · ${datasetInventory.value.binanceKlines?.length || 0} K线包`,
+    meta: `${datasetInventory.value.csvKlines?.length || 0} CSV · ${datasetInventory.value.binanceKlines?.length || 0} K线包`,
   },
   {
     id: 'history',
@@ -198,7 +221,7 @@ async function loadDatasets() {
   try {
     const payload = await apiGet('/api/backtests/analysis/datasets')
     datasets.value = payload.datasets || []
-    datasetInventory.value = payload.inventory || { hftDatasets: [], rawFeeds: [], binanceKlines: [], csvKlines: [] }
+    datasetInventory.value = payload.inventory || { hftDatasets: [], l1Datasets: [], rawFeeds: [], binanceKlines: [], csvKlines: [] }
     if (!form.dataPath && datasets.value.length) {
       form.dataPath = datasets.value[0].path
     }
@@ -443,9 +466,9 @@ async function uploadCsvDataset(payload) {
     csvImportResult.value = result
     datasetInventory.value = result.inventory || datasetInventory.value
     datasets.value = [
-      ...(datasetInventory.value.hftDatasets || []),
       ...(datasetInventory.value.csvKlines || []),
       ...(datasetInventory.value.binanceKlines || []),
+      ...(datasetInventory.value.l1Datasets || []),
     ]
     if (result.dataset?.path) {
       form.dataPath = result.dataset.path
@@ -455,33 +478,6 @@ async function uploadCsvDataset(payload) {
     error.value = friendlyError(exc)
   } finally {
     loading.csv = false
-  }
-}
-
-async function runHftReplay() {
-  if (!form.dataPath) return
-  loading.hft = true
-  error.value = ''
-  try {
-    const payload = await apiPost('/api/backtests/analysis/run-hft', {
-      data: form.dataPath,
-      symbol: form.symbol,
-      interval: form.interval,
-      strategy: form.hftStrategy,
-      initialCapital: form.initialCapital,
-      tickSize: form.tickSize,
-      lotSize: form.lotSize,
-      makerFee: form.makerFee,
-      takerFee: form.takerFee,
-      orderQty: form.orderQty,
-      intervalNs: form.intervalNs,
-      maxSteps: form.maxSteps,
-    })
-    await loadRuns(payload.run?.path || '')
-  } catch (exc) {
-    error.value = friendlyError(exc)
-  } finally {
-    loading.hft = false
   }
 }
 
@@ -541,7 +537,7 @@ async function rerunFromHistory(run) {
 function friendlyError(exc) {
   const message = exc?.message || String(exc)
   if (message === 'Not Found' || message === 'HTTP 404') {
-    return '当前后端进程尚未提供回测分析接口。请用最新代码重启后端，再加载报告、数据集和 HFT 回放。'
+    return '当前后端进程尚未提供回测分析接口。请用最新代码重启后端，再加载报告和数据集。'
   }
   if (exc?.name === 'TypeError' || /Failed to fetch|NetworkError|Load failed/i.test(message)) {
     return '无法连接后端服务，请确认后端进程正在运行，并检查网络或代理设置。'
@@ -696,10 +692,23 @@ function friendlyError(exc) {
       <div class="backtest-workbench__section-head">
         <div>
           <h3>数据中心</h3>
-          <p>管理本地 HFT、CSV 和 Binance K 线包。正式回测前确认数据质量和覆盖区间。</p>
+          <p>管理本地 CSV 和 Binance K 线包。正式回测前确认数据质量和覆盖区间。</p>
         </div>
         <button class="backtest-workbench__icon-pill" :disabled="loading.prepare" @click="prepareData">
           {{ loading.prepare ? '同步中...' : '同步 Binance K 线' }}
+        </button>
+      </div>
+      <div class="backtest-workbench__collector">
+        <div class="backtest-workbench__collector-state">
+          <Activity class="h-4 w-4" />
+          <span>L1 Collector</span>
+          <strong>{{ collectorStatus.status }}</strong>
+          <small>seq {{ collectorStatus.receiveSequence || 0 }}</small>
+        </div>
+        <input v-model="collectorWatchlist" type="text" aria-label="L1 collector watchlist" />
+        <button class="backtest-workbench__icon-pill" :disabled="loading.collector" @click="saveCollectorWatchlist">更新 Watchlist</button>
+        <button class="backtest-workbench__icon-pill" :disabled="loading.collector" title="刷新采集状态" @click="loadCollectorStatus">
+          <RefreshCw class="h-4 w-4" />
         </button>
       </div>
       <BacktestDatasetPanel
@@ -743,7 +752,7 @@ function friendlyError(exc) {
           <button
             class="backtest-workbench__icon-pill"
             type="button"
-            :disabled="!report || loading.validation || loading.runner"
+            :disabled="!report || isL1Report || loading.validation || loading.runner"
             @click="runValidationForCurrentReport"
           >
             <RefreshCw class="h-4 w-4" /> 运行验证
@@ -1067,6 +1076,39 @@ function friendlyError(exc) {
   resize: vertical;
 }
 
+.backtest-workbench__collector {
+  display: grid;
+  grid-template-columns: auto minmax(220px, 1fr) auto 38px;
+  gap: 8px;
+  align-items: center;
+  border: 1px solid var(--bt-line-soft);
+  background: var(--bt-subtle);
+  padding: 9px 10px;
+}
+
+.backtest-workbench__collector-state {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+}
+
+.backtest-workbench__collector-state strong {
+  color: var(--bt-green);
+}
+
+.backtest-workbench__collector-state small {
+  color: var(--bt-muted);
+}
+
+.backtest-workbench__collector input {
+  min-width: 0;
+  height: 34px;
+  border: 1px solid var(--bt-line);
+  background: var(--bt-panel);
+  padding: 0 10px;
+}
+
 .backtest-workbench__facts {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -1131,6 +1173,10 @@ function friendlyError(exc) {
 
   .backtest-workbench__heading {
     display: grid;
+  }
+
+  .backtest-workbench__collector {
+    grid-template-columns: 1fr;
   }
 }
 </style>

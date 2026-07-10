@@ -51,7 +51,7 @@ function formatDate(value) {
         </div>
         <div class="run-list__range">{{ formatTimeRange(run.timeRange) }}</div>
       </button>
-      <div v-if="!runs.length" class="run-list__empty">暂无报告。请先生成分析报告或运行 HFT 回放。</div>
+      <div v-if="!runs.length" class="run-list__empty">暂无报告。请先运行一次回测。</div>
     </div>
   </section>
 </template>

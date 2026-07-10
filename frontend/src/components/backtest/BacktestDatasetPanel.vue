@@ -2,7 +2,7 @@
 import { computed, ref } from 'vue'
 
 const props = defineProps({
-  inventory: { type: Object, default: () => ({ hftDatasets: [], rawFeeds: [], binanceKlines: [], csvKlines: [] }) },
+  inventory: { type: Object, default: () => ({ hftDatasets: [], l1Datasets: [], rawFeeds: [], binanceKlines: [], csvKlines: [] }) },
   selectedPath: { type: String, default: '' },
   csvImport: { type: Object, default: null },
   uploadingCsv: { type: Boolean, default: false },
@@ -19,7 +19,7 @@ const csvExchange = ref('Custom')
 const csvError = ref('')
 
 const datasets = computed(() => [
-  ...(props.inventory.hftDatasets || []).map((item) => normalizeDataset(item, 'HFT')),
+  ...(props.inventory.l1Datasets || []).map((item) => normalizeDataset(item, 'L1')),
   ...(props.inventory.rawFeeds || []).map((item) => normalizeDataset(item, 'Raw')),
   ...(props.inventory.binanceKlines || []).map((item) => normalizeDataset(item, 'Kline')),
   ...(props.inventory.csvKlines || []).map((item) => normalizeDataset(item, 'CSV')),
@@ -47,6 +47,14 @@ const totals = computed(() => ({
 const qualityChecks = computed(() => {
   const item = selectedDataset.value
   if (!item) return []
+  if (item.kind === 'L1') {
+    return [
+      { label: 'Manifest 文件', value: formatInteger(item.files), ok: item.files > 0 },
+      { label: '采集断档', value: formatInteger(item.gapCount), ok: item.gapCount === 0 },
+      { label: '完整性错误', value: formatInteger(item.errors?.length || 0), ok: !item.errors?.length },
+      { label: 'Schema', value: item.schemaVersion || '--', ok: item.schemaVersion === 'l1-v1' },
+    ]
+  }
   return [
     { label: '时间戳连续性', value: formatPercent(item.completeness), ok: item.completeness >= 0.99 },
     { label: '缺失 K 线', value: formatInteger(item.missingBars), ok: item.missingBars === 0 },
@@ -64,7 +72,7 @@ function normalizeDataset(item, kind) {
     exchange: item.exchange || (kind === 'Kline' ? 'Binance' : kind === 'CSV' ? 'Custom' : 'Local'),
     marketType: item.marketType || 'Spot',
     symbol: item.symbol || symbolFromName(item.name),
-    interval: item.interval || (kind === 'HFT' || kind === 'Raw' ? 'tick' : '--'),
+    interval: item.interval || (kind === 'Raw' ? 'tick' : '--'),
     rows: item.rows ?? item.bars ?? item.lineCount ?? 0,
     source: item.source || kind,
     datasetVersion: item.datasetVersion || '--',
@@ -76,6 +84,7 @@ function normalizeDataset(item, kind) {
     volumeAnomalies: Number(item.volumeAnomalies ?? 0),
     qualityScore: Number(item.qualityScore ?? (item.error ? 0 : 100)),
     status: item.status || (item.error ? 'Error' : 'Ready'),
+    gapCount: Number(item.gapCount ?? item.gaps?.length ?? 0),
   }
 }
 
@@ -161,8 +170,8 @@ async function submitCsvUpload() {
         <span>数据来源</span>
         <select v-model="sourceFilter">
           <option value="all">全部</option>
-          <option value="HFT">HFT</option>
           <option value="Raw">原始流</option>
+          <option value="L1">Observed L1</option>
           <option value="Kline">K 线</option>
           <option value="CSV">CSV</option>
         </select>

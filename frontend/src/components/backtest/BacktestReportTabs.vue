@@ -1,7 +1,9 @@
 <script setup>
 import { computed, ref } from 'vue'
 import BacktestTradeTable from './BacktestTradeTable.vue'
+import LiquidityAuditPanel from './LiquidityAuditPanel.vue'
 import { displayDirection, displayReason, displaySourceMode, displayStatus } from './backtestDisplay'
+import { LIQUIDITY_AUDIT_PREVIEW } from './liquidityPreview'
 
 const props = defineProps({
   report: { type: Object, default: null },
@@ -21,6 +23,7 @@ const rawJson = computed(() => JSON.stringify(props.report || {}, null, 2))
 const tabs = computed(() => [
   { id: 'trades', label: '交易记录' },
   { id: 'orders', label: '订单明细' },
+  { id: 'liquidity', label: '流动性审计 · 示例' },
   { id: 'positions', label: '持仓变化' },
   { id: 'cost', label: '成本审计' },
   ...(validation.value ? [{ id: 'validation', label: '验证' }] : []),
@@ -156,6 +159,12 @@ function formatTime(value) {
     </div>
 
     <BacktestTradeTable v-if="activeTab === 'trades'" :trades="report?.trades || []" />
+
+    <LiquidityAuditPanel
+      v-else-if="activeTab === 'liquidity'"
+      :audit="LIQUIDITY_AUDIT_PREVIEW"
+      preview
+    />
 
     <div v-else-if="activeTab === 'orders'" class="report-tabs__panel">
       <div class="report-tabs__header">
