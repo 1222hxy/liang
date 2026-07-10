@@ -1,3 +1,5 @@
+"""Archived HftBacktest feed conversion and inspection code."""
+
 import json
 from pathlib import Path
 from typing import Any, Iterable

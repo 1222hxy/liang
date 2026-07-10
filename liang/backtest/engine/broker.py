@@ -10,7 +10,7 @@ the caller — the broker itself never peeks at future bars.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from decimal import Decimal, ROUND_DOWN
+from decimal import Decimal, ROUND_CEILING, ROUND_DOWN
 from typing import Literal
 
 SlippageModel = Literal["percent", "fixed", "volume_based"]
@@ -28,6 +28,9 @@ class ExchangeRules:
 
     def floor_quantity(self, quantity: float) -> float:
         return _floor_to_step(quantity, self.step_size)
+
+    def ceil_price(self, price: float) -> float:
+        return _ceil_to_step(price, self.tick_size)
 
     def meets_min_notional(self, price: float, quantity: float) -> bool:
         if self.min_notional <= 0:
@@ -104,10 +107,19 @@ class Broker:
         requested_quantity: float,
         bar_volume: float,
         is_maker: bool = False,
+        price_limit: float | None = None,
     ) -> Fill:
         requested_quantity = max(requested_quantity, 0.0)
         raw_fill_price = self.cost.apply_slippage(reference_price, side, requested_quantity, bar_volume)
+        if price_limit is not None:
+            if side == "BUY":
+                raw_fill_price = min(raw_fill_price, price_limit)
+            else:
+                raw_fill_price = max(raw_fill_price, price_limit)
         fill_price = self.rules.floor_price(raw_fill_price)
+        # Flooring is favorable for a BUY but could push a SELL below its limit.
+        if price_limit is not None and side == "SELL" and fill_price < price_limit:
+            fill_price = self.rules.ceil_price(price_limit)
         quantity = self.rules.floor_quantity(requested_quantity)
 
         if quantity <= 0:
@@ -166,4 +178,13 @@ def _floor_to_step(value: float, step: float) -> float:
     dv = Decimal(str(value))
     ds = Decimal(str(step))
     units = (dv / ds).to_integral_value(rounding=ROUND_DOWN)
+    return float(units * ds)
+
+
+def _ceil_to_step(value: float, step: float) -> float:
+    if step <= 0:
+        return value
+    dv = Decimal(str(value))
+    ds = Decimal(str(step))
+    units = (dv / ds).to_integral_value(rounding=ROUND_CEILING)
     return float(units * ds)

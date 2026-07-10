@@ -274,6 +274,159 @@ def generate_analysis_bundle(
     }
 
 
+def generate_l1_analysis_bundle(
+    *,
+    dataset_path: Path,
+    symbol: str,
+    strategy_snapshot: dict[str, Any],
+    initial_capital: float,
+    reports_root: Path,
+    start_ns: int | None = None,
+    end_ns: int | None = None,
+    execution_snapshot: dict[str, Any] | None = None,
+    cost_snapshot: dict[str, Any] | None = None,
+    allow_incomplete_data: bool = False,
+    on_progress: Callable[[int, int], None] | None = None,
+) -> dict[str, Any]:
+    """Replay one observed-L1 dataset and write the standard analysis report."""
+    from .engine.broker import CostModel, ExchangeRules
+    from .engine.runtime.liquidity import L1EngineConfig, InstrumentPrecision, run_l1_backtest
+    from liang.marketdata.l1 import inventory_l1_datasets, load_l1_events, validate_l1_dataset
+
+    dataset_root = _l1_root_from_dataset_path(Path(dataset_path))
+    symbol = symbol.upper()
+    validation = validate_l1_dataset(
+        dataset_root,
+        symbol=symbol,
+        start_ns=start_ns,
+        end_ns=end_ns,
+    )
+    if validation["status"] == "Error":
+        raise ValueError(f"L1 dataset integrity validation failed: {validation['errors']}")
+    if validation["gaps"] and not allow_incomplete_data:
+        raise ValueError("L1 dataset contains collection gaps in the requested range")
+    inventory = inventory_l1_datasets(dataset_root)
+    dataset = next((item for item in inventory if item["symbol"] == symbol), None)
+    if dataset is None:
+        raise ValueError(f"No observed L1 dataset found for {symbol}")
+    rules_payload = dataset.get("rules") or {}
+    tick_size = float(rules_payload.get("tickSize") or 0.01)
+    step_size = float(rules_payload.get("stepSize") or 0.00001)
+    min_notional = float(rules_payload.get("minNotional") or 0.0)
+    rules = ExchangeRules(tick_size=tick_size, step_size=step_size, min_notional=min_notional)
+
+    strategy = _l1_strategy_snapshot(strategy_snapshot)
+    params = strategy["parameters"]
+    engine_strategy = _create_l1_strategy(strategy)
+    cost_payload = cost_snapshot or {}
+    cost = CostModel(
+        maker_fee=float(cost_payload.get("makerFeeRate", params.get("makerFee", 0.0002))),
+        taker_fee=float(cost_payload.get("takerFeeRate", params.get("takerFee", 0.0004))),
+        slippage_model="percent",
+        slippage_rate=0.0,
+    )
+    execution = execution_snapshot or {}
+    config = L1EngineConfig(
+        initial_capital=float(initial_capital),
+        rules=rules,
+        cost=cost,
+        position_mode=str(execution.get("positionMode") or params.get("positionMode") or "one_way"),
+        margin_mode="isolated",
+        submit_latency_ms=float(execution.get("submitLatencyMs") or 0.0),
+        cancel_latency_ms=float(execution.get("cancelLatencyMs") or 0.0),
+        visible_queue_multiplier=float(execution.get("visibleQueueMultiplier") or 1.0),
+    )
+    events = load_l1_events(
+        dataset_root,
+        symbol=symbol,
+        start_ns=start_ns,
+        end_ns=end_ns,
+        allow_incomplete_data=allow_incomplete_data,
+    )
+    if not events:
+        raise ValueError("L1 replay range does not contain executable market events")
+    runtime = run_l1_backtest(
+        events,
+        engine_strategy,
+        config,
+        symbol=symbol,
+        on_progress=on_progress,
+    )
+    precision = InstrumentPrecision.from_values(tick_size, step_size)
+    report = _build_l1_analysis_report(
+        events=events,
+        runtime=runtime,
+        precision=precision,
+        strategy=strategy,
+        dataset=dataset,
+        validation=validation,
+        initial_capital=initial_capital,
+        execution=execution,
+        cost=cost,
+    )
+    reports_root.mkdir(parents=True, exist_ok=True)
+    path = reports_root / report_filename(report, unique_suffix=uuid.uuid4().hex[:8])
+    path.write_text(json.dumps(report, indent=2, ensure_ascii=True), encoding="utf-8")
+    return {
+        "created": [report_index_item(path, report)],
+        "mode": "l1-observed-replay",
+        "symbol": symbol,
+        "interval": "tick",
+        "timeRange": {
+            "start": report["source"]["timeRange"]["start"],
+            "end": report["source"]["timeRange"]["end"],
+        },
+        "fallbackReason": None,
+    }
+
+
+def _l1_root_from_dataset_path(path: Path) -> Path:
+    path = path.resolve()
+    if path.name.startswith("symbol="):
+        return path.parents[2]
+    if (path / "venue=binance" / "market=usdm_futures").exists():
+        return path
+    raise ValueError("L1 dataset path must be a data/l1 root or symbol partition")
+
+
+def _l1_strategy_snapshot(snapshot: dict[str, Any]) -> dict[str, Any]:
+    params = dict(snapshot.get("params") or {})
+    source = params.get("sourceCode") or snapshot.get("sourceCode")
+    if source:
+        return normalize_custom_strategy({
+            "id": snapshot.get("strategyId") or "script-strategy",
+            "name": snapshot.get("strategyName") or "L1 script strategy",
+            "description": snapshot.get("description") or "User script replayed on observed L1 events.",
+            "sourceCode": source,
+            "parameters": params,
+            "interface": "script",
+            "market": "futures",
+        })
+    strategy_id = str(snapshot.get("strategyId") or "runtime-ema-cross")
+    preset = next((item for item in STRATEGY_PRESETS if item["id"] == strategy_id), None)
+    if preset is None:
+        raise ValueError(f"Unknown strategyId: {strategy_id}")
+    strategy = deepcopy(preset)
+    strategy["parameters"].update(params)
+    return strategy
+
+
+def _create_l1_strategy(strategy: dict[str, Any]) -> Any:
+    interface = strategy.get("interface") or strategy.get("parameters", {}).get("interface")
+    if interface == "runtime":
+        from .engine.strategy import create_strategy
+
+        return create_strategy(strategy["id"], strategy["parameters"])
+    if interface == "script":
+        from .engine.runtime.facade import load_script_strategy
+
+        source, filename = _load_script_source(strategy, strategy["parameters"])
+        return load_script_strategy(source=source, filename=filename, params=strategy["parameters"])
+    raise ValueError(
+        "L1 observed replay requires a runtime or script strategy with on_bar/on_market_event"
+    )
+
+
 def generate_validation_bundle(
     *,
     symbol: str,
@@ -356,7 +509,7 @@ def list_analysis_reports(reports_root: Path) -> list[dict[str, Any]]:
 
 
 def list_hft_datasets(data_root: Path) -> list[dict[str, Any]]:
-    from .hft_data import summarize_hft_npz
+    from .microstructure.hftbacktest.data import summarize_hft_npz
 
     root = data_root / "hft"
     root.mkdir(parents=True, exist_ok=True)
@@ -405,6 +558,8 @@ def list_hft_datasets(data_root: Path) -> list[dict[str, Any]]:
 
 
 def dataset_inventory(data_root: Path) -> dict[str, Any]:
+    from liang.marketdata.l1 import inventory_l1_datasets
+
     def collect_raw_feeds(root: Path) -> list[dict[str, Any]]:
         root.mkdir(parents=True, exist_ok=True)
         files = []
@@ -445,7 +600,9 @@ def dataset_inventory(data_root: Path) -> dict[str, Any]:
         return files[:20]
 
     return {
-        "hftDatasets": list_hft_datasets(data_root),
+        # Archived HftBacktest datasets are intentionally absent from active UI/API inventory.
+        "hftDatasets": [],
+        "l1Datasets": inventory_l1_datasets(data_root / "l1"),
         "rawFeeds": collect_raw_feeds(data_root / "binance" / "raw"),
         "binanceKlines": list_binance_kline_zips(data_root),
         "csvKlines": list_csv_kline_files(data_root),
@@ -851,7 +1008,10 @@ def generate_hft_backtest_analysis(
     interval_ns: int,
     max_steps: int,
 ) -> dict[str, Any]:
-    from .hft_runner import run_aggressive_replay_strategy, run_tiny_maker_strategy
+    from .microstructure.hftbacktest.runner import (
+        run_aggressive_replay_strategy,
+        run_tiny_maker_strategy,
+    )
     import numpy as np
 
     if strategy_id == "tiny-maker":
@@ -1078,6 +1238,307 @@ def export_trades_csv(report: dict[str, Any]) -> str:
             }
         )
     return buffer.getvalue()
+
+
+def _build_l1_analysis_report(
+    *,
+    events: list[Any],
+    runtime: Any,
+    precision: Any,
+    strategy: dict[str, Any],
+    dataset: dict[str, Any],
+    validation: dict[str, Any],
+    initial_capital: float,
+    execution: dict[str, Any],
+    cost: Any,
+) -> dict[str, Any]:
+    equity_series = last_point_per_time([
+        {"time": int(point["time"]), "value": round(float(point["value"]), 6)}
+        for point in runtime.equity_series
+    ])
+    exposure_series = last_point_per_time([
+        {"time": int(point["time"]), "value": round(float(point["value"]), 6)}
+        for point in runtime.exposure_series
+    ])
+    price_series = _l1_price_series(events, precision)
+    trades = _normalize_l1_trades(runtime.trades, initial_capital=initial_capital)
+    total_fees = sum(float(fill.get("fee") or 0.0) for fill in runtime.fills)
+    total_slippage = sum(float(fill.get("slippage") or 0.0) for fill in runtime.fills)
+    summary = summarize_report(
+        initial_capital=initial_capital,
+        final_capital=runtime.final_capital,
+        equity_series=equity_series,
+        trades=trades,
+        total_fees=total_fees,
+        total_slippage=total_slippage,
+    )
+    summary.update({
+        "precisionLoss": 0.0,
+        "longTrades": sum(1 for trade in trades if trade.get("direction") == "LONG"),
+        "shortTrades": sum(1 for trade in trades if trade.get("direction") == "SHORT"),
+        "totalFunding": 0.0,
+        "liquidationCount": 0,
+        "reliabilityScore": 96 if validation["status"] == "Ready" else 70,
+    })
+    first_time = int(events[0].local_receive_ts_ns // 1_000_000_000)
+    last_time = int(events[-1].local_receive_ts_ns // 1_000_000_000)
+    interval = next(
+        (str(getattr(event, "interval")) for event in events if getattr(event, "interval", None)),
+        "tick",
+    )
+    report_id = (
+        f"{dataset['symbol'].lower()}-l1-{strategy['id']}-"
+        f"{strategy['parameterSetId']}-{first_time}-{last_time}"
+    )
+    generated_at = int(datetime.now(timezone.utc).timestamp())
+    execution_params = {
+        **execution,
+        "tickSize": (dataset.get("rules") or {}).get("tickSize"),
+        "lotSize": (dataset.get("rules") or {}).get("stepSize"),
+    }
+    snapshot = build_config_snapshot(
+        report_id=report_id,
+        created_at=generated_at,
+        strategy_id=strategy["id"],
+        strategy_name=strategy["name"],
+        strategy_params=strategy["parameters"],
+        source_mode="l1-observed-replay",
+        symbol=dataset["symbol"],
+        interval=interval,
+        data_files=[dataset["path"]],
+        start_time=first_time,
+        end_time=last_time,
+        initial_capital=initial_capital,
+        maker_fee_rate=cost.maker_fee,
+        taker_fee_rate=cost.taker_fee,
+        buy_slippage_rate=0.0,
+        sell_slippage_rate=0.0,
+        risk_params=strategy["parameters"],
+        execution_params=execution_params,
+    )
+    snapshot["strategy"]["interface"] = strategy.get("interface") or strategy["parameters"].get("interface")
+    snapshot["dataset"].update({
+        "datasetId": dataset.get("datasetVersion"),
+        "datasetVersion": dataset.get("datasetVersion"),
+        "exchange": "Binance",
+        "marketType": "futures",
+        "dataSource": "l1-parquet",
+        "dataPath": dataset["path"],
+        "schemaVersion": validation["schemaVersion"],
+        "dataQualityScore": dataset.get("qualityScore", 0.0),
+        "gapCount": len(validation["gaps"]),
+    })
+    snapshot["execution"].update({
+        "matchingMode": "l1_observed",
+        "signalPriceModel": "market_event_or_bar_close",
+        "fillPriceModel": "observed_bbo_and_trade",
+        "executionDelayBars": 0,
+        "submitLatencyMs": float(execution.get("submitLatencyMs") or 0.0),
+        "cancelLatencyMs": float(execution.get("cancelLatencyMs") or 0.0),
+        "visibleQueueMultiplier": float(execution.get("visibleQueueMultiplier") or 1.0),
+        "allowPartialFill": True,
+        "rejectOnInsufficientLiquidity": True,
+        "artificialSlippage": False,
+    })
+    snapshot["futures"] = {
+        "positionMode": str(execution.get("positionMode") or "one_way"),
+        "marginMode": "isolated",
+        "fundingModelled": False,
+        "liquidationModelled": False,
+    }
+    drawdown_series = build_drawdown_series(equity_series)
+    enriched_trades = enrich_trade_records(trades, symbol=dataset["symbol"])
+    cost_audit = build_cost_audit(summary)
+    cost_audit.update({
+        "artificialSlippageApplied": False,
+        "matchingMode": "l1_observed",
+        "totalFunding": 0.0,
+        "totalLiquidationFees": 0.0,
+    })
+    report = {
+        "reportId": report_id,
+        "reportVersion": REPORT_VERSION,
+        "generatedAt": generated_at,
+        "source": {
+            "mode": "l1-observed-replay",
+            "symbol": dataset["symbol"],
+            "interval": interval,
+            "timeRange": {
+                "start": first_time,
+                "end": last_time,
+                "label": f"{iso_date(first_time)} to {iso_date(last_time)}",
+            },
+            "dataFiles": [dataset["path"]],
+            "notes": [
+                "Taker fills consume shared observed BBO quantity.",
+                "Maker fills require opposite-side trades and conservative queue-ahead.",
+                "L1 does not reveal deeper levels, hidden liquidity, or exact exchange queue position.",
+                "Funding, liquidation, and cross margin are not modelled in this replay mode.",
+            ],
+        },
+        "strategy": {
+            "id": strategy["id"],
+            "name": strategy["name"],
+            "description": strategy["description"],
+            "parameterSetId": strategy["parameterSetId"],
+            "parameterLabel": strategy["parameterLabel"],
+            "parameters": strategy["parameters"],
+            "market": "futures",
+        },
+        "summary": {
+            **summary,
+            "timeRange": {
+                "start": first_time,
+                "end": last_time,
+                "label": f"{iso_date(first_time)} to {iso_date(last_time)}",
+            },
+        },
+        "series": {
+            "price": price_series,
+            "equity": equity_series,
+            "equityComparison": build_equity_comparison_series(
+                price_series=price_series,
+                equity_series=equity_series,
+                trades=enriched_trades,
+                initial_capital=initial_capital,
+            ),
+            "drawdown": drawdown_series,
+            "exposure": exposure_series,
+            "indicators": {},
+            "monthlyReturns": build_monthly_return_series(equity_series),
+            "pnlDistribution": [
+                {
+                    "tradeId": trade["tradeId"],
+                    "pnl": trade["pnl"],
+                    "returnPct": trade["returnPct"],
+                    "exitReason": trade["exitReason"],
+                }
+                for trade in enriched_trades
+            ],
+            "markers": hft_markers_from_fills(runtime.fills),
+        },
+        "trades": enriched_trades,
+        "orders": runtime.orders,
+        "engineOrders": runtime.orders,
+        "orderLifecycle": runtime.order_events,
+        "orderFills": runtime.fills,
+        "positions": runtime.positions,
+        "costAudit": cost_audit,
+        "liquidityAudit": {
+            "matchingMode": "l1_observed",
+            "matchSliceCount": len(runtime.orders),
+            "fillCount": len(runtime.fills),
+            "gapCount": len(validation["gaps"]),
+            "modelFlags": sorted({
+                flag
+                for order in runtime.orders
+                for flag in order.get("modelFlags", [])
+            }),
+        },
+        "configSnapshot": snapshot,
+        "logs": build_report_logs(
+            report_id=report_id,
+            generated_at=generated_at,
+            source_mode="l1-observed-replay",
+            symbol=dataset["symbol"],
+            interval=interval,
+            summary=summary,
+            snapshot=snapshot,
+        ),
+        "meta": {
+            "mock": False,
+            "engine": "l1-observed-liquidity-engine",
+            "engineFeatures": [
+                "event-time-latency",
+                "shared-visible-bbo-capacity",
+                "trade-driven-maker-fills",
+                "conservative-queue-ahead",
+                "integer-tick-lot-matching",
+                "one-way-and-hedge-position-modes",
+            ],
+            "downloadedFrom": "local-l1-parquet",
+            "tags": [dataset["symbol"], interval, strategy["id"], "l1-observed"],
+        },
+    }
+    return json_safe(report)
+
+
+def _normalize_l1_trades(
+    trades: list[dict[str, Any]],
+    *,
+    initial_capital: float,
+) -> list[dict[str, Any]]:
+    result: list[dict[str, Any]] = []
+    capital = float(initial_capital)
+    for row in trades:
+        trade = dict(row)
+        entry_time = int(trade.get("entryTime") or 0)
+        exit_time = int(trade.get("exitTime") or entry_time)
+        quantity = float(trade.get("quantity") or 0.0)
+        entry_price = float(trade.get("entryPrice") or 0.0)
+        pnl = float(trade.get("pnl") or 0.0)
+        capital += pnl
+        trade.setdefault("holdingMinutes", max(0.0, (exit_time - entry_time) / 60.0))
+        trade.setdefault(
+            "returnPct",
+            0.0 if entry_price * quantity <= 0 else pnl / (entry_price * quantity),
+        )
+        trade.setdefault("slippage", 0.0)
+        trade.setdefault("netCapitalAfterTrade", round(capital, 6))
+        result.append(trade)
+    return result
+
+
+def _l1_price_series(events: list[Any], precision: Any) -> list[dict[str, Any]]:
+    from .engine.runtime.liquidity import BarClose, BboUpdate, MarkPriceUpdate, TradeTick
+
+    bars = [
+        {
+            "time": int(event.exchange_ts_ns // 1_000_000_000),
+            "symbol": event.symbol,
+            "interval": event.interval,
+            "open": float(precision.ticks_to_decimal(event.open_ticks)),
+            "high": float(precision.ticks_to_decimal(event.high_ticks)),
+            "low": float(precision.ticks_to_decimal(event.low_ticks)),
+            "close": float(precision.ticks_to_decimal(event.close_ticks)),
+            "volume": float(precision.lots_to_decimal(event.volume_lots)),
+        }
+        for event in events
+        if isinstance(event, BarClose)
+    ]
+    if bars:
+        return last_point_per_time(bars)
+    buckets: dict[int, dict[str, Any]] = {}
+    for event in events:
+        price: float | None = None
+        volume = 0.0
+        if isinstance(event, TradeTick):
+            price = float(precision.ticks_to_decimal(event.price_ticks))
+            volume = float(precision.lots_to_decimal(event.quantity_lots))
+        elif isinstance(event, BboUpdate):
+            bid = precision.ticks_to_decimal(event.bid_price_ticks)
+            ask = precision.ticks_to_decimal(event.ask_price_ticks)
+            price = float((bid + ask) / 2)
+        elif isinstance(event, MarkPriceUpdate):
+            price = float(precision.ticks_to_decimal(event.price_ticks))
+        if price is None:
+            continue
+        timestamp = int(event.local_receive_ts_ns // 1_000_000_000)
+        bucket = buckets.setdefault(timestamp, {
+            "time": timestamp,
+            "symbol": event.symbol,
+            "interval": "1s",
+            "open": price,
+            "high": price,
+            "low": price,
+            "close": price,
+            "volume": 0.0,
+        })
+        bucket["high"] = max(bucket["high"], price)
+        bucket["low"] = min(bucket["low"], price)
+        bucket["close"] = price
+        bucket["volume"] += volume
+    return [buckets[timestamp] for timestamp in sorted(buckets)]
 
 
 def build_analysis_report(
@@ -1892,15 +2353,13 @@ def simulate_strategy(
     initial_capital: float,
     on_progress: Callable[[int, int], None] | None = None,
 ) -> dict[str, Any]:
-    """Run the professional bar engine and adapt its result to the report shape.
+    """Run a strategy and adapt its result to the report shape.
 
-    This is a thin adapter over ``backtest.engine``: it maps a strategy preset
-    to an engine strategy + config, runs the causal (next-open-fill, intrabar
-    stop) loop, and returns both the legacy keys the report builder expects and
-    new keys (exposure, indicators, orders, metrics, precision loss).
+    Runtime and script interfaces use the standard runtime. Existing declarative
+    presets still route through frozen compatibility runners until migrated.
     """
-    from .engine import EngineConfig, run_backtest
     from .engine.broker import CostModel, ExchangeRules
+    from .engine.runner import EngineConfig, run_backtest
     from .engine.strategy import create_strategy
 
     interface = strategy.get("interface") or strategy.get("parameters", {}).get("interface")

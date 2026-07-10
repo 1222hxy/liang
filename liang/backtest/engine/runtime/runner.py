@@ -2,7 +2,7 @@
 
 A **sibling** of the declarative futures runner (``engine/futures/runner.py``):
 same causal contract (decide on t's close → execute at t+1's open), same reuse of
-``Broker`` / ``FuturesAccount`` / ``metrics`` / ``_finalize`` — so the report
+``Broker`` / ``FuturesAccount`` / shared result finalization — so the report
 metrics are computed identically. The difference is *how the strategy speaks*:
 instead of returning a ``TargetPosition``, it calls ``ctx.orders.place(...)`` and
 the ``BacktestOrderGateway`` matches those orders through a real lifecycle state
@@ -15,8 +15,12 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 from ..broker import Broker
+from ..futures.common import (
+    FuturesEngineConfig,
+    FuturesEngineResult,
+    finalize_futures_result,
+)
 from ..futures.position import FuturesAccount
-from ..futures.runner import FuturesEngineConfig, FuturesEngineResult, _finalize
 from .context import OrdersFacade, RuntimeContext
 from .latency import BarLatencyEngine
 from .matching import BarMatcher
@@ -54,7 +58,10 @@ def run_runtime_backtest(bars: list[dict[str, Any]], strategy: Any, config: Futu
         max_position_fraction=config.max_position_fraction,
         max_total_exposure=config.max_total_exposure,
     )
-    matcher = BarMatcher(max_participation=config.max_participation)
+    matcher = BarMatcher(
+        max_participation=config.max_participation,
+        market_fill_policy=config.market_fill_policy,
+    )
     latency = BarLatencyEngine(latency_bars=config.fill_latency_bars)
     risk = BacktestRiskEngine(
         max_leverage=config.risk_max_leverage,
@@ -125,8 +132,10 @@ def run_runtime_backtest(bars: list[dict[str, Any]], strategy: Any, config: Futu
             on_progress(index + 1, total)
 
     indicator_accum = _build_indicator_series(strategy, bars)
-    result = _finalize(account, config, equity_series, drawdown_series, exposure_series,
-                       leverage_series, gateway.markers, gateway.order_records, indicator_accum)
+    result = finalize_futures_result(
+        account, config, equity_series, drawdown_series, exposure_series,
+        leverage_series, gateway.markers, gateway.order_records, indicator_accum,
+    )
     return RuntimeEngineResult(
         result=result,
         order_events=[event.to_dict() for event in gateway.events],

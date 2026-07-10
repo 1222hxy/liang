@@ -1,0 +1,128 @@
+"""Shared futures account configuration and report finalization.
+
+This module is infrastructure shared by the standard strategy runtime and the
+frozen declarative futures runner. It deliberately contains no strategy loop or
+matching policy, so the runtime never needs to import a legacy runner.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any
+
+from ..broker import CostModel, ExchangeRules
+from ..metrics import (
+    average_exposure,
+    bars_per_year,
+    calmar_ratio,
+    max_drawdown,
+    per_bar_returns,
+    sharpe_ratio,
+    sortino_ratio,
+    trade_stats,
+    turnover,
+)
+
+
+@dataclass
+class FuturesEngineConfig:
+    initial_capital: float = 10_000.0
+    interval_seconds: float = 3600.0
+    rules: ExchangeRules = field(default_factory=ExchangeRules)
+    cost: CostModel = field(default_factory=CostModel)
+    leverage: float = 1.0
+    margin_mode: str = "isolated"
+    max_position_fraction: float = 1.0
+    max_total_exposure: float = 1.0
+    max_hold_bars: int | None = None
+    fill_latency_bars: int = 0
+    max_participation: float = 1.0
+    market_fill_policy: str = "bar_participation"
+    risk_max_leverage: float = 125.0
+    risk_max_open_orders: int | None = None
+    risk_max_order_notional: float | None = None
+
+
+@dataclass
+class FuturesEngineResult:
+    final_capital: float
+    equity_series: list[dict[str, Any]]
+    drawdown_series: list[dict[str, Any]]
+    exposure_series: list[dict[str, Any]]
+    leverage_series: list[dict[str, Any]]
+    markers: list[dict[str, Any]]
+    trades: list[dict[str, Any]]
+    orders: list[dict[str, Any]]
+    indicator_series: dict[str, list[dict[str, Any]]]
+    total_fees: float
+    total_slippage: float
+    total_precision_loss: float
+    metrics: dict[str, Any]
+    futures: dict[str, Any]
+
+
+def finalize_futures_result(
+    account: Any,
+    config: FuturesEngineConfig,
+    equity_series: list[dict[str, Any]],
+    drawdown_series: list[dict[str, Any]],
+    exposure_series: list[dict[str, Any]],
+    leverage_series: list[dict[str, Any]],
+    markers: list[dict[str, Any]],
+    orders: list[dict[str, Any]],
+    indicator_accum: dict[str, list[dict[str, Any]]],
+) -> FuturesEngineResult:
+    """Build the normalized futures result without owning an execution loop."""
+    initial = config.initial_capital
+    final = equity_series[-1]["value"] if equity_series else initial
+    returns = per_bar_returns(equity_series)
+    ppy = bars_per_year(config.interval_seconds)
+    max_dd, max_dd_amount, dd_duration = max_drawdown(equity_series)
+    period_days = max(
+        (equity_series[-1]["time"] - equity_series[0]["time"]) / 86400,
+        1 / 24,
+    ) if len(equity_series) >= 2 else 1 / 24
+    total_return = (final / initial - 1) if initial else 0.0
+    stats = trade_stats(account.trades)
+
+    metrics = {
+        "sharpeRatio": round(sharpe_ratio(returns, ppy), 6),
+        "sortinoRatio": round(sortino_ratio(returns, ppy), 6),
+        "calmarRatio": round(calmar_ratio(total_return, period_days, max_dd), 6),
+        "maxDrawdown": round(max_dd, 6),
+        "maxDrawdownAmount": round(max_dd_amount, 6),
+        "maxDrawdownDurationBars": dd_duration,
+        "exposure": average_exposure(exposure_series),
+        "turnover": turnover(account.trades, initial),
+        "totalReturn": round(total_return, 6),
+        **stats,
+    }
+    futures = {
+        "market": "futures",
+        "leverage": round(config.leverage, 4),
+        "marginMode": config.margin_mode,
+        "longTrades": sum(1 for trade in account.trades if trade["direction"] == "LONG"),
+        "shortTrades": sum(1 for trade in account.trades if trade["direction"] == "SHORT"),
+        "totalFunding": round(account.total_funding, 8),
+        "liquidationCount": account.liquidation_count,
+        "maxLeverageUsed": round(account.max_leverage_used, 6),
+    }
+    return FuturesEngineResult(
+        final_capital=round(final, 6),
+        equity_series=equity_series,
+        drawdown_series=drawdown_series,
+        exposure_series=exposure_series,
+        leverage_series=leverage_series,
+        markers=markers,
+        trades=account.trades,
+        orders=orders,
+        indicator_series={name: points for name, points in indicator_accum.items()},
+        total_fees=round(account.total_fees, 6),
+        total_slippage=round(account.total_slippage, 6),
+        total_precision_loss=round(account.total_precision_loss, 6),
+        metrics=metrics,
+        futures=futures,
+    )
+
+
+__all__ = ["FuturesEngineConfig", "FuturesEngineResult", "finalize_futures_result"]

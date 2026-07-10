@@ -14,5 +14,6 @@ data/
 reports/
 frontend/node_modules/
 frontend/dist/
+bin/*.exe
 cmd/workbench-manager/frontend/node_modules/
 cmd/workbench-manager/frontend/dist/

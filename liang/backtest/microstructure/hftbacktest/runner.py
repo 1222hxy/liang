@@ -1,7 +1,9 @@
+"""HftBacktest-specific replay loops for microstructure research only."""
+
 from pathlib import Path
 from typing import Any
 
-from .hft_data import require_hftbacktest
+from .data import require_hftbacktest
 
 MAX_EQUITY_CURVE_POINTS = 200
 

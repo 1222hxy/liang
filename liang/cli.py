@@ -263,72 +263,6 @@ def cmd_backtest_fetch_spot_data(args: argparse.Namespace) -> None:
     print_json({"downloaded": paths})
 
 
-def cmd_backtest_collect_spot_feed(args: argparse.Namespace) -> None:
-    from .backtest.binance_data import collect_spot_feed_sync
-
-    path = collect_spot_feed_sync(
-        symbol=args.symbol,
-        duration_seconds=args.duration_seconds,
-        output_path=Path(args.output),
-        depth_limit=args.depth_limit,
-        depth_speed_ms=args.depth_speed_ms,
-    )
-    print_json({"rawFeed": str(path)})
-
-
-def cmd_backtest_prepare_hft_data(args: argparse.Namespace) -> None:
-    from .backtest.hft_data import convert_binance_jsonl_to_hft_npz
-
-    counts = convert_binance_jsonl_to_hft_npz(Path(args.input), Path(args.output))
-    print_json({"output": args.output, "counts": counts})
-
-
-def cmd_backtest_run(args: argparse.Namespace) -> None:
-    from .backtest.hft_runner import run_bbo_probe
-
-    result = run_bbo_probe(
-        data_path=Path(args.data),
-        output_path=Path(args.output),
-        tick_size=args.tick_size,
-        lot_size=args.lot_size,
-        maker_fee=args.maker_fee,
-        taker_fee=args.taker_fee,
-        interval_ns=args.interval_ns,
-        max_records=args.max_records,
-    )
-    print_json(result)
-
-
-def cmd_backtest_run_tiny_maker(args: argparse.Namespace) -> None:
-    from .backtest.hft_runner import run_tiny_maker_strategy
-
-    result = run_tiny_maker_strategy(
-        data_path=Path(args.data),
-        output_path=Path(args.output),
-        tick_size=args.tick_size,
-        lot_size=args.lot_size,
-        maker_fee=args.maker_fee,
-        taker_fee=args.taker_fee,
-        order_qty=args.order_qty,
-        interval_ns=args.interval_ns,
-        max_steps=args.max_steps,
-    )
-    print_json(result)
-
-
-def cmd_backtest_report(args: argparse.Namespace) -> None:
-    from .backtest.hft_data import summarize_hft_npz
-    from .backtest.hft_runner import report_bbo_probe, summarize_tiny_maker_output
-
-    path = Path(args.input)
-    if args.kind == "hft-data":
-        print_json(summarize_hft_npz(path))
-    elif args.kind == "strategy":
-        print_json(summarize_tiny_maker_output(path))
-    else:
-        print_json(report_bbo_probe(path))
-
-
 def cmd_backtest_generate_analysis_sample(args: argparse.Namespace) -> None:
     from .backtest.analysis import generate_analysis_bundle
 
@@ -357,6 +291,121 @@ def cmd_backtest_prepare_analysis_data(args: argparse.Namespace) -> None:
         data_root=Path(args.data_dir),
     )
     print_json(result)
+
+
+def cmd_l1_collect(args: argparse.Namespace) -> None:
+    from .marketdata.l1.daemon import main as collector_main
+
+    collector_args = [
+        "--host", args.host,
+        "--port", str(args.port),
+        "--output-root", args.data_dir,
+        "--symbols", ",".join(args.symbols),
+        "--interval", args.interval,
+    ]
+    if args.proxy_url:
+        collector_args.extend(["--proxy-url", args.proxy_url])
+    collector_main(collector_args)
+
+
+def cmd_l1_status(args: argparse.Namespace) -> None:
+    import httpx
+
+    try:
+        with httpx.Client(base_url=args.collector_url, timeout=5.0, proxy=None) as client:
+            response = client.get("/status")
+            response.raise_for_status()
+            print_json(response.json())
+    except httpx.HTTPError as exc:
+        raise RuntimeError(f"L1 collector request failed: {exc}") from exc
+
+
+def cmd_l1_watchlist(args: argparse.Namespace) -> None:
+    import httpx
+
+    symbols = [str(symbol).strip().upper() for symbol in args.symbols]
+    try:
+        with httpx.Client(base_url=args.collector_url, timeout=5.0, proxy=None) as client:
+            response = client.put("/watchlist", json={"symbols": symbols})
+            response.raise_for_status()
+            print_json(response.json())
+    except httpx.HTTPError as exc:
+        raise RuntimeError(f"L1 collector request failed: {exc}") from exc
+
+
+def cmd_l1_inventory(args: argparse.Namespace) -> None:
+    from .marketdata.l1 import inventory_l1_datasets
+
+    print_json({"datasets": inventory_l1_datasets(Path(args.data_dir))})
+
+
+def cmd_l1_validate(args: argparse.Namespace) -> None:
+    from .marketdata.l1 import validate_l1_dataset
+
+    print_json(validate_l1_dataset(
+        Path(args.data_dir),
+        symbol=args.symbol.upper(),
+        start_ns=_cli_timestamp_ns(args.start, end=False),
+        end_ns=_cli_timestamp_ns(args.end, end=True),
+    ))
+
+
+def cmd_l1_compact(args: argparse.Namespace) -> None:
+    from .marketdata.l1 import compact_closed_partitions
+
+    paths = compact_closed_partitions(Path(args.data_dir), limit=args.limit)
+    print_json({"compacted": [path.as_posix() for path in paths], "count": len(paths)})
+
+
+def cmd_l1_replay(args: argparse.Namespace) -> None:
+    from .backtest.analysis import generate_l1_analysis_bundle
+    from .marketdata.l1 import inventory_l1_datasets
+
+    data_root = Path(args.data_dir)
+    datasets = inventory_l1_datasets(data_root)
+    dataset = next((item for item in datasets if item["symbol"] == args.symbol.upper()), None)
+    if dataset is None:
+        raise ValueError(f"No L1 dataset found for {args.symbol.upper()}")
+    result = generate_l1_analysis_bundle(
+        dataset_path=Path(dataset["path"]),
+        symbol=args.symbol.upper(),
+        strategy_snapshot={
+            "strategyId": args.strategy,
+            "strategyName": args.strategy,
+            "params": {},
+        },
+        initial_capital=args.initial_capital,
+        reports_root=Path(args.reports_dir),
+        start_ns=_cli_timestamp_ns(args.start, end=False) or dataset.get("startNs"),
+        end_ns=_cli_timestamp_ns(args.end, end=True) or dataset.get("endNs"),
+        execution_snapshot={
+            "matchingMode": "l1_observed",
+            "submitLatencyMs": args.submit_latency_ms,
+            "cancelLatencyMs": args.cancel_latency_ms,
+            "visibleQueueMultiplier": args.visible_queue_multiplier,
+            "positionMode": args.position_mode,
+        },
+        allow_incomplete_data=args.allow_incomplete_data,
+    )
+    print_json(result)
+
+
+def _cli_timestamp_ns(value: str | None, *, end: bool) -> int | None:
+    if not value:
+        return None
+    from datetime import datetime, timedelta, timezone
+
+    text = value.strip()
+    if len(text) == 10:
+        parsed = datetime.strptime(text, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        if end:
+            parsed += timedelta(days=1)
+            return int(parsed.timestamp() * 1_000_000_000) - 1
+        return int(parsed.timestamp() * 1_000_000_000)
+    parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return int(parsed.timestamp() * 1_000_000_000)
 
 
 def add_order_args(parser: argparse.ArgumentParser) -> None:
@@ -432,9 +481,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     set_handler(place_order, cmd_place_order)
 
-    backtest = subparsers.add_parser(
-        "backtest", help="Prepare and run Binance Spot HftBacktest workflows"
-    )
+    backtest = subparsers.add_parser("backtest", help="Run backtests and prepare market data")
     backtest_subparsers = backtest.add_subparsers(dest="backtest_command", required=True)
 
     fetch_data = backtest_subparsers.add_parser(
@@ -450,62 +497,6 @@ def build_parser() -> argparse.ArgumentParser:
     fetch_data.add_argument("--extract", action="store_true")
     fetch_data.add_argument("--exchange-info", action="store_true")
     set_handler(fetch_data, cmd_backtest_fetch_spot_data)
-
-    collect_feed = backtest_subparsers.add_parser(
-        "collect-spot-feed",
-        help="Collect current Binance Spot depth/trade JSONL for HftBacktest replay",
-    )
-    collect_feed.add_argument("--symbol", default="BTCUSDT")
-    collect_feed.add_argument("--duration-seconds", type=int, required=True)
-    collect_feed.add_argument("--output", required=True)
-    collect_feed.add_argument("--depth-limit", type=int, default=1000)
-    collect_feed.add_argument("--depth-speed-ms", type=int, choices=[100, 1000], default=100)
-    set_handler(collect_feed, cmd_backtest_collect_spot_feed)
-
-    prepare_hft = backtest_subparsers.add_parser(
-        "prepare-hft-data",
-        help="Convert collected Binance Spot JSONL depth/trade feed to HftBacktest npz",
-    )
-    prepare_hft.add_argument("--input", required=True)
-    prepare_hft.add_argument("--output", required=True)
-    set_handler(prepare_hft, cmd_backtest_prepare_hft_data)
-
-    run_backtest = backtest_subparsers.add_parser(
-        "run",
-        help="Run an HftBacktest best-bid/ask replay probe",
-    )
-    run_backtest.add_argument("--data", required=True)
-    run_backtest.add_argument("--output", required=True)
-    run_backtest.add_argument("--tick-size", type=float, default=0.01)
-    run_backtest.add_argument("--lot-size", type=float, default=0.00001)
-    run_backtest.add_argument("--maker-fee", type=float, default=0.001)
-    run_backtest.add_argument("--taker-fee", type=float, default=0.001)
-    run_backtest.add_argument("--interval-ns", type=int, default=1_000_000_000)
-    run_backtest.add_argument("--max-records", type=int, default=1000)
-    set_handler(run_backtest, cmd_backtest_run)
-
-    tiny_maker = backtest_subparsers.add_parser(
-        "run-tiny-maker",
-        help="Run a tiny post-only maker strategy on HftBacktest data",
-    )
-    tiny_maker.add_argument("--data", required=True)
-    tiny_maker.add_argument("--output", required=True)
-    tiny_maker.add_argument("--tick-size", type=float, default=0.01)
-    tiny_maker.add_argument("--lot-size", type=float, default=0.00001)
-    tiny_maker.add_argument("--maker-fee", type=float, default=0.001)
-    tiny_maker.add_argument("--taker-fee", type=float, default=0.001)
-    tiny_maker.add_argument("--order-qty", type=float, default=0.0001)
-    tiny_maker.add_argument("--interval-ns", type=int, default=1_000_000_000)
-    tiny_maker.add_argument("--max-steps", type=int, default=1000)
-    set_handler(tiny_maker, cmd_backtest_run_tiny_maker)
-
-    report = backtest_subparsers.add_parser(
-        "report",
-        help="Summarize prepared HftBacktest data or BBO probe output",
-    )
-    report.add_argument("--input", required=True)
-    report.add_argument("--kind", choices=["hft-data", "bbo", "strategy"], default="bbo")
-    set_handler(report, cmd_backtest_report)
 
     analysis_data = backtest_subparsers.add_parser(
         "analysis-data",
@@ -532,6 +523,59 @@ def build_parser() -> argparse.ArgumentParser:
     analysis_sample.add_argument("--mock-only", action="store_true")
     analysis_sample.add_argument("--strategies", nargs="*", default=[])
     set_handler(analysis_sample, cmd_backtest_generate_analysis_sample)
+
+    l1 = subparsers.add_parser("l1", help="Collect, validate, and replay observed L1 market data")
+    l1_subparsers = l1.add_subparsers(dest="l1_command", required=True)
+
+    l1_collect = l1_subparsers.add_parser("collect", help="Run the loopback L1 collector daemon")
+    l1_collect.add_argument("--host", default="127.0.0.1")
+    l1_collect.add_argument("--port", type=int, default=8010)
+    l1_collect.add_argument("--data-dir", default="data/l1")
+    l1_collect.add_argument("--symbols", nargs="+", default=["BTCUSDT"])
+    l1_collect.add_argument("--interval", default="1m")
+    l1_collect.add_argument("--proxy-url", default=os.getenv("LIANG_MARKETDATA_PROXY"))
+    set_handler(l1_collect, cmd_l1_collect)
+
+    for command_name, handler, help_text in (
+        ("status", cmd_l1_status, "Read collector daemon status"),
+        ("watchlist", cmd_l1_watchlist, "Replace the collector watchlist"),
+    ):
+        command = l1_subparsers.add_parser(command_name, help=help_text)
+        command.add_argument("--collector-url", default="http://127.0.0.1:8010")
+        if command_name == "watchlist":
+            command.add_argument("symbols", nargs="+")
+        set_handler(command, handler)
+
+    l1_inventory = l1_subparsers.add_parser("inventory", help="List local L1 Parquet datasets")
+    l1_inventory.add_argument("--data-dir", default="data/l1")
+    set_handler(l1_inventory, cmd_l1_inventory)
+
+    l1_validate = l1_subparsers.add_parser("validate", help="Validate checksums and collection gaps")
+    l1_validate.add_argument("--data-dir", default="data/l1")
+    l1_validate.add_argument("--symbol", default="BTCUSDT")
+    l1_validate.add_argument("--start", help="UTC date or ISO timestamp")
+    l1_validate.add_argument("--end", help="UTC date or ISO timestamp")
+    set_handler(l1_validate, cmd_l1_validate)
+
+    l1_compact = l1_subparsers.add_parser("compact", help="Compact closed-hour Parquet parts")
+    l1_compact.add_argument("--data-dir", default="data/l1")
+    l1_compact.add_argument("--limit", type=int, default=24)
+    set_handler(l1_compact, cmd_l1_compact)
+
+    l1_replay = l1_subparsers.add_parser("replay", help="Run an observed-L1 backtest")
+    l1_replay.add_argument("--data-dir", default="data/l1")
+    l1_replay.add_argument("--reports-dir", default="reports/backtests")
+    l1_replay.add_argument("--symbol", default="BTCUSDT")
+    l1_replay.add_argument("--strategy", default="runtime-ema-cross")
+    l1_replay.add_argument("--initial-capital", type=float, default=10_000.0)
+    l1_replay.add_argument("--start", help="UTC date or ISO timestamp")
+    l1_replay.add_argument("--end", help="UTC date or ISO timestamp")
+    l1_replay.add_argument("--submit-latency-ms", type=float, default=0.0)
+    l1_replay.add_argument("--cancel-latency-ms", type=float, default=0.0)
+    l1_replay.add_argument("--visible-queue-multiplier", type=float, default=1.0)
+    l1_replay.add_argument("--position-mode", choices=["one_way", "hedge"], default="one_way")
+    l1_replay.add_argument("--allow-incomplete-data", action="store_true")
+    set_handler(l1_replay, cmd_l1_replay)
 
     return parser
 

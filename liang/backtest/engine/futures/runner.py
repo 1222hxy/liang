@@ -1,6 +1,10 @@
-"""Bar-level futures backtest loop (signed positions, leverage, isolated margin).
+"""Frozen compatibility futures runner.
 
-Same causality contract as the spot engine (``engine/runner.py``): a decision is
+No new strategy, matching, order, or risk capability belongs here. New work
+must use ``engine.runtime``. This runner remains as a regression baseline while
+existing declarative strategies migrate to the standard runtime.
+
+It keeps the same causality contract as the spot compatibility runner: a decision is
 made on bar *t*'s close and executed on bar *t+1*'s open; protective stops are
 evaluated against intrabar high/low. Positions are **signed** (long/short) and
 declared via ``TargetPosition`` — the engine reconciles the current position to
@@ -11,61 +15,16 @@ reserved). Reuses ``broker`` (fees/slippage/quantization) and ``metrics``.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 from typing import Any, Callable
 
-from ..broker import Broker, CostModel, ExchangeRules, Side
-from ..metrics import (
-    average_exposure,
-    bars_per_year,
-    calmar_ratio,
-    max_drawdown,
-    per_bar_returns,
-    sharpe_ratio,
-    sortino_ratio,
-    trade_stats,
-    turnover,
-)
+from ..broker import Broker, Side
 from ..strategy import Strategy, StrategyContext, TargetPosition
+from .common import FuturesEngineConfig, FuturesEngineResult, finalize_futures_result
 from .position import FuturesAccount
 
 _EPS = 1e-9
 
-
-@dataclass
-class FuturesEngineConfig:
-    initial_capital: float = 10_000.0
-    interval_seconds: float = 3600.0
-    rules: ExchangeRules = field(default_factory=ExchangeRules)
-    cost: CostModel = field(default_factory=CostModel)
-    leverage: float = 1.0
-    margin_mode: str = "isolated"
-    max_position_fraction: float = 1.0
-    max_total_exposure: float = 1.0
-    max_hold_bars: int | None = None
-    fill_latency_bars: int = 0              # bar-counted execution delay (runtime engine)
-    max_participation: float = 1.0          # per-bar fill cap as fraction of bar volume
-    risk_max_leverage: float = 125.0
-    risk_max_open_orders: int | None = None
-    risk_max_order_notional: float | None = None
-
-
-@dataclass
-class FuturesEngineResult:
-    final_capital: float
-    equity_series: list[dict[str, Any]]
-    drawdown_series: list[dict[str, Any]]
-    exposure_series: list[dict[str, Any]]
-    leverage_series: list[dict[str, Any]]
-    markers: list[dict[str, Any]]
-    trades: list[dict[str, Any]]
-    orders: list[dict[str, Any]]
-    indicator_series: dict[str, list[dict[str, Any]]]
-    total_fees: float
-    total_slippage: float
-    total_precision_loss: float
-    metrics: dict[str, Any]
-    futures: dict[str, Any]
+LEGACY_RUNNER_FROZEN = True
 
 
 def run_futures_backtest(bars: list[dict[str, Any]], strategy: Strategy,
@@ -157,8 +116,10 @@ def run_futures_backtest(bars: list[dict[str, Any]], strategy: Strategy,
         if on_progress is not None and (index % progress_step == 0 or index == total - 1):
             on_progress(index + 1, total)
 
-    return _finalize(account, config, equity_series, drawdown_series, exposure_series,
-                     leverage_series, markers, orders, indicator_accum)
+    return finalize_futures_result(
+        account, config, equity_series, drawdown_series, exposure_series,
+        leverage_series, markers, orders, indicator_accum,
+    )
 
 
 def _reconcile(target: TargetPosition, account: FuturesAccount, broker: Broker,
@@ -294,61 +255,3 @@ def _record_order(orders: list[dict[str, Any]], bar: dict[str, Any], side: Side,
             "isMaker": fill.is_maker,
         })
     orders.append(entry)
-
-
-def _finalize(account, config, equity_series, drawdown_series, exposure_series,
-              leverage_series, markers, orders, indicator_accum) -> FuturesEngineResult:
-    initial = config.initial_capital
-    final = equity_series[-1]["value"] if equity_series else initial
-    returns = per_bar_returns(equity_series)
-    ppy = bars_per_year(config.interval_seconds)
-    max_dd, max_dd_amount, dd_duration = max_drawdown(equity_series)
-    period_days = max(
-        (equity_series[-1]["time"] - equity_series[0]["time"]) / 86400, 1 / 24
-    ) if len(equity_series) >= 2 else 1 / 24
-    total_return = (final / initial - 1) if initial else 0.0
-    stats = trade_stats(account.trades)
-
-    long_trades = sum(1 for t in account.trades if t["direction"] == "LONG")
-    short_trades = sum(1 for t in account.trades if t["direction"] == "SHORT")
-
-    metrics = {
-        "sharpeRatio": round(sharpe_ratio(returns, ppy), 6),
-        "sortinoRatio": round(sortino_ratio(returns, ppy), 6),
-        "calmarRatio": round(calmar_ratio(total_return, period_days, max_dd), 6),
-        "maxDrawdown": round(max_dd, 6),
-        "maxDrawdownAmount": round(max_dd_amount, 6),
-        "maxDrawdownDurationBars": dd_duration,
-        "exposure": average_exposure(exposure_series),
-        "turnover": turnover(account.trades, initial),
-        "totalReturn": round(total_return, 6),
-        **stats,
-    }
-
-    futures = {
-        "market": "futures",
-        "leverage": round(config.leverage, 4),
-        "marginMode": config.margin_mode,
-        "longTrades": long_trades,
-        "shortTrades": short_trades,
-        "totalFunding": round(account.total_funding, 8),
-        "liquidationCount": account.liquidation_count,
-        "maxLeverageUsed": round(account.max_leverage_used, 6),
-    }
-
-    return FuturesEngineResult(
-        final_capital=round(final, 6),
-        equity_series=equity_series,
-        drawdown_series=drawdown_series,
-        exposure_series=exposure_series,
-        leverage_series=leverage_series,
-        markers=markers,
-        trades=account.trades,
-        orders=orders,
-        indicator_series={name: points for name, points in indicator_accum.items()},
-        total_fees=round(account.total_fees, 6),
-        total_slippage=round(account.total_slippage, 6),
-        total_precision_loss=round(account.total_precision_loss, 6),
-        metrics=metrics,
-        futures=futures,
-    )

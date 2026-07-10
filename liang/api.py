@@ -5,6 +5,8 @@ import re
 import time
 import uuid
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
+import os
 from pathlib import Path
 from typing import Any, Literal
 
@@ -267,6 +269,16 @@ class BacktestHftRunRequest(BaseModel):
 class BacktestCreateRequest(BaseModel):
     name: str = "专业回测任务"
     config_snapshot: dict[str, Any] = Field(default_factory=dict, alias="configSnapshot")
+
+
+class L1DatasetValidateRequest(BaseModel):
+    symbol: str = "BTCUSDT"
+    start_ns: int | None = Field(default=None, alias="startNs")
+    end_ns: int | None = Field(default=None, alias="endNs")
+
+
+class L1WatchlistRequest(BaseModel):
+    symbols: list[str] = Field(default_factory=list)
 
 
 def _spot_adapter():
@@ -1622,14 +1634,14 @@ def report(
     target = _resolve_report_or_data(path)
     try:
         if kind == "strategy":
-            from .backtest.hft_runner import summarize_tiny_maker_output
+            from .backtest.microstructure.hftbacktest.runner import summarize_tiny_maker_output
 
             return summarize_tiny_maker_output(target)
         if kind == "bbo":
-            from .backtest.hft_runner import report_bbo_probe
+            from .backtest.microstructure.hftbacktest.runner import report_bbo_probe
 
             return report_bbo_probe(target)
-        from .backtest.hft_data import summarize_hft_npz
+        from .backtest.microstructure.hftbacktest.data import summarize_hft_npz
 
         return summarize_hft_npz(target)
     except (OSError, RuntimeError, ValueError, KeyError) as exc:
@@ -1638,24 +1650,7 @@ def report(
 
 @app.post("/api/backtests/run-tiny-maker")
 def run_tiny_maker(request: TinyMakerRequest) -> dict[str, Any]:
-    data_path = _resolve_data_path(request.data)
-    output_path = _resolve_output_path(request.output)
-    try:
-        from .backtest.hft_runner import run_tiny_maker_strategy
-
-        return run_tiny_maker_strategy(
-            data_path=data_path,
-            output_path=output_path,
-            tick_size=request.tick_size,
-            lot_size=request.lot_size,
-            maker_fee=request.maker_fee,
-            taker_fee=request.taker_fee,
-            order_qty=request.order_qty,
-            interval_ns=request.interval_ns,
-            max_steps=request.max_steps,
-        )
-    except (OSError, RuntimeError, ValueError) as exc:
-        raise _http_error(exc)
+    raise HTTPException(status_code=410, detail="HftBacktest is archived and frozen")
 
 
 @app.post("/api/backtests")
@@ -1691,6 +1686,16 @@ async def create_backtest(request: BacktestCreateRequest) -> dict[str, Any]:
 @app.post("/api/backtests/validate")
 async def create_backtest_validation(request: BacktestCreateRequest) -> dict[str, Any]:
     _validate_backtest_request(request)
+    dataset = (request.config_snapshot or {}).get("dataset") or {}
+    execution = (request.config_snapshot or {}).get("execution") or {}
+    if (
+        dataset.get("dataSource") == "l1-parquet"
+        or execution.get("matchingMode") == "l1_observed"
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="The validation suite is bar-based; L1 observed replay does not support it yet.",
+        )
     _evict_stale_backtest_tasks()
     task_id = f"btv_{uuid.uuid4().hex[:12]}"
     task: dict[str, Any] = {
@@ -1903,9 +1908,50 @@ def analysis_datasets() -> dict[str, Any]:
     inventory = dataset_inventory(DATA_ROOT)
     client_inventory = _client_dataset_inventory(inventory)
     return {
-        "datasets": [*client_inventory["hftDatasets"], *client_inventory["csvKlines"], *client_inventory["binanceKlines"]],
+        "datasets": [
+            *client_inventory["csvKlines"],
+            *client_inventory["binanceKlines"],
+            *client_inventory["l1Datasets"],
+        ],
         "inventory": client_inventory,
     }
+
+
+@app.get("/api/market-data/l1/datasets")
+def l1_datasets() -> dict[str, Any]:
+    from .marketdata.l1 import inventory_l1_datasets
+
+    try:
+        items = inventory_l1_datasets(DATA_ROOT / "l1")
+        return {"datasets": _client_dataset_inventory({"l1Datasets": items})["l1Datasets"]}
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise _http_error(exc)
+
+
+@app.post("/api/market-data/l1/validate")
+def validate_l1_data(request: L1DatasetValidateRequest) -> dict[str, Any]:
+    from .marketdata.l1 import validate_l1_dataset
+
+    try:
+        return validate_l1_dataset(
+            DATA_ROOT / "l1",
+            symbol=_market_symbol(request.symbol),
+            start_ns=request.start_ns,
+            end_ns=request.end_ns,
+        )
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise _http_error(exc)
+
+
+@app.get("/api/market-data/l1/collector")
+async def l1_collector_status() -> dict[str, Any]:
+    return await _collector_request("GET", "/status")
+
+
+@app.put("/api/market-data/l1/collector/watchlist")
+async def update_l1_collector_watchlist(request: L1WatchlistRequest) -> dict[str, Any]:
+    symbols = [_market_symbol(symbol) for symbol in request.symbols]
+    return await _collector_request("PUT", "/watchlist", json_payload={"symbols": symbols})
 
 
 @app.post("/api/backtests/analysis/upload-csv")
@@ -1962,33 +2008,7 @@ def analysis_prepare_data(request: BacktestDataPrepareRequest) -> dict[str, Any]
 
 @app.post("/api/backtests/analysis/run-hft")
 def analysis_run_hft(request: BacktestHftRunRequest) -> dict[str, Any]:
-    from .backtest.analysis import generate_hft_backtest_analysis
-
-    data_path = _resolve_data_path(request.data)
-    symbol = _market_symbol(request.symbol)
-    raw_output_path = _resolve_reports_child_path(
-        REPORTS_ROOT / "hft-raw" / f"{symbol}-{request.strategy}-live.npz"
-    )
-    try:
-        result = generate_hft_backtest_analysis(
-            data_path=data_path,
-            reports_root=ANALYSIS_REPORTS_ROOT,
-            raw_output_path=raw_output_path,
-            symbol=symbol,
-            interval=request.interval,
-            strategy_id=request.strategy,
-            initial_capital=request.initial_capital,
-            tick_size=request.tick_size,
-            lot_size=request.lot_size,
-            maker_fee=request.maker_fee,
-            taker_fee=request.taker_fee,
-            order_qty=request.order_qty,
-            interval_ns=request.interval_ns,
-            max_steps=request.max_steps,
-        )
-    except (OSError, RuntimeError, ValueError, KeyError) as exc:
-        raise _http_error(exc)
-    return {"run": {**result, "path": _path_for_client(Path(result["path"]), ANALYSIS_REPORTS_ROOT)}}
+    raise HTTPException(status_code=410, detail="HftBacktest is archived and frozen")
 
 
 @app.get("/api/backtests/analysis/export")
@@ -2038,6 +2058,7 @@ async def run_backtest_task(*, task_id: str, request: BacktestCreateRequest) -> 
     snapshot = request.config_snapshot or {}
     strategy_snapshot = snapshot.get("strategy") or {}
     dataset_snapshot = snapshot.get("dataset") or {}
+    execution_snapshot = snapshot.get("execution") or {}
     capital_snapshot = snapshot.get("capital") or {}
     strategy_id = str(strategy_snapshot.get("strategyId") or "trend-follow")
     strategies = [strategy_id] if strategy_id not in {"all", ""} else None
@@ -2056,10 +2077,15 @@ async def run_backtest_task(*, task_id: str, request: BacktestCreateRequest) -> 
         }]
         strategies = None
     symbol = _market_symbol(str(dataset_snapshot.get("symbol") or "BTCUSDT"))
-    interval = _market_interval(str(dataset_snapshot.get("timeframe") or dataset_snapshot.get("interval") or "1h"))
+    raw_interval = str(dataset_snapshot.get("timeframe") or dataset_snapshot.get("interval") or "1h")
+    interval = "1m" if raw_interval == "tick" else _market_interval(raw_interval)
     start_date = _date_only(dataset_snapshot.get("startTime") or dataset_snapshot.get("dataStartTime") or "2026-06-20")
     end_date = _date_only(dataset_snapshot.get("endTime") or dataset_snapshot.get("dataEndTime") or "2026-06-27")
     data_source = str(dataset_snapshot.get("dataSource") or "mock")
+    is_l1_replay = (
+        data_source == "l1-parquet"
+        or execution_snapshot.get("matchingMode") == "l1_observed"
+    )
     initial_capital = float(capital_snapshot.get("initialBalance") or 10_000.0)
 
     def update_task(**fields: Any) -> None:
@@ -2091,20 +2117,51 @@ async def run_backtest_task(*, task_id: str, request: BacktestCreateRequest) -> 
         def on_progress(done: int, total: int) -> None:
             loop.call_soon_threadsafe(_emit_progress, done, total)
 
-        result = await asyncio.to_thread(
-            generate_analysis_bundle,
-            symbol=symbol,
-            interval=interval,
-            start_date=start_date,
-            end_date=end_date,
-            initial_capital=initial_capital,
-            reports_root=ANALYSIS_REPORTS_ROOT,
-            data_root=DATA_ROOT,
-            use_binance_data=data_source == "binance-download",
-            strategies=strategies,
-            custom_strategies=custom_strategies,
-            on_progress=on_progress,
-        )
+        if is_l1_replay:
+            from .backtest.analysis import generate_l1_analysis_bundle
+
+            data_path_value = str(
+                dataset_snapshot.get("dataPath")
+                or dataset_snapshot.get("datasetId")
+                or ""
+            )
+            if not data_path_value:
+                raise ValueError("L1 replay requires dataset.dataPath")
+            data_path = _resolve_data_path(data_path_value)
+            if dataset_snapshot.get("startNs") is not None and dataset_snapshot.get("endNs") is not None:
+                start_ns = int(dataset_snapshot["startNs"])
+                end_ns = int(dataset_snapshot["endNs"])
+            else:
+                start_ns, end_ns = _utc_date_range_ns(start_date, end_date)
+            result = await asyncio.to_thread(
+                generate_l1_analysis_bundle,
+                dataset_path=data_path,
+                symbol=symbol,
+                strategy_snapshot=strategy_snapshot,
+                initial_capital=initial_capital,
+                reports_root=ANALYSIS_REPORTS_ROOT,
+                start_ns=start_ns,
+                end_ns=end_ns,
+                execution_snapshot=execution_snapshot,
+                cost_snapshot=snapshot.get("cost") or {},
+                allow_incomplete_data=bool(dataset_snapshot.get("allowIncompleteData", False)),
+                on_progress=on_progress,
+            )
+        else:
+            result = await asyncio.to_thread(
+                generate_analysis_bundle,
+                symbol=symbol,
+                interval=interval,
+                start_date=start_date,
+                end_date=end_date,
+                initial_capital=initial_capital,
+                reports_root=ANALYSIS_REPORTS_ROOT,
+                data_root=DATA_ROOT,
+                use_binance_data=data_source == "binance-download",
+                strategies=strategies,
+                custom_strategies=custom_strategies,
+                on_progress=on_progress,
+            )
         created = result["created"]
         if not created:
             raise ValueError("Backtest did not create any report.")
@@ -2372,6 +2429,8 @@ def _validate_backtest_request(request: BacktestCreateRequest) -> None:
 
     snapshot = request.config_snapshot or {}
     strategy_snapshot = snapshot.get("strategy") or {}
+    dataset_snapshot = snapshot.get("dataset") or {}
+    execution_snapshot = snapshot.get("execution") or {}
     capital_snapshot = snapshot.get("capital") or {}
 
     # A script strategy is validated by the engine (compile/guard), not the
@@ -2384,6 +2443,31 @@ def _validate_backtest_request(request: BacktestCreateRequest) -> None:
         valid_ids = {preset["id"] for preset in STRATEGY_PRESETS}
         if strategy_id not in valid_ids:
             raise HTTPException(status_code=400, detail=f"Unknown strategyId: {strategy_id!r}")
+
+    is_l1 = (
+        dataset_snapshot.get("dataSource") == "l1-parquet"
+        or execution_snapshot.get("matchingMode") == "l1_observed"
+    )
+    if is_l1:
+        if not is_script:
+            preset = next(
+                (item for item in STRATEGY_PRESETS if item["id"] == strategy_id),
+                None,
+            )
+            interface = (preset or {}).get("interface") or (preset or {}).get("parameters", {}).get("interface")
+            if interface != "runtime":
+                raise HTTPException(
+                    status_code=400,
+                    detail="L1 observed replay requires a runtime or script strategy.",
+                )
+        data_path = str(
+            dataset_snapshot.get("dataPath")
+            or dataset_snapshot.get("datasetId")
+            or ""
+        )
+        if not data_path:
+            raise HTTPException(status_code=400, detail="L1 replay requires dataset.dataPath.")
+        _resolve_data_path(data_path)
 
     initial_balance = capital_snapshot.get("initialBalance")
     if initial_balance is not None:
@@ -2398,6 +2482,17 @@ def _validate_backtest_request(request: BacktestCreateRequest) -> None:
 def _date_only(value: Any) -> str:
     text = str(value or "")
     return text[:10]
+
+
+def _utc_date_range_ns(start_date: str, end_date: str) -> tuple[int, int]:
+    start = datetime.strptime(start_date[:10], "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    end = datetime.strptime(end_date[:10], "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    if end < start:
+        raise ValueError("end date must not be before start date")
+    return (
+        int(start.timestamp() * 1_000_000_000),
+        int((end + timedelta(days=1)).timestamp() * 1_000_000_000) - 1,
+    )
 
 
 def _iso_utc(timestamp: int) -> str:
@@ -2519,10 +2614,34 @@ def _client_dataset_inventory(inventory: dict[str, Any]) -> dict[str, Any]:
 
     return {
         "hftDatasets": convert(inventory.get("hftDatasets", [])),
+        "l1Datasets": convert(inventory.get("l1Datasets", [])),
         "rawFeeds": convert(inventory.get("rawFeeds", [])),
         "binanceKlines": convert(inventory.get("binanceKlines", [])),
         "csvKlines": convert(inventory.get("csvKlines", [])),
     }
+
+
+async def _collector_request(
+    method: str,
+    path: str,
+    *,
+    json_payload: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    base_url = os.getenv("LIANG_COLLECTOR_URL", "http://127.0.0.1:8010").rstrip("/")
+    if not re.fullmatch(r"https?://(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?", base_url):
+        raise HTTPException(status_code=500, detail="Collector URL must use a loopback host.")
+    try:
+        async with httpx.AsyncClient(base_url=base_url, timeout=5.0, proxy=None) as client:
+            response = await client.request(method, path, json=json_payload)
+            response.raise_for_status()
+            payload = response.json()
+    except httpx.RequestError as exc:
+        raise HTTPException(status_code=503, detail=f"L1 collector is unavailable: {exc}") from exc
+    except (httpx.HTTPStatusError, ValueError) as exc:
+        raise HTTPException(status_code=502, detail=f"L1 collector request failed: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=502, detail="L1 collector returned an invalid response.")
+    return payload
 
 
 def _guess_report_kind(path: Path) -> str:

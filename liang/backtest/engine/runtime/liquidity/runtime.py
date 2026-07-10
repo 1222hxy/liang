@@ -1,0 +1,720 @@
+"""Event-driven runtime for L1 observed-liquidity backtests."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field, replace
+from typing import Any, Callable, Iterable
+
+from ...broker import CostModel, ExchangeRules
+from ..contracts import AccountRead, OrderGatewayLike, PositionRead
+from ..context import OrdersFacade, RuntimeContext
+from ..providers import DataProvider
+from ..types import (
+    AccountType,
+    AccountView,
+    FillView,
+    OrderEstimate,
+    OrderEvent,
+    OrderIdGenerator,
+    OrderIntent,
+    OrderStatus,
+    OrderTicket,
+    OrderView,
+    PositionView,
+    normalize_order_intent,
+)
+from ..validation import (
+    L1_ORDER_CAPABILITIES,
+    validate_order_intent,
+)
+from .account import ObservedFuturesAccount
+from .commands import CommandQueue
+from .events import BarClose, BboUpdate, MarketEvent, MarkPriceUpdate, TradeTick
+from .fixed_point import InstrumentPrecision
+from .l1 import L1ObservedLiquidityMatcher
+from .latency import EventLatencyModel
+from .types import (
+    EffectiveCommandType,
+    LiquidityOrder,
+    MatchResult,
+    MatchingState,
+)
+
+
+@dataclass(slots=True)
+class L1EngineConfig:
+    initial_capital: float = 10_000.0
+    rules: ExchangeRules = field(default_factory=ExchangeRules)
+    cost: CostModel = field(default_factory=CostModel)
+    position_mode: str = "one_way"
+    margin_mode: str = "isolated"
+    submit_latency_ms: float = 0.0
+    cancel_latency_ms: float = 0.0
+    visible_queue_multiplier: float = 1.0
+
+
+@dataclass(slots=True)
+class L1RuntimeResult:
+    final_capital: float
+    equity_series: list[dict[str, Any]]
+    exposure_series: list[dict[str, Any]]
+    trades: list[dict[str, Any]]
+    order_events: list[dict[str, Any]]
+    fills: list[dict[str, Any]]
+    orders: list[dict[str, Any]]
+    positions: list[dict[str, Any]]
+    matching_mode: str = "l1_observed"
+
+
+class EventDataProvider(DataProvider):
+    def __init__(self, symbol: str, precision: InstrumentPrecision) -> None:
+        super().__init__([], symbol, "usdm_futures")
+        self._precision = precision
+        self._now_ns = 0
+        self._current_event: MarketEvent | None = None
+        self._bbo: BboUpdate | None = None
+        self._last_trade: TradeTick | None = None
+
+    def ingest(self, event: MarketEvent) -> None:
+        self._current_event = event
+        self._now_ns = event.local_receive_ts_ns
+        if isinstance(event, BboUpdate):
+            self._bbo = event
+            if self._mark_price == 0:
+                self._mark_price = float(
+                    self._precision.ticks_to_decimal(
+                        (event.bid_price_ticks + event.ask_price_ticks) // 2
+                    )
+                )
+        elif isinstance(event, TradeTick):
+            self._last_trade = event
+        elif isinstance(event, MarkPriceUpdate):
+            self._mark_price = float(self._precision.ticks_to_decimal(event.price_ticks))
+        elif isinstance(event, BarClose):
+            self._bars.append({
+                "time": event.exchange_ts_ns // 1_000_000_000,
+                "open": float(self._precision.ticks_to_decimal(event.open_ticks)),
+                "high": float(self._precision.ticks_to_decimal(event.high_ticks)),
+                "low": float(self._precision.ticks_to_decimal(event.low_ticks)),
+                "close": float(self._precision.ticks_to_decimal(event.close_ticks)),
+                "volume": float(self._precision.lots_to_decimal(event.volume_lots)),
+                "interval": event.interval,
+            })
+            self._index = len(self._bars) - 1
+
+    @property
+    def now(self) -> int:
+        return self._now_ns // 1_000_000_000
+
+    @property
+    def now_ns(self) -> int:
+        return self._now_ns
+
+    @property
+    def current_event(self) -> MarketEvent | None:
+        return self._current_event
+
+    def value(self, field: str = "close", offset: int = 0) -> float | None:
+        if not self._bars:
+            return None
+        return super().value(field, offset)
+
+    def current_bar(self) -> dict[str, Any]:
+        return self._bars[self._index] if self._bars else {}
+
+    def bbo(self) -> dict[str, float] | None:
+        if self._bbo is None:
+            return None
+        return {
+            "bidPrice": float(self._precision.ticks_to_decimal(self._bbo.bid_price_ticks)),
+            "bidQuantity": float(self._precision.lots_to_decimal(self._bbo.bid_quantity_lots)),
+            "askPrice": float(self._precision.ticks_to_decimal(self._bbo.ask_price_ticks)),
+            "askQuantity": float(self._precision.lots_to_decimal(self._bbo.ask_quantity_lots)),
+        }
+
+
+class EventAccountProvider(AccountRead):
+    """L1 account projection; fee fields are rates, matching other backends."""
+
+    def __init__(self, account: ObservedFuturesAccount, cost: CostModel) -> None:
+        self._account = account
+        self._cost = cost
+        self._mark_price = 0.0
+
+    def advance(self, mark_price: float) -> None:
+        self._mark_price = mark_price
+
+    @property
+    def account_type(self) -> AccountType:
+        return AccountType.USDM_FUTURES
+
+    @property
+    def equity(self) -> float:
+        return self._account.equity(self._mark_price)
+
+    @property
+    def wallet_balance(self) -> float:
+        return self._account.wallet_balance
+
+    @property
+    def available_balance(self) -> float:
+        return self.equity
+
+    @property
+    def initial_margin(self) -> float:
+        return 0.0
+
+    @property
+    def maint_margin(self) -> float:
+        return 0.0
+
+    @property
+    def unrealized_pnl(self) -> float:
+        return self.equity - self.wallet_balance
+
+    @property
+    def fee_maker(self) -> float:
+        return self._cost.maker_fee
+
+    @property
+    def fee_taker(self) -> float:
+        return self._cost.taker_fee
+
+    def snapshot(self) -> AccountView:
+        return AccountView(
+            account_type=self.account_type,
+            equity=self.equity,
+            wallet_balance=self.wallet_balance,
+            available_balance=self.available_balance,
+            initial_margin=self.initial_margin,
+            maint_margin=self.maint_margin,
+            unrealized_pnl=self.unrealized_pnl,
+            fee_maker=self.fee_maker,
+            fee_taker=self.fee_taker,
+            permissions=[self.account_type.value],
+        )
+
+
+class EventPositionProvider(PositionRead):
+    def __init__(self, account: ObservedFuturesAccount, symbol: str) -> None:
+        self._account = account
+        self._symbol = str(symbol).upper()
+        self._mark_price = 0.0
+        self._now = 0
+
+    def advance(self, mark_price: float, now: int) -> None:
+        self._mark_price = mark_price
+        self._now = now
+
+    def list(self) -> list[PositionView]:
+        return [self._view(position) for position in self._account.positions.values()]
+
+    def get(self, symbol: str | None = None, side: str | None = None) -> PositionView | None:
+        for view in self.list():
+            if symbol is not None and view.symbol != symbol:
+                continue
+            if side is not None and view.position_side != side:
+                continue
+            return view
+        return None
+
+    def net_exposure(self, quote_asset: str = "USDT") -> float:
+        del quote_asset
+        return sum(position.quantity * self._mark_price for position in self._account.positions.values())
+
+    def _view(self, position: Any) -> PositionView:
+        return PositionView(
+            symbol=self._symbol,
+            kind="futures",
+            qty=position.quantity,
+            entry_price=position.entry_price,
+            mark_price=self._mark_price,
+            unrealized_pnl=position.unrealized_pnl(self._mark_price),
+            notional=abs(position.quantity) * self._mark_price,
+            position_side=position.position_side if position.position_side != "BOTH" else position.side,
+            margin_mode="isolated",
+            leverage=1.0,
+            updated_at=self._now,
+        )
+
+
+class EventOrderGateway(OrderGatewayLike):
+    def __init__(
+        self,
+        symbol: str,
+        precision: InstrumentPrecision,
+        account: ObservedFuturesAccount,
+        config: L1EngineConfig,
+    ) -> None:
+        self._symbol = str(symbol).upper()
+        self._precision = precision
+        self._account = account
+        self._config = config
+        self._matcher = L1ObservedLiquidityMatcher(config.visible_queue_multiplier)
+        self._latency = EventLatencyModel(config.submit_latency_ms, config.cancel_latency_ms)
+        self._state = MatchingState()
+        self._commands = CommandQueue()
+        self._views: dict[str, OrderView] = {}
+        self._engine_views: dict[str, OrderView] = {}
+        self._client_to_engine: dict[str, str] = {}
+        self._eids = OrderIdGenerator("eng-l1")
+        self._cids = OrderIdGenerator("l1")
+        self._fids = OrderIdGenerator("fill-l1")
+        self._sequence = 0
+        self._now_ns = 0
+        self.events: list[OrderEvent] = []
+        self.fill_records: list[FillView] = []
+        self._fills_by_client_id: dict[str, list[FillView]] = {}
+        self.order_records: list[dict[str, Any]] = []
+
+    def advance_time(self, now_ns: int) -> None:
+        self._now_ns = now_ns
+
+    def next_client_order_id(self) -> str:
+        return self._cids.next()
+
+    def place(self, intent: OrderIntent, *, now: int, reference_price: float | None = None) -> OrderTicket:
+        intent = normalize_order_intent(
+            intent,
+            symbol_fallback=self._symbol,
+        )
+        cid = intent.client_order_id or self.next_client_order_id()
+        eid = self._eids.next()
+        reason = (
+            "duplicate-client-order-id"
+            if cid in self._views
+            else validate_order_intent(
+                intent,
+                symbol=self._symbol,
+                capabilities=L1_ORDER_CAPABILITIES,
+            )
+        )
+        quantity = self._resolved_quantity(intent)
+        intent = replace(intent, quantity=quantity)
+        if not reason:
+            reason = self._validate_backend_intent(
+                intent,
+                reference_price=reference_price,
+            )
+        price_ticks: int | None = None
+        trigger_ticks: int | None = None
+        if not reason:
+            try:
+                price_ticks = (
+                    self._precision.price_to_ticks(intent.price)
+                    if intent.price is not None
+                    else None
+                )
+                trigger_ticks = (
+                    self._precision.price_to_ticks(intent.trigger_price)
+                    if intent.trigger_price is not None
+                    else None
+                )
+            except ValueError as exc:
+                reason = f"price-not-aligned:{exc}"
+        view = OrderView(
+            client_order_id=cid,
+            symbol=intent.symbol or self._symbol,
+            side=intent.side,
+            type=intent.type,
+            status=OrderStatus.SUBMITTING,
+            orig_qty=quantity,
+            price=intent.price,
+            reduce_only=intent.reduce_only,
+            close_position=intent.close_position,
+            position_side=intent.position_side,
+            engine_order_id=eid,
+            created_at=now,
+            updated_at=now,
+            reject_reason=reason,
+            tags=list(intent.tags),
+        )
+        self._views[cid] = view
+        self._engine_views[eid] = view
+        self._client_to_engine[cid] = eid
+        if reason:
+            view.status = OrderStatus.REJECTED
+            self.events.append(OrderEvent(
+                time=now, client_order_id=cid, engine_order_id=eid,
+                event_type="REJECTED", status=OrderStatus.REJECTED,
+                symbol=view.symbol, side=view.side, order_type=view.type,
+                price=view.price, quantity=view.orig_qty, reason=reason,
+            ))
+            return self._ticket(view)
+        self._sequence += 1
+        order = LiquidityOrder(
+            order_id=eid,
+            symbol=view.symbol,
+            side=view.side,
+            order_type=view.type,
+            quantity_lots=self._precision.quantity_to_lots(intent.quantity or 0),
+            accepted_at_ns=self._now_ns,
+            sequence_id=self._sequence,
+            price_ticks=price_ticks,
+            trigger_ticks=trigger_ticks,
+            working_type=intent.working_type,
+            time_in_force=intent.time_in_force or "GTC",
+            position_side=intent.position_side,
+            post_only=intent.post_only or intent.time_in_force == "GTX",
+            reduce_only=intent.reduce_only,
+            close_position=intent.close_position,
+        )
+        self._state.orders[eid] = order
+        self._commands.put(self._latency.effective_command(
+            command_id=f"activate-{eid}", order_id=eid,
+            command_type=EffectiveCommandType.ACTIVATE,
+            submitted_at_ns=self._now_ns, sequence_id=self._sequence,
+        ))
+        self.events.append(OrderEvent(
+            time=now, client_order_id=cid, engine_order_id=eid,
+            event_type="SUBMITTED", status=OrderStatus.SUBMITTING,
+            symbol=view.symbol, side=view.side, order_type=view.type,
+            price=view.price, quantity=view.orig_qty, reason="place",
+        ))
+        return self._ticket(view)
+
+    def cancel(self, client_order_id: str, *, now: int) -> bool:
+        view = self._views.get(client_order_id)
+        if view is None or view.status.is_terminal:
+            return False
+        self._sequence += 1
+        self._commands.put(self._latency.effective_command(
+            command_id=f"cancel-{view.engine_order_id}-{self._sequence}",
+            order_id=view.engine_order_id,
+            command_type=EffectiveCommandType.CANCEL,
+            submitted_at_ns=self._now_ns,
+            sequence_id=self._sequence,
+        ))
+        return True
+
+    def cancel_all(self, symbol: str | None = None, *, now: int) -> int:
+        count = 0
+        for view in list(self._views.values()):
+            if (symbol is None or view.symbol == symbol) and self.cancel(view.client_order_id, now=now):
+                count += 1
+        return count
+
+    def open_orders(self, symbol: str | None = None) -> list[OrderView]:
+        return [
+            view for view in self._views.values()
+            if view.status.is_active and (symbol is None or view.symbol == symbol)
+        ]
+
+    def open_order_count(self, symbol: str | None = None) -> int:
+        return len(self.open_orders(symbol))
+
+    def get(self, client_order_id: str) -> OrderView | None:
+        return self._views.get(client_order_id)
+
+    def fills(self, client_order_id: str | None = None) -> list[FillView]:
+        if client_order_id is None:
+            return list(self.fill_records)
+        return list(self._fills_by_client_id.get(client_order_id, ()))
+
+    def estimate(self, intent: OrderIntent, reference_price: float, *, is_maker: bool = False) -> OrderEstimate:
+        intent = normalize_order_intent(intent, symbol_fallback=self._symbol)
+        quantity = float(intent.quantity or 0.0)
+        notional = reference_price * quantity
+        rate = self._config.cost.maker_fee if is_maker else self._config.cost.taker_fee
+        return OrderEstimate(
+            symbol=intent.symbol or self._symbol, side=intent.side,
+            reference_price=reference_price, expected_fill_price=reference_price,
+            quantity=quantity, notional=notional, fee=notional * rate,
+            slippage=0.0, is_maker=is_maker,
+        )
+
+    def on_event(self, event: MarketEvent) -> MatchResult:
+        self._now_ns = event.local_receive_ts_ns
+        commands = self._commands.drain(event.local_receive_ts_ns)
+        result = self._matcher.on_event(event, commands, self._state)
+        for match_slice in result.slices:
+            self._apply_slice(event, match_slice)
+        for transition in result.transitions:
+            self._apply_transition(event, transition.order_id, transition.status, transition.reason)
+        return result
+
+    def expire_all(self, now: int) -> None:
+        for view in self._views.values():
+            if view.status.is_active:
+                view.status = OrderStatus.EXPIRED
+                view.updated_at = now
+                order = self._state.orders.get(view.engine_order_id)
+                if order is not None:
+                    order.active = False
+                self.events.append(OrderEvent(
+                    time=now, client_order_id=view.client_order_id,
+                    engine_order_id=view.engine_order_id, event_type="EXPIRED",
+                    status=OrderStatus.EXPIRED, symbol=view.symbol, side=view.side,
+                    order_type=view.type, price=view.price,
+                    quantity=view.executed_qty or view.orig_qty, reason="end-of-data",
+                ))
+
+    def _validate_backend_intent(
+        self,
+        intent: OrderIntent,
+        *,
+        reference_price: float | None,
+    ) -> str:
+        if intent.margin_mode and intent.margin_mode.lower() != "isolated":
+            return "l1-replay-requires-isolated-margin"
+        quantity_lots = self._precision.quantity_to_lots(intent.quantity)
+        if quantity_lots <= 0:
+            return "quantity-below-lot-step"
+        if self._account.position_mode == "hedge":
+            if intent.position_side not in {"LONG", "SHORT"}:
+                return "hedge-requires-position-side"
+            if intent.reduce_only:
+                return "hedge-rejects-reduce-only"
+        elif intent.position_side not in {"", "BOTH"}:
+            return "one-way-requires-BOTH"
+        reducing = self._is_reducing(intent)
+        if (intent.reduce_only or intent.close_position) and not reducing:
+            return "reduce-only-would-increase-position"
+        if reducing and (
+            self._account.position_mode == "hedge"
+            or intent.reduce_only
+            or intent.close_position
+        ):
+            position = self._account.position(intent.position_side)
+            if position is None:
+                return "no-position-to-close"
+            available_lots = self._precision.quantity_to_lots(abs(position.quantity))
+            available_lots -= self._reserved_reducing_lots(intent.position_side)
+            if quantity_lots > max(available_lots, 0):
+                return "close-quantity-exceeds-position"
+        notional_price = intent.price or reference_price or 0.0
+        if notional_price > 0 and not self._config.rules.meets_min_notional(
+            notional_price,
+            float(self._precision.lots_to_decimal(quantity_lots)),
+        ):
+            return "below-min-notional"
+        return ""
+
+    def _resolved_quantity(self, intent: OrderIntent) -> float:
+        if not intent.close_position:
+            return float(intent.quantity or 0.0)
+        position = self._account.position(intent.position_side)
+        return abs(position.quantity) if position is not None else 0.0
+
+    def _is_reducing(self, intent: OrderIntent) -> bool:
+        position = self._account.position(intent.position_side)
+        if position is None:
+            return False
+        if self._account.position_mode == "hedge":
+            return (
+                (intent.position_side == "LONG" and intent.side == "SELL")
+                or (intent.position_side == "SHORT" and intent.side == "BUY")
+            )
+        return (
+            (position.quantity > 0 and intent.side == "SELL")
+            or (position.quantity < 0 and intent.side == "BUY")
+        )
+
+    def _reserved_reducing_lots(self, position_side: str) -> int:
+        reserved = 0
+        for order in self._state.orders.values():
+            view = self._engine_views.get(order.order_id)
+            if view is None or view.status.is_terminal:
+                continue
+            if order.remaining_lots <= 0:
+                continue
+            if self._account.position_mode == "hedge":
+                reducing = (
+                    (position_side == "LONG" and order.position_side == "LONG" and order.side == "SELL")
+                    or (position_side == "SHORT" and order.position_side == "SHORT" and order.side == "BUY")
+                )
+            else:
+                reducing = order.reduce_only or order.close_position
+            if reducing:
+                reserved += order.remaining_lots
+        return reserved
+
+    def _apply_slice(self, event: MarketEvent, item: Any) -> None:
+        order = self._state.orders[item.order_id]
+        view = self._engine_views[item.order_id]
+        price = float(self._precision.ticks_to_decimal(item.execution_price_ticks))
+        reference = float(self._precision.ticks_to_decimal(item.reference_price_ticks))
+        quantity = float(self._precision.lots_to_decimal(item.quantity_lots))
+        is_maker = item.liquidity == "maker"
+        fee_rate = self._config.cost.maker_fee if is_maker else self._config.cost.taker_fee
+        fee = abs(price * quantity) * fee_rate
+        execution_slippage = abs(price - reference) * quantity
+        view.executed_qty += quantity
+        view.updated_at = event.local_receive_ts_ns // 1_000_000_000
+        self._account.apply_fill(
+            symbol=order.symbol, side=order.side, position_side=order.position_side,
+            price=price, quantity=quantity, fee=fee, is_maker=is_maker,
+            execution_slippage=execution_slippage,
+            time=view.updated_at, sequence=event.receive_seq,
+            reason="l1-observed",
+        )
+        fill = FillView(
+            fill_id=self._fids.next(), engine_order_id=view.engine_order_id,
+            client_order_id=view.client_order_id, symbol=view.symbol, side=view.side,
+            price=price, quantity=quantity, fee=fee, slippage=execution_slippage,
+            precision_loss=0.0, notional=price * quantity,
+            is_maker=is_maker, time=view.updated_at, role="observed",
+        )
+        self.fill_records.append(fill)
+        self._fills_by_client_id.setdefault(fill.client_order_id, []).append(fill)
+        self.order_records.append({
+            "engineOrderId": view.engine_order_id,
+            "clientOrderId": view.client_order_id,
+            "eventId": event.event_id,
+            "side": view.side,
+            "orderType": view.type,
+            "actualFillPrice": price,
+            "quantity": quantity,
+            "fee": fee,
+            "executionSlippage": execution_slippage,
+            "isMaker": is_maker,
+            "capacityBeforeLots": item.capacity_before_lots,
+            "capacityAfterLots": item.capacity_after_lots,
+            "queueBeforeLots": item.queue_before_lots,
+            "queueAfterLots": item.queue_after_lots,
+            "modelFlags": sorted(item.model_flags),
+        })
+
+    def _apply_transition(self, event: MarketEvent, order_id: str, status: str, reason: str) -> None:
+        view = self._engine_views.get(order_id)
+        if view is None:
+            return
+        mapped = {
+            "ACCEPTED": OrderStatus.ACCEPTED,
+            "WORKING": OrderStatus.WORKING,
+            "PARTIALLY_FILLED": OrderStatus.PARTIALLY_FILLED,
+            "FILLED": OrderStatus.FILLED,
+            "CANCELED": OrderStatus.CANCELED,
+            "REJECTED": OrderStatus.REJECTED,
+            "EXPIRED": OrderStatus.EXPIRED,
+        }.get(status)
+        if mapped is not None:
+            view.status = mapped
+        if status == "TRIGGERED":
+            view.triggered = True
+        view.updated_at = event.local_receive_ts_ns // 1_000_000_000
+        self.events.append(OrderEvent(
+            time=view.updated_at, client_order_id=view.client_order_id,
+            engine_order_id=view.engine_order_id, event_type=status,
+            status=view.status, symbol=view.symbol, side=view.side,
+            order_type=view.type, price=view.price,
+            quantity=view.executed_qty or view.orig_qty, reason=reason,
+        ))
+
+    @staticmethod
+    def _ticket(view: OrderView) -> OrderTicket:
+        return OrderTicket(
+            engine_order_id=view.engine_order_id, client_order_id=view.client_order_id,
+            symbol=view.symbol, side=view.side, type=view.type, status=view.status,
+            accepted=view.status is not OrderStatus.REJECTED,
+            created_at=view.created_at, venue_order_id=None,
+            reject_reason=view.reject_reason,
+        )
+
+
+def run_l1_backtest(
+    events: Iterable[MarketEvent],
+    strategy: Any,
+    config: L1EngineConfig,
+    *,
+    symbol: str,
+    on_progress: Callable[[int, int], None] | None = None,
+) -> L1RuntimeResult:
+    rows = list(events)
+    if not rows:
+        raise ValueError("L1 replay requires at least one market event")
+    if any(event.symbol != symbol for event in rows):
+        raise ValueError("L1 replay is single-symbol; dataset contains another symbol")
+    rows.sort(key=lambda event: (event.local_receive_ts_ns, event.receive_seq))
+    precision = InstrumentPrecision.from_values(config.rules.tick_size, config.rules.step_size)
+    account = ObservedFuturesAccount(
+        config.initial_capital,
+        position_mode=config.position_mode,
+        margin_mode=config.margin_mode,
+    )
+    data = EventDataProvider(symbol, precision)
+    account_provider = EventAccountProvider(account, config.cost)
+    position_provider = EventPositionProvider(account, symbol)
+    gateway = EventOrderGateway(symbol, precision, account, config)
+    orders = OrdersFacade(gateway)
+    ctx = RuntimeContext(
+        data=data, account=account_provider, positions=position_provider,
+        orders=orders, symbol=symbol, instrument_type="usdm_futures",
+        params=getattr(strategy, "params", {}) or {},
+    )
+    bar_rows = [event for event in rows if isinstance(event, BarClose)]
+    prepare = getattr(strategy, "prepare", None)
+    if callable(prepare):
+        prepare([
+            {
+                "time": event.exchange_ts_ns // 1_000_000_000,
+                "open": float(precision.ticks_to_decimal(event.open_ticks)),
+                "high": float(precision.ticks_to_decimal(event.high_ticks)),
+                "low": float(precision.ticks_to_decimal(event.low_ticks)),
+                "close": float(precision.ticks_to_decimal(event.close_ticks)),
+                "volume": float(precision.lots_to_decimal(event.volume_lots)),
+                "interval": event.interval,
+            }
+            for event in bar_rows
+        ])
+
+    equity_series: list[dict[str, Any]] = []
+    exposure_series: list[dict[str, Any]] = []
+    last_mark = 0.0
+    total = len(rows)
+    for index, event in enumerate(rows):
+        data.ingest(event)
+        gateway.advance_time(event.local_receive_ts_ns)
+        gateway.on_event(event)
+        if isinstance(event, MarkPriceUpdate):
+            last_mark = float(precision.ticks_to_decimal(event.price_ticks))
+        elif isinstance(event, BboUpdate) and last_mark <= 0:
+            last_mark = float(precision.ticks_to_decimal(
+                (event.bid_price_ticks + event.ask_price_ticks) // 2
+            ))
+        account_provider.advance(last_mark)
+        position_provider.advance(last_mark, data.now)
+        orders._advance(data.now, last_mark)
+        if isinstance(event, BarClose):
+            callback = getattr(strategy, "on_bar", None)
+            if callable(callback):
+                callback(ctx)
+        elif isinstance(event, (BboUpdate, TradeTick, MarkPriceUpdate)):
+            callback = getattr(strategy, "on_market_event", None)
+            if callable(callback):
+                callback(ctx, event)
+        equity_series.append({"time": data.now, "sequence": event.receive_seq, "value": account.equity(last_mark)})
+        exposure_series.append({"time": data.now, "sequence": event.receive_seq, "value": account.exposure(last_mark)})
+        if on_progress is not None:
+            on_progress(index + 1, total)
+
+    gateway.expire_all(data.now)
+    return L1RuntimeResult(
+        final_capital=account.equity(last_mark),
+        equity_series=equity_series,
+        exposure_series=exposure_series,
+        trades=account.trades,
+        order_events=[event.to_dict() for event in gateway.events],
+        fills=[fill.to_dict() for fill in gateway.fill_records],
+        orders=gateway.order_records,
+        positions=[
+            {
+                "symbol": position.symbol,
+                "positionSide": position.position_side,
+                "quantity": position.quantity,
+                "entryPrice": position.entry_price,
+            }
+            for position in account.positions.values()
+        ],
+    )
+
+
+__all__ = [
+    "EventAccountProvider",
+    "EventDataProvider",
+    "EventOrderGateway",
+    "EventPositionProvider",
+    "L1EngineConfig",
+    "L1RuntimeResult",
+    "run_l1_backtest",
+]

@@ -14,15 +14,26 @@ from __future__ import annotations
 
 from typing import Any
 
+from ..contracts import AccountRead, PositionRead
 from ..providers import DataProvider
-from ..types import AccountView, BalanceView, PositionView
+from ..types import (
+    AccountType,
+    AccountView,
+    BalanceView,
+    PositionView,
+    normalize_account_type,
+)
 
 
 # ─── Pure mappers (normalized dict → frozen view) ───────────────────────────
 
 
 def account_view_from_dict(
-    data: dict[str, Any], *, fee_maker: float = 0.0, fee_taker: float = 0.0
+    data: dict[str, Any],
+    *,
+    fee_maker: float = 0.0,
+    fee_taker: float = 0.0,
+    account_type: AccountType | str = AccountType.USDM_FUTURES,
 ) -> AccountView:
     """Map ``normalize_futures_account`` output to an ``AccountView``.
 
@@ -41,7 +52,7 @@ def account_view_from_dict(
         for item in assets
     ]
     return AccountView(
-        account_type="USDM_FUTURES",
+        account_type=normalize_account_type(account_type),
         equity=float(data.get("totalMarginBalance") or 0.0),
         wallet_balance=float(data.get("totalWalletBalance") or 0.0),
         available_balance=float(data.get("availableBalance") or 0.0),
@@ -51,7 +62,7 @@ def account_view_from_dict(
         fee_maker=fee_maker,
         fee_taker=fee_taker,
         balances=balances,
-        permissions=["USDM_FUTURES"],
+        permissions=[normalize_account_type(account_type).value],
     )
 
 
@@ -99,26 +110,42 @@ class LiveDataProvider(DataProvider):
         self._advance(len(bars) - 1, float(mark_price or bars[-1]["close"]), float(funding_rate or 0.0))
 
 
-class LiveAccountProvider:
+class LiveAccountProvider(AccountRead):
     """``ctx.account`` — read-only view over the latest venue account snapshot.
 
     Mirrors the public surface of the backtest ``AccountProvider`` so a strategy
     reads ``ctx.account.equity`` / ``.available_balance`` identically.
     """
 
-    def __init__(self, *, fee_maker: float = 0.0002, fee_taker: float = 0.0004,
-                 account_type: str = "USDM_FUTURES") -> None:
+    def __init__(
+        self,
+        *,
+        fee_maker: float = 0.0002,
+        fee_taker: float = 0.0004,
+        account_type: AccountType | str = AccountType.USDM_FUTURES,
+    ) -> None:
         self._fee_maker = fee_maker
         self._fee_taker = fee_taker
-        self._account_type = account_type
-        self._view = AccountView(account_type=account_type, equity=0.0, wallet_balance=0.0,
-                                 available_balance=0.0, fee_maker=fee_maker, fee_taker=fee_taker)
+        self._account_type = normalize_account_type(account_type)
+        self._view = AccountView(
+            account_type=self._account_type,
+            equity=0.0,
+            wallet_balance=0.0,
+            available_balance=0.0,
+            fee_maker=fee_maker,
+            fee_taker=fee_taker,
+        )
 
     def refresh(self, account: dict[str, Any]) -> None:
-        self._view = account_view_from_dict(account, fee_maker=self._fee_maker, fee_taker=self._fee_taker)
+        self._view = account_view_from_dict(
+            account,
+            fee_maker=self._fee_maker,
+            fee_taker=self._fee_taker,
+            account_type=self._account_type,
+        )
 
     @property
-    def account_type(self) -> str:
+    def account_type(self) -> AccountType:
         return self._account_type
 
     @property
@@ -157,7 +184,7 @@ class LiveAccountProvider:
         return self._view
 
 
-class LivePositionProvider:
+class LivePositionProvider(PositionRead):
     """``ctx.positions`` — read-only view over the latest venue positions list."""
 
     def __init__(self, symbol: str) -> None:

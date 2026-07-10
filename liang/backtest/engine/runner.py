@@ -1,4 +1,8 @@
-"""Event-driven backtest loop.
+"""Frozen compatibility spot backtest runner.
+
+No new strategy, matching, order, or risk capability belongs here. New work
+must use ``engine.runtime``. This runner remains as a regression baseline while
+existing declarative spot strategies migrate to the standard runtime.
 
 Causality contract (the fix for the old toy simulator):
   * A strategy decision is made from bar t's CLOSE (indicators use only 0..t).
@@ -27,6 +31,9 @@ from .metrics import (
 )
 from .portfolio import Portfolio
 from .strategy import Decision, Strategy
+
+
+LEGACY_RUNNER_FROZEN = True
 
 
 @dataclass

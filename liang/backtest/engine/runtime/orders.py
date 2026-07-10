@@ -19,11 +19,14 @@ from typing import Any
 
 from ..broker import Broker, Side
 from ..futures.position import FuturesAccount
+from .contracts import OrderGatewayLike
 from .execution import BacktestExecutionEngine
 from .guardrails import causal_earliest_match_index, safe_match_decision
 from .latency import BarLatencyEngine, LatencyEngine
 from .matching import (
+    BarLiquidityBudget,
     BarMatcher,
+    MatchDecision,
     MatchOutcome,
     MatchingStrategy,
 )
@@ -37,21 +40,25 @@ from .types import (
     OrderStatus,
     OrderTicket,
     OrderView,
+    normalize_order_intent,
 )
+from .validation import BAR_ORDER_CAPABILITIES, validate_order_intent
 
 
 class _LiveOrder:
     """Mutable gateway record: the public view + the originating intent."""
 
-    __slots__ = ("view", "intent", "earliest_match_index")
+    __slots__ = ("view", "intent", "earliest_match_index", "accepted_at", "sequence_id")
 
     def __init__(self, view: OrderView, intent: OrderIntent) -> None:
         self.view = view
         self.intent = intent
         self.earliest_match_index = 0  # first bar eligible for matching (latency)
+        self.accepted_at = 0
+        self.sequence_id = 0
 
 
-class BacktestOrderGateway:
+class BacktestOrderGateway(OrderGatewayLike):
     """Order book + lifecycle state machine + bar matcher for one symbol."""
 
     def __init__(self, symbol: str, account: FuturesAccount, leverage: float,
@@ -59,7 +66,7 @@ class BacktestOrderGateway:
                  matcher: MatchingStrategy | None = None,
                  latency: LatencyEngine | None = None,
                  risk: RiskEngine | None = None) -> None:
-        self._symbol = symbol
+        self._symbol = str(symbol).upper()
         self._account = account
         self._leverage = leverage if leverage > 0 else 1.0
         self._broker = broker                          # stored so estimate() can dry-run
@@ -72,8 +79,11 @@ class BacktestOrderGateway:
         self._execution = BacktestExecutionEngine(self._symbol, self._account,
                                                   self._leverage, self._fids)
         self._orders: dict[str, _LiveOrder] = {}       # keyed by engine_order_id
+        self._active_orders: dict[str, _LiveOrder] = {}
         self._cid_index: dict[str, str] = {}           # client_order_id -> engine_order_id
+        self._fills_by_client_id: dict[str, list[FillView]] = {}
         self._bar_index = 0
+        self._order_sequence = 0
         self.events: list[OrderEvent] = []
         self.order_records = self._execution.order_records
         self.fill_records = self._execution.fill_records
@@ -97,6 +107,7 @@ class BacktestOrderGateway:
         ticket. All three ids are assigned here (venue id stays ``None`` in a
         backtest).
         """
+        intent = normalize_order_intent(intent, symbol_fallback=self._symbol)
         eid = self._eids.next()
         cid = intent.client_order_id or self.next_client_order_id()
         qty = self._intended_quantity(intent)
@@ -118,6 +129,7 @@ class BacktestOrderGateway:
         )
         live = _LiveOrder(view, intent)
         self._orders[eid] = live
+        self._active_orders[eid] = live
         self._cid_index[cid] = eid
         self._emit(live, "SUBMITTED", OrderStatus.SUBMITTING, now, reason="place")
         decision = self._risk_decision(intent, reference_price)
@@ -129,6 +141,9 @@ class BacktestOrderGateway:
             submitted_bar_index=self._bar_index,
             intent=intent,
         )
+        self._order_sequence += 1
+        live.accepted_at = now
+        live.sequence_id = self._order_sequence
         # A backtest place() is synchronously accepted (no network round-trip).
         self._transition(live, OrderStatus.ACCEPTED, "ACCEPTED", now, reason="accept")
         return self._ticket(live)
@@ -138,6 +153,13 @@ class BacktestOrderGateway:
         intent: OrderIntent,
         reference_price: float | None,
     ) -> RiskDecision:
+        reason = validate_order_intent(
+            intent,
+            symbol=self._symbol,
+            capabilities=BAR_ORDER_CAPABILITIES,
+        )
+        if reason:
+            return RiskDecision(False, reason)
         try:
             decision = self._risk.evaluate(
                 intent,
@@ -177,9 +199,7 @@ class BacktestOrderGateway:
 
     def cancel_all(self, symbol: str | None = None, *, now: int) -> int:
         count = 0
-        for live in list(self._orders.values()):
-            if not live.view.status.is_active:
-                continue
+        for live in list(self._active_orders.values()):
             if symbol is not None and live.view.symbol != symbol:
                 continue
             self._transition(live, OrderStatus.CANCELED, "CANCELED", now, reason="cancel-all")
@@ -188,12 +208,14 @@ class BacktestOrderGateway:
 
     def open_orders(self, symbol: str | None = None) -> list[OrderView]:
         return [
-            live.view for live in self._orders.values()
-            if live.view.status.is_active and (symbol is None or live.view.symbol == symbol)
+            live.view for live in self._active_orders.values()
+            if symbol is None or live.view.symbol == symbol
         ]
 
     def open_order_count(self, symbol: str | None = None) -> int:
-        return len(self.open_orders(symbol))
+        if symbol is None:
+            return len(self._active_orders)
+        return sum(1 for live in self._active_orders.values() if live.view.symbol == symbol)
 
     def get(self, client_order_id: str) -> OrderView | None:
         live = self._live_by_cid(client_order_id)
@@ -207,13 +229,14 @@ class BacktestOrderGateway:
         """Every fill (optionally filtered to one order's client id)."""
         if client_order_id is None:
             return list(self.fill_records)
-        return [f for f in self.fill_records if f.client_order_id == client_order_id]
+        return list(self._fills_by_client_id.get(client_order_id, ()))
 
     def estimate(self, intent: OrderIntent, reference_price: float,
                  *, is_maker: bool = False) -> OrderEstimate:
         """Dry-run an order at ``reference_price`` — no state change, no fill booked."""
         if self._broker is None:
             raise RuntimeError("estimate() requires a broker; construct the gateway with broker=")
+        intent = normalize_order_intent(intent, symbol_fallback=self._symbol)
         side: Side = intent.side
         qty = self._intended_quantity(intent)
         fill = self._broker.build_fill(side=side, reference_price=reference_price,
@@ -230,9 +253,7 @@ class BacktestOrderGateway:
         """Initial margin locked by live *opening* orders (not the position)."""
         pos_sign = self._account.position.sign if self._account.position else 0
         total = 0.0
-        for live in self._orders.values():
-            if not live.view.status.is_active:
-                continue
+        for live in self._active_orders.values():
             if live.view.reduce_only or live.view.close_position:
                 continue
             order_sign = 1 if live.view.side == "BUY" else -1
@@ -249,21 +270,8 @@ class BacktestOrderGateway:
         self._bar_index = index
         now = int(bar["time"])
         volume = float(bar.get("volume", 0.0))
-        # Two passes preserve the legacy causality: new (ACCEPTED) orders fill
-        # at the open before resting (WORKING / PARTIALLY_FILLED) orders are
-        # scanned against the intrabar range.
-        accepted: list[_LiveOrder] = []
-        resting: list[_LiveOrder] = []
-        for live in list(self._orders.values()):
-            if not live.view.status.is_active:
-                continue
-            if live.view.status == OrderStatus.ACCEPTED:
-                accepted.append(live)
-            else:
-                resting.append(live)
-        for live in accepted + resting:
-            if not live.view.status.is_active:
-                continue  # a prior fill in this loop may have closed/canceled it
+        candidates: list[tuple[_LiveOrder, MatchDecision]] = []
+        for live in list(self._active_orders.values()):
             if index < live.earliest_match_index:
                 continue
             decision = safe_match_decision(
@@ -273,6 +281,18 @@ class BacktestOrderGateway:
                 bar=bar,
                 bar_index=index,
             )
+            if decision.triggered:
+                live.view.triggered = True
+            candidates.append((live, decision))
+
+        budget = (
+            self._matcher.new_budget(bar)
+            if isinstance(self._matcher, BarMatcher)
+            else BarLiquidityBudget(float("inf"), float("inf"))
+        )
+        for live, decision in _ordered_match_candidates(candidates):
+            if not live.view.status.is_active:
+                continue
             outcome = decision.outcome
             if outcome == MatchOutcome.SKIP:
                 continue
@@ -281,8 +301,52 @@ class BacktestOrderGateway:
                     self._transition(live, OrderStatus.WORKING, "WORKING", now, reason="rest")
                 continue
             if outcome == MatchOutcome.FILL:
-                self._fill(live, bar, broker, decision.fill_price, volume, now,
-                           is_maker=decision.is_maker, fill_quantity=decision.fill_quantity)
+                remaining = max(live.view.orig_qty - live.view.executed_qty, 0.0)
+                requested = remaining if decision.fill_quantity is None else min(
+                    decision.fill_quantity,
+                    remaining,
+                )
+                bypasses_budget = (
+                    isinstance(self._matcher, BarMatcher)
+                    and self._matcher.bypasses_budget(live.view)
+                )
+                available = requested if bypasses_budget else budget.consume(requested)
+                tif = (live.intent.time_in_force or "GTC").upper()
+                if tif == "FOK" and available + 1e-12 < remaining:
+                    if not bypasses_budget:
+                        budget.refund(available)
+                    self._transition(
+                        live,
+                        OrderStatus.EXPIRED,
+                        "EXPIRED",
+                        now,
+                        reason="FOK-liquidity-exhausted",
+                    )
+                    continue
+                if available <= 0:
+                    if _expires_without_capacity(live):
+                        self._transition(
+                            live,
+                            OrderStatus.EXPIRED,
+                            "EXPIRED",
+                            now,
+                            reason="liquidity-exhausted",
+                        )
+                    elif live.view.status == OrderStatus.ACCEPTED:
+                        self._transition(live, OrderStatus.WORKING, "WORKING", now, reason="rest")
+                    continue
+                executed = self._fill(
+                    live,
+                    bar,
+                    broker,
+                    decision.fill_price,
+                    volume,
+                    now,
+                    is_maker=decision.is_maker,
+                    fill_quantity=available,
+                )
+                if not bypasses_budget:
+                    budget.refund(available - executed)
                 continue
             if outcome == MatchOutcome.REJECT:
                 self._reject(live, now, decision.reject_reason)
@@ -294,9 +358,8 @@ class BacktestOrderGateway:
 
     def expire_all(self, *, now: int, reason: str = "end-of-range") -> None:
         """Cancel every still-active order (end of backtest range)."""
-        for live in self._orders.values():
-            if live.view.status.is_active:
-                self._transition(live, OrderStatus.EXPIRED, "EXPIRED", now, reason=reason)
+        for live in list(self._active_orders.values()):
+            self._transition(live, OrderStatus.EXPIRED, "EXPIRED", now, reason=reason)
 
     def force_close(self, bar: dict[str, Any], broker: Broker, reference_price: float,
                     reason: str, volume: float, index: int) -> None:
@@ -317,6 +380,7 @@ class BacktestOrderGateway:
         synthetic = OrderView(client_order_id=cid, symbol=self._symbol, side=order_side,
                               type="MARKET", status=OrderStatus.SUBMITTING, orig_qty=qty,
                               engine_order_id=eid, created_at=now, updated_at=now, tags=[reason])
+        fill_start = len(self.fill_records)
         outcome = self._execution.force_close(
             synthetic,
             broker,
@@ -326,6 +390,7 @@ class BacktestOrderGateway:
             index=index,
             reason=reason,
         )
+        self._index_new_fills(fill_start)
         if outcome.status != OrderStatus.FILLED:
             return
         synthetic.status = OrderStatus.FILLED
@@ -360,7 +425,7 @@ class BacktestOrderGateway:
     # --- internals -------------------------------------------------------
     def _fill(self, live: _LiveOrder, bar: dict[str, Any], broker: Broker,
               reference_price: float, volume: float, now: int, *,
-              is_maker: bool, fill_quantity: float | None = None) -> None:
+              is_maker: bool, fill_quantity: float | None = None) -> float:
         """Apply a matcher fill decision through the execution engine.
 
         ``fill_quantity`` is the per-bar fill cap from the matcher (``None`` =
@@ -373,8 +438,9 @@ class BacktestOrderGateway:
         remaining = max(view.orig_qty - view.executed_qty, 0.0)
         trade_qty = remaining if fill_quantity is None else min(max(fill_quantity, 0.0), remaining)
         if trade_qty <= 0:
-            return
+            return 0.0
 
+        fill_start = len(self.fill_records)
         outcome = self._execution.execute(
             view,
             broker,
@@ -385,12 +451,19 @@ class BacktestOrderGateway:
             index=self._bar_index,
             is_maker=is_maker,
         )
+        self._index_new_fills(fill_start)
         if outcome.status == OrderStatus.REJECTED:
             self._reject(live, now, outcome.reason)
-            return
+            return 0.0
         self._transition(live, OrderStatus.FILLED, "FILLED", now, reason=outcome.reason,
                          price=outcome.price, qty=outcome.quantity)
         self._finalize_fill(live, now)
+        return max(outcome.quantity, 0.0)
+
+    def _index_new_fills(self, start: int) -> None:
+        """Index the one or two execution legs appended by a gateway action."""
+        for fill in self.fill_records[start:]:
+            self._fills_by_client_id.setdefault(fill.client_order_id, []).append(fill)
 
     def _finalize_fill(self, live: _LiveOrder, now: int) -> None:
         """After an execution leg, keep fillable remainder active as PARTIALLY_FILLED."""
@@ -401,9 +474,12 @@ class BacktestOrderGateway:
         if has_remainder and self._can_continue_filling(view):
             self._transition(live, OrderStatus.PARTIALLY_FILLED, "PARTIAL_FILL", now,
                              reason="partial-fill")
-            if (live.intent.time_in_force or "GTC").upper() == "IOC":
+            if (
+                (live.intent.time_in_force or "GTC").upper() == "IOC"
+                or (view.type or "MARKET") in {"MARKET", "STOP_MARKET", "TAKE_PROFIT_MARKET"}
+            ):
                 self._transition(live, OrderStatus.EXPIRED, "EXPIRED", now,
-                                 reason="IOC-remainder-expired")
+                                 reason="remainder-expired")
 
     def _can_continue_filling(self, view: OrderView) -> bool:
         """A remaining reduce-only order is done once there is no opposite position."""
@@ -421,6 +497,10 @@ class BacktestOrderGateway:
     def _transition(self, live: _LiveOrder, status: OrderStatus, event_type: str, now: int,
                     *, reason: str, price: float | None = None, qty: float = 0.0) -> None:
         live.view.status = status
+        if status.is_active:
+            self._active_orders[live.view.engine_order_id] = live
+        else:
+            self._active_orders.pop(live.view.engine_order_id, None)
         live.view.updated_at = now
         if reason and status in (OrderStatus.REJECTED,):
             live.view.reject_reason = reason
@@ -447,3 +527,66 @@ class BacktestOrderGateway:
         if intent.quantity is not None:
             return max(float(intent.quantity), 0.0)
         return 0.0
+
+
+def _expires_without_capacity(live: _LiveOrder) -> bool:
+    if (live.intent.time_in_force or "GTC").upper() in {"IOC", "FOK"}:
+        return True
+    return (live.view.type or "MARKET") in {"MARKET", "STOP_MARKET", "TAKE_PROFIT_MARKET"}
+
+
+def _ordered_match_candidates(
+    candidates: list[tuple[_LiveOrder, MatchDecision]],
+) -> list[tuple[_LiveOrder, MatchDecision]]:
+    """Deterministic taker-first and price-time ordering, independent of dict order."""
+
+    non_fills = [item for item in candidates if item[1].outcome != MatchOutcome.FILL]
+    fills = [item for item in candidates if item[1].outcome == MatchOutcome.FILL]
+    takers = [item for item in fills if not item[1].is_maker]
+    makers = [item for item in fills if item[1].is_maker]
+    takers.sort(key=lambda item: (item[0].accepted_at, item[0].sequence_id))
+
+    buys = sorted(
+        (item for item in makers if item[0].view.side == "BUY"),
+        key=lambda item: (
+            -float(item[0].view.price or item[1].fill_price or 0.0),
+            item[0].accepted_at,
+            item[0].sequence_id,
+        ),
+    )
+    sells = sorted(
+        (item for item in makers if item[0].view.side == "SELL"),
+        key=lambda item: (
+            float(item[0].view.price or item[1].fill_price or 0.0),
+            item[0].accepted_at,
+            item[0].sequence_id,
+        ),
+    )
+    passive: list[tuple[_LiveOrder, MatchDecision]] = []
+    buy_index = 0
+    sell_index = 0
+    while buy_index < len(buys) or sell_index < len(sells):
+        if buy_index >= len(buys):
+            passive.append(sells[sell_index])
+            sell_index += 1
+        elif sell_index >= len(sells):
+            passive.append(buys[buy_index])
+            buy_index += 1
+        else:
+            buy_priority = (
+                buys[buy_index][0].accepted_at,
+                buys[buy_index][0].sequence_id,
+            )
+            sell_priority = (
+                sells[sell_index][0].accepted_at,
+                sells[sell_index][0].sequence_id,
+            )
+            if buy_priority <= sell_priority:
+                passive.append(buys[buy_index])
+                buy_index += 1
+            else:
+                passive.append(sells[sell_index])
+                sell_index += 1
+
+    non_fills.sort(key=lambda item: (item[0].accepted_at, item[0].sequence_id))
+    return non_fills + takers + passive

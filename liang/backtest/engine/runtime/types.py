@@ -15,7 +15,7 @@ but do not force Decimal here either.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any
 
@@ -67,6 +67,31 @@ OrderType = str          # "MARKET" | "LIMIT" | STOP/TAKE_PROFIT variants
 PositionSideT = str      # "BOTH" | "LONG" | "SHORT"
 
 
+class AccountType(str, Enum):
+    """Canonical account families exposed through ``ctx.account``."""
+
+    SPOT = "SPOT"
+    USDM_FUTURES = "USDM_FUTURES"
+
+    def __str__(self) -> str:
+        return self.value
+
+
+def normalize_account_type(value: AccountType | str) -> AccountType:
+    """Coerce backend-specific strings into the public account-type enum."""
+    if isinstance(value, AccountType):
+        return value
+    normalized = str(value).strip().upper().replace("-", "_")
+    aliases = {
+        "FUTURES": AccountType.USDM_FUTURES,
+        "USDM": AccountType.USDM_FUTURES,
+        "USD_M_FUTURES": AccountType.USDM_FUTURES,
+    }
+    if normalized in aliases:
+        return aliases[normalized]
+    return AccountType(normalized)
+
+
 @dataclass
 class OrderIntent:
     """A strategy's request to trade, expressed through ``ctx.orders.place``.
@@ -85,6 +110,7 @@ class OrderIntent:
     quote_order_qty: float | None = None       # spot MARKET convenience (reserved)
     price: float | None = None                 # required for LIMIT
     trigger_price: float | None = None         # STOP/TP trigger (reserved)
+    working_type: str = "LAST_PRICE"           # LAST_PRICE | MARK_PRICE
     time_in_force: str | None = None           # GTC | IOC | FOK | GTX | GTD
     post_only: bool = False                    # maker-only; reject if it would cross
     reduce_only: bool = False
@@ -94,6 +120,36 @@ class OrderIntent:
     margin_mode: str | None = None             # isolated | cross
     client_order_id: str | None = None
     tags: list[str] = field(default_factory=list)
+
+
+def normalize_order_intent(
+    intent: OrderIntent,
+    *,
+    symbol_fallback: str = "",
+    default_time_in_force: str | None = None,
+) -> OrderIntent:
+    """Return the canonical order command consumed by every runtime gateway.
+
+    Strategy inputs are intentionally ergonomic and may arrive in lower case.
+    Validation alone is not enough: downstream matching and execution compare
+    enum-like fields against canonical strings, so gateways must store and act
+    on the normalized command rather than merely validate an upper-cased copy.
+    """
+    time_in_force = intent.time_in_force or default_time_in_force
+    normalized_time_in_force = (
+        str(time_in_force).upper() if time_in_force else None
+    )
+    return replace(
+        intent,
+        symbol=str(intent.symbol or symbol_fallback).upper(),
+        side=str(intent.side).upper(),
+        type=str(intent.type or "MARKET").upper(),
+        working_type=str(intent.working_type or "LAST_PRICE").upper(),
+        time_in_force=normalized_time_in_force,
+        post_only=bool(intent.post_only or normalized_time_in_force == "GTX"),
+        position_side=str(intent.position_side or "BOTH").upper(),
+        margin_mode=(str(intent.margin_mode).lower() if intent.margin_mode is not None else None),
+    )
 
 
 # ``OrderRequest`` is the doc-09 name for a strategy's normalized order command;
@@ -113,6 +169,7 @@ class OrderView:
     orig_qty: float
     executed_qty: float = 0.0
     price: float | None = None
+    triggered: bool = False
     reduce_only: bool = False
     close_position: bool = False
     position_side: PositionSideT = "BOTH"
@@ -280,17 +337,20 @@ class BalanceView:
 class AccountView:
     """Read-only projection of the funding pool a strategy is allowed to see."""
 
-    account_type: str                          # "SPOT" | "USDM_FUTURES"
+    account_type: AccountType                  # canonical public enum
     equity: float
     wallet_balance: float
     available_balance: float
     initial_margin: float = 0.0
     maint_margin: float = 0.0
     unrealized_pnl: float = 0.0
-    fee_maker: float = 0.0
-    fee_taker: float = 0.0
+    fee_maker: float = 0.0                    # configured fee rate, not cumulative fees paid
+    fee_taker: float = 0.0                    # configured fee rate, not cumulative fees paid
     balances: list[BalanceView] = field(default_factory=list)
     permissions: list[str] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        self.account_type = normalize_account_type(self.account_type)
 
 
 @dataclass

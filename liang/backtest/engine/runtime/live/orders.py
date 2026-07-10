@@ -17,13 +17,20 @@ from __future__ import annotations
 
 from typing import Any
 
+from ..contracts import OrderGatewayLike
 from ..types import (
+    FillView,
     OrderEstimate,
     OrderIdGenerator,
     OrderIntent,
     OrderStatus,
     OrderTicket,
     OrderView,
+    normalize_order_intent,
+)
+from ..validation import (
+    LIVE_ORDER_CAPABILITIES,
+    validate_order_intent,
 )
 
 
@@ -34,25 +41,30 @@ def intent_to_futures_payload(intent: OrderIntent, *, symbol_fallback: str = "")
     / ``position_side`` / ``time_in_force``. Raises ``ValueError`` on the same
     inconsistent combinations the HTTP layer rejects.
     """
-    symbol = intent.symbol or symbol_fallback
-    if not symbol:
-        raise ValueError("Order requires a symbol.")
-    otype = (intent.type or "MARKET").upper()
+    intent = normalize_order_intent(intent, symbol_fallback=symbol_fallback)
+    symbol = intent.symbol
+    expected_symbol = str(symbol_fallback or symbol).upper()
+    reason = validate_order_intent(
+        intent,
+        symbol=expected_symbol,
+        capabilities=LIVE_ORDER_CAPABILITIES,
+    )
+    if reason:
+        raise ValueError(reason)
+    otype = intent.type
     is_market = otype == "MARKET"
-    if not is_market and not (intent.price and intent.price > 0):
-        raise ValueError("Limit order requires price.")
-    if not intent.close_position and not (intent.quantity and intent.quantity > 0):
-        raise ValueError("Order requires quantity.")
 
     payload: dict[str, Any] = {
         "symbol": symbol,
         "side": intent.side,
         "type": otype,
-        "position_side": intent.position_side or "BOTH",
+        "position_side": intent.position_side,
     }
     if not is_market:
         payload["price"] = intent.price
-        payload["time_in_force"] = (intent.time_in_force or "GTC")
+        payload["time_in_force"] = (
+            "GTX" if intent.post_only else (intent.time_in_force or "GTC")
+        )
     if intent.close_position:
         payload["close_position"] = "true"
     else:
@@ -62,14 +74,14 @@ def intent_to_futures_payload(intent: OrderIntent, *, symbol_fallback: str = "")
     return payload
 
 
-class LiveOrderGateway:
+class LiveOrderGateway(OrderGatewayLike):
     """Order submission + local lifecycle tracking against a venue adapter."""
 
     def __init__(self, adapter: Any, symbol: str, *, dry_run: bool = True,
                  live_confirmation: str | None = None,
                  fee_maker: float = 0.0002, fee_taker: float = 0.0004) -> None:
         self._adapter = adapter
-        self._symbol = symbol
+        self._symbol = str(symbol).upper()
         self._dry_run = dry_run
         self._live_confirmation = live_confirmation
         self._fee_maker = fee_maker
@@ -93,6 +105,7 @@ class LiveOrderGateway:
         now: int,
         reference_price: float | None = None,
     ) -> OrderTicket:
+        intent = normalize_order_intent(intent, symbol_fallback=self._symbol)
         cid = intent.client_order_id or self.next_client_order_id()
         eid = self._eids.next()
         try:
@@ -163,12 +176,13 @@ class LiveOrderGateway:
     def get(self, client_order_id: str) -> OrderView | None:
         return self._orders.get(client_order_id)
 
-    def fills(self, client_order_id: str | None = None) -> list[Any]:
+    def fills(self, client_order_id: str | None = None) -> list[FillView]:
         # Per-order fill reconstruction (from adapter.trades) lands with the
         # streaming/reconcile pass; not modelled in this pull-based increment.
         return []
 
     def estimate(self, intent: OrderIntent, reference_price: float, *, is_maker: bool = False) -> OrderEstimate:
+        intent = normalize_order_intent(intent, symbol_fallback=self._symbol)
         qty = float(intent.quantity or 0.0)
         notional = reference_price * qty
         fee = notional * (self._fee_maker if is_maker else self._fee_taker)

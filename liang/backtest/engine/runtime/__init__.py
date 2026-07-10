@@ -1,20 +1,22 @@
-"""Strategy runtime: the imperative ``ctx.*`` SDK over the futures bar engine.
+"""The standard Liang strategy runtime and imperative ``ctx.*`` SDK.
 
 A strategy sees only ``ctx.data`` / ``ctx.account`` / ``ctx.positions`` /
 ``ctx.orders`` and drives trading by calling ``ctx.orders.place(OrderIntent)``.
 Orders run through a full lifecycle state machine and are matched on the bar
 series, backed by the existing ``FuturesAccount`` / ``Broker``. This is the
 controlled-runtime foundation from ``docs/strategy-engine-implementation-plan.md``
-(phases 0–2) and the deep-research report's ``ctx.*`` contract.
-
-The declarative futures/spot engines are untouched; this package is additive.
+(phases 0-2) and the deep-research report's ``ctx.*`` contract. All new strategy
+lifecycle, order, matching, risk, and execution work belongs in this package.
+The declarative futures/spot runners are frozen compatibility baselines.
 """
 
 from __future__ import annotations
 
+from .contracts import AccountRead, DataRead, OrderGatewayLike, PositionRead
 from .context import RuntimeContext
 from .runner import RuntimeEngineResult, run_runtime_backtest
 from .types import (
+    AccountType,
     AccountView,
     FillView,
     OrderEstimate,
@@ -30,6 +32,10 @@ from . import strategies_runtime  # noqa: F401  (registers runtime strategies on
 
 __all__ = [
     "RuntimeContext",
+    "AccountRead",
+    "DataRead",
+    "PositionRead",
+    "OrderGatewayLike",
     "RuntimeEngineResult",
     "run_runtime_backtest",
     "OrderIntent",
@@ -40,6 +46,7 @@ __all__ = [
     "OrderEstimate",
     "OrderEvent",
     "OrderStatus",
+    "AccountType",
     "AccountView",
     "PositionView",
 ]

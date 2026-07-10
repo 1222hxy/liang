@@ -1,14 +1,14 @@
-"""Bar-level futures backtest engine (signed positions, leverage, isolated margin).
+"""Shared futures account model plus a frozen declarative compatibility runner.
 
-Parallel to the spot ``engine`` package: reuses ``broker``/``metrics``/
-``indicators`` and the same causal next-open-fill loop, but models a single
-**signed** position with leverage and mark-price valuation. Funding and
-liquidation are reserved for later increments (see design doc §3, §7).
+``FuturesEngineConfig`` and ``FuturesEngineResult`` are shared infrastructure.
+``run_futures_backtest`` is retained only for existing declarative strategies;
+new strategy execution capability belongs in ``engine.runtime``.
 """
 
 from __future__ import annotations
 
-from .runner import FuturesEngineConfig, FuturesEngineResult, run_futures_backtest
+from .common import FuturesEngineConfig, FuturesEngineResult
+from .runner import run_futures_backtest
 from . import strategies_futures  # noqa: F401  (registers futures strategies on import)
 
 __all__ = ["run_futures_backtest", "FuturesEngineConfig", "FuturesEngineResult"]

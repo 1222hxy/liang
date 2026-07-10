@@ -67,6 +67,7 @@ def safe_match_decision(
         fill_price=decision.fill_price,
         fill_quantity=decision.fill_quantity,
         is_maker=decision.is_maker,
+        triggered=decision.triggered,
         reject_reason=decision.reject_reason,
     )
 

@@ -15,6 +15,9 @@ from ..futures.position import FuturesAccount
 from .types import FillView, OrderIdGenerator, OrderStatus, OrderView
 
 
+_PRICE_LIMITED_TYPES = frozenset({"LIMIT", "STOP", "TAKE_PROFIT"})
+
+
 @dataclass
 class ExecutionOutcome:
     """Result of trying to apply one order fill to the account ledger."""
@@ -136,8 +139,8 @@ class BacktestExecutionEngine:
         is_maker: bool,
     ) -> ExecutionOutcome:
         order_side: Side = "BUY" if side_sign > 0 else "SELL"
-        fill = broker.build_fill(side=order_side, reference_price=reference_price,
-                                 requested_quantity=qty, bar_volume=volume, is_maker=is_maker)
+        fill = self._build_fill(view, broker, side=order_side, reference_price=reference_price,
+                                requested_quantity=qty, bar_volume=volume, is_maker=is_maker)
         self._record_order(view, order_side, reference_price, fill)
         if fill.rejected:
             return ExecutionOutcome(OrderStatus.REJECTED, fill.reject_reason or "fill-rejected")
@@ -168,8 +171,8 @@ class BacktestExecutionEngine:
             return ExecutionOutcome(OrderStatus.REJECTED, "reduce-only-no-position")
         order_side: Side = "SELL" if pos.sign > 0 else "BUY"
         direction = pos.side
-        fill = broker.build_fill(side=order_side, reference_price=reference_price,
-                                 requested_quantity=qty, bar_volume=volume, is_maker=is_maker)
+        fill = self._build_fill(view, broker, side=order_side, reference_price=reference_price,
+                                requested_quantity=qty, bar_volume=volume, is_maker=is_maker)
         self._record_order(view, order_side, reference_price, fill)
         if fill.rejected:
             return ExecutionOutcome(OrderStatus.REJECTED, fill.reject_reason or "fill-rejected")
@@ -195,8 +198,8 @@ class BacktestExecutionEngine:
         is_maker: bool,
     ) -> ExecutionOutcome:
         order_side: Side = "BUY" if side_sign > 0 else "SELL"
-        fill = broker.build_fill(side=order_side, reference_price=reference_price,
-                                 requested_quantity=qty, bar_volume=volume, is_maker=is_maker)
+        fill = self._build_fill(view, broker, side=order_side, reference_price=reference_price,
+                                requested_quantity=qty, bar_volume=volume, is_maker=is_maker)
         self._record_order(view, order_side, reference_price, fill)
         if fill.rejected:
             return ExecutionOutcome(OrderStatus.REJECTED, fill.reject_reason or "fill-rejected")
@@ -226,8 +229,8 @@ class BacktestExecutionEngine:
             return ExecutionOutcome(OrderStatus.REJECTED, "reduce-only-no-position")
         order_side: Side = "SELL" if pos.sign > 0 else "BUY"
         direction = pos.side
-        fill = broker.build_fill(side=order_side, reference_price=reference_price,
-                                 requested_quantity=qty, bar_volume=volume, is_maker=is_maker)
+        fill = self._build_fill(view, broker, side=order_side, reference_price=reference_price,
+                                requested_quantity=qty, bar_volume=volume, is_maker=is_maker)
         self._record_order(view, order_side, reference_price, fill)
         if fill.rejected:
             return ExecutionOutcome(OrderStatus.REJECTED, fill.reject_reason or "fill-rejected")
@@ -263,9 +266,10 @@ class BacktestExecutionEngine:
         close_side: Side = "SELL" if pos.sign > 0 else "BUY"
         close_direction = pos.side
         reason = _reason(view)
-        close_fill = broker.build_fill(side=close_side, reference_price=reference_price,
-                                       requested_quantity=pos_qty, bar_volume=volume,
-                                       is_maker=is_maker)
+        close_fill = self._build_fill(
+            view, broker, side=close_side, reference_price=reference_price,
+            requested_quantity=pos_qty, bar_volume=volume, is_maker=is_maker,
+        )
         self._record_order(view, close_side, reference_price, close_fill)
         if close_fill.rejected:
             return ExecutionOutcome(OrderStatus.REJECTED, close_fill.reject_reason or "fill-rejected")
@@ -279,9 +283,10 @@ class BacktestExecutionEngine:
         last_price = close_fill.fill_price
 
         open_side: Side = "BUY" if order_sign > 0 else "SELL"
-        open_fill = broker.build_fill(side=open_side, reference_price=reference_price,
-                                      requested_quantity=dq - pos_qty, bar_volume=volume,
-                                      is_maker=is_maker)
+        open_fill = self._build_fill(
+            view, broker, side=open_side, reference_price=reference_price,
+            requested_quantity=dq - pos_qty, bar_volume=volume, is_maker=is_maker,
+        )
         self._record_order(view, open_side, reference_price, open_fill)
         if not open_fill.rejected:
             self._account.open(open_fill, side_sign=order_sign, time=now, index=index,
@@ -296,6 +301,27 @@ class BacktestExecutionEngine:
             last_price = open_fill.fill_price
         view.executed_qty += filled_qty
         return ExecutionOutcome(OrderStatus.FILLED, "fill", last_price, filled_qty)
+
+    @staticmethod
+    def _build_fill(
+        view: OrderView,
+        broker: Broker,
+        *,
+        side: Side,
+        reference_price: float,
+        requested_quantity: float,
+        bar_volume: float,
+        is_maker: bool,
+    ) -> Any:
+        price_limit = view.price if view.type in _PRICE_LIMITED_TYPES else None
+        return broker.build_fill(
+            side=side,
+            reference_price=reference_price,
+            requested_quantity=requested_quantity,
+            bar_volume=bar_volume,
+            is_maker=is_maker,
+            price_limit=price_limit,
+        )
 
     def _record_fill(self, view: OrderView, fill: Any, role: str, now: int) -> None:
         self.fill_records.append(FillView(

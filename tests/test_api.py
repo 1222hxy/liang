@@ -619,43 +619,23 @@ def test_backtest_analysis_upload_csv_rejects_missing_fields(monkeypatch):
     assert "volume" in response.json()["detail"]
 
 
-def test_backtest_analysis_run_hft(monkeypatch):
-    source = Path("data/hft/BTCUSDT-quick-feed.npz").resolve()
-    root = Path(".tmp/test-api-backtest-hft").resolve()
-    reports_root = root / "reports"
-    analysis_root = reports_root / "backtests"
-    data_root = root / "data"
-    hft_root = data_root / "hft"
-    analysis_root.mkdir(parents=True, exist_ok=True)
-    hft_root.mkdir(parents=True, exist_ok=True)
-    (hft_root / source.name).write_bytes(source.read_bytes())
-    monkeypatch.setattr("liang.api.REPORTS_ROOT", reports_root)
-    monkeypatch.setattr("liang.api.ANALYSIS_REPORTS_ROOT", analysis_root)
-    monkeypatch.setattr("liang.api.DATA_ROOT", data_root)
+def test_backtest_analysis_run_hft_is_archived():
     client = TestClient(app)
 
     response = client.post(
         "/api/backtests/analysis/run-hft",
-        json={
-            "data": ".tmp/test-api-backtest-hft/data/hft/" + source.name,
-            "symbol": "BTCUSDT",
-            "interval": "1m",
-            "strategy": "aggressive-replay",
-            "initialCapital": 10000,
-            "maxSteps": 200,
-        },
+        json={"data": "data/hft/BTCUSDT-quick-feed.npz"},
     )
 
-    assert response.status_code == 200
-    payload = response.json()
-    assert payload["run"]["strategyId"] == "aggressive-replay"
-    assert "backtests/" in payload["run"]["path"]
+    assert response.status_code == 410
+    assert response.json()["detail"] == "HftBacktest is archived and frozen"
+
+    legacy_response = client.post("/api/backtests/run-tiny-maker", json={})
+    assert legacy_response.status_code == 410
 
     datasets_response = client.get("/api/backtests/analysis/datasets")
     assert datasets_response.status_code == 200
-    hft_item = datasets_response.json()["inventory"]["hftDatasets"][0]
-    assert hft_item["rows"] > 0
-    assert hft_item["firstTime"] <= hft_item["lastTime"]
+    assert datasets_response.json()["inventory"]["hftDatasets"] == []
 
 
 def test_backtest_analysis_report_rejects_sibling_prefix_escape(monkeypatch):
@@ -679,7 +659,7 @@ def test_backtest_analysis_report_rejects_sibling_prefix_escape(monkeypatch):
     assert response.status_code == 400
 
 
-def test_backtest_hft_data_rejects_sibling_prefix_escape(monkeypatch):
+def test_backtest_hft_data_endpoint_stays_frozen(monkeypatch):
     root = Path(".tmp/test-api-data-paths").resolve()
     reports_root = root / "reports"
     analysis_root = reports_root / "backtests"
@@ -699,7 +679,93 @@ def test_backtest_hft_data_rejects_sibling_prefix_escape(monkeypatch):
         json={"data": escape.relative_to(Path.cwd()).as_posix()},
     )
 
-    assert response.status_code == 400
+    assert response.status_code == 410
+
+
+def test_l1_dataset_api_reports_empty_inventory_and_validation_error(monkeypatch):
+    data_root = Path(".tmp/test-api-l1-empty").resolve()
+    data_root.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr("liang.api.DATA_ROOT", data_root)
+    client = TestClient(app)
+
+    inventory = client.get("/api/market-data/l1/datasets")
+    validation = client.post(
+        "/api/market-data/l1/validate",
+        json={"symbol": "BTCUSDT"},
+    )
+
+    assert inventory.status_code == 200
+    assert inventory.json() == {"datasets": []}
+    assert validation.status_code == 200
+    assert validation.json()["status"] == "Error"
+    assert validation.json()["errors"][0].startswith("no-data:")
+
+
+def test_l1_collector_api_proxies_loopback_control(monkeypatch):
+    calls = []
+
+    async def fake_request(method, path, *, json_payload=None):
+        calls.append((method, path, json_payload))
+        return {"status": "collecting", "watchlist": ["BTCUSDT"]}
+
+    monkeypatch.setattr("liang.api._collector_request", fake_request)
+    client = TestClient(app)
+
+    status = client.get("/api/market-data/l1/collector")
+    watchlist = client.put(
+        "/api/market-data/l1/collector/watchlist",
+        json={"symbols": ["btcusdt"]},
+    )
+
+    assert status.status_code == 200
+    assert watchlist.status_code == 200
+    assert calls == [
+        ("GET", "/status", None),
+        ("PUT", "/watchlist", {"symbols": ["BTCUSDT"]}),
+    ]
+
+
+def test_l1_backtest_requires_runtime_strategy_and_bar_validation_is_rejected(monkeypatch):
+    data_root = Path(".tmp/test-api-l1-request").resolve()
+    dataset = data_root / "l1" / "venue=binance" / "market=usdm_futures" / "symbol=BTCUSDT"
+    dataset.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr("liang.api.DATA_ROOT", data_root)
+    client = TestClient(app)
+    base_snapshot = {
+        "dataset": {
+            "datasetId": str(dataset),
+            "dataPath": str(dataset),
+            "dataSource": "l1-parquet",
+            "symbol": "BTCUSDT",
+            "timeframe": "tick",
+        },
+        "execution": {"matchingMode": "l1_observed"},
+        "capital": {"initialBalance": 10_000},
+    }
+
+    invalid = client.post(
+        "/api/backtests",
+        json={
+            "configSnapshot": {
+                **base_snapshot,
+                "strategy": {"strategyId": "trend-follow", "params": {}},
+            }
+        },
+    )
+    validation = client.post(
+        "/api/backtests/validate",
+        json={
+            "configSnapshot": {
+                **base_snapshot,
+                "strategy": {"strategyId": "runtime-ema-cross", "params": {}},
+            }
+        },
+    )
+
+    assert invalid.status_code == 400
+    assert "runtime or script" in invalid.json()["detail"]
+    assert validation.status_code == 400
+    assert "bar-based" in validation.json()["detail"]
 
 
 def test_fund_pool_saves_local_items(monkeypatch):

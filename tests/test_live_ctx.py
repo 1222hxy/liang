@@ -136,9 +136,16 @@ def test_intent_to_payload_close_position_omits_quantity():
 def test_gateway_dry_run_does_not_submit():
     adapter = FakeAdapter(klines_rows=_bars(3))
     gw = LiveOrderGateway(adapter, "BTCUSDT", dry_run=True)
-    ticket = gw.place(OrderIntent(symbol="BTCUSDT", side="BUY", type="MARKET", quantity=0.2), now=1)
+    ticket = gw.place(
+        OrderIntent(symbol="btcusdt", side="buy", type="market", quantity=0.2),
+        now=1,
+    )
     assert ticket.accepted
     assert ticket.status == OrderStatus.ACCEPTED
+    assert (ticket.symbol, ticket.side, ticket.type) == ("BTCUSDT", "BUY", "MARKET")
+    view = gw.get(ticket.client_order_id)
+    assert view is not None
+    assert (view.symbol, view.side, view.type) == ("BTCUSDT", "BUY", "MARKET")
     assert ticket.venue_order_id is None
     assert adapter.placed == []          # nothing sent
     assert gw.open_order_count() == 1
@@ -147,11 +154,26 @@ def test_gateway_dry_run_does_not_submit():
 def test_gateway_allow_orders_submits_once():
     adapter = FakeAdapter(klines_rows=_bars(3))
     gw = LiveOrderGateway(adapter, "BTCUSDT", dry_run=False)
-    ticket = gw.place(OrderIntent(symbol="BTCUSDT", side="BUY", type="MARKET", quantity=0.2), now=1)
+    ticket = gw.place(
+        OrderIntent(
+            symbol="btcusdt",
+            side="buy",
+            type="market",
+            quantity=0.2,
+            position_side="long",
+        ),
+        now=1,
+    )
     assert ticket.accepted
     assert ticket.venue_order_id == "999"
     assert len(adapter.placed) == 1
-    assert adapter.placed[0]["symbol"] == "BTCUSDT"
+    assert adapter.placed[0] == {
+        "symbol": "BTCUSDT",
+        "side": "BUY",
+        "type": "MARKET",
+        "position_side": "LONG",
+        "quantity": 0.2,
+    }
 
 
 def test_gateway_rejects_bad_intent_without_submitting():

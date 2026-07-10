@@ -17,25 +17,43 @@ from typing import Any, Sequence
 from .. import indicators
 from ..broker import CostModel
 from ..futures.position import FuturesAccount
-from .types import AccountView, BalanceView, PositionView
+from .contracts import AccountRead, DataRead, PositionRead
+from .types import (
+    AccountType,
+    AccountView,
+    BalanceView,
+    PositionView,
+    normalize_account_type,
+)
 
 
-class DataProvider:
+class DataProvider(DataRead):
     """``ctx.data`` — causal, read-only market data for the current bar."""
 
     def __init__(self, bars: list[dict[str, Any]], symbol: str, instrument_type: str) -> None:
         self._bars = bars
-        self.symbol = symbol
-        self.instrument_type = instrument_type
+        self._symbol = symbol
+        self._instrument_type = instrument_type
         self._index = 0
         self._mark_price = float(bars[0]["close"]) if bars else 0.0
         self._funding_rate = 0.0
+        self._indicator_cache: dict[tuple[Any, ...], Any] = {}
+        self._indicator_cache_bars = bars
+        self._indicator_cache_length = len(bars)
 
     # The runner advances these each bar before calling the strategy.
     def _advance(self, index: int, mark_price: float, funding_rate: float) -> None:
         self._index = index
         self._mark_price = mark_price
         self._funding_rate = funding_rate
+
+    @property
+    def symbol(self) -> str:
+        return self._symbol
+
+    @property
+    def instrument_type(self) -> str:
+        return self._instrument_type
 
     @property
     def index(self) -> int:
@@ -54,10 +72,10 @@ class DataProvider:
         ``timeframe`` is accepted for forward-compatibility (multi-timeframe is
         not modelled this increment); passing a different one is ignored.
         """
-        window = self._bars[: self._index + 1]
         if limit is not None and limit > 0:
-            window = window[-limit:]
-        return window
+            start = max(0, self._index + 1 - limit)
+            return self._bars[start : self._index + 1]
+        return self._bars[: self._index + 1]
 
     def value(self, field: str = "close", offset: int = 0) -> float | None:
         """Read a bar field ``offset`` bars back from the current one (0 = now)."""
@@ -75,51 +93,54 @@ class DataProvider:
         return self._funding_rate
 
     def indicator(self, name: str, source: Sequence[float] | None = None, **kwargs: Any) -> Any:
-        """Compute a named indicator over ``source`` and return its latest value.
+        """Compute a named indicator and return the value visible at this bar.
 
         Reuses ``engine.indicators`` (the same causal implementations the
         declarative engine uses) so runtime and legacy strategies can never
-        disagree on an indicator value. ``source`` defaults to visible closes.
-        Returns the last element of the indicator series (may be ``None`` during
-        warm-up); tuple-returning indicators (macd/bollinger) return a tuple of
-        latest values.
+        disagree on an indicator value. With the default close source, the
+        prefix-stable full series is cached and indexed at the current bar.
+        Explicit ``source`` values are computed directly and return their final
+        value. Results may be ``None`` during warm-up; tuple-returning indicators
+        (macd/bollinger) return a tuple of values.
         """
-        if source is None:
-            source = [float(b["close"]) for b in self.bars()]
-        source = list(source)
         key = name.lower()
-        if key == "sma":
-            return _last(indicators.sma(source, int(kwargs["period"])))
-        if key == "ema":
-            return _last(indicators.ema(source, int(kwargs["period"])))
-        if key == "rsi":
-            return _last(indicators.rsi(source, int(kwargs["period"])))
-        if key in ("rolling_max", "max"):
-            return _last(indicators.rolling_max(source, int(kwargs["period"])))
-        if key in ("rolling_min", "min"):
-            return _last(indicators.rolling_min(source, int(kwargs["period"])))
-        if key == "macd":
-            line, signal, hist = indicators.macd(
-                source, int(kwargs.get("fast", 12)), int(kwargs.get("slow", 26)),
-                int(kwargs.get("signal", 9)),
-            )
-            return _last(line), _last(signal), _last(hist)
-        if key in ("bollinger", "boll"):
-            mid, up, low = indicators.bollinger(
-                source, int(kwargs.get("period", 20)), float(kwargs.get("numStd", 2.0)),
-            )
-            return _last(mid), _last(up), _last(low)
-        raise ValueError(f"Unknown indicator: {name}")
+        if source is None:
+            self._refresh_indicator_cache()
+            cache_key = _indicator_cache_key(key, kwargs)
+            if cache_key not in self._indicator_cache:
+                source_values = [float(b["close"]) for b in self._bars]
+                self._indicator_cache[cache_key] = _indicator_series(
+                    key,
+                    source_values,
+                    kwargs,
+                )
+            return _at(self._indicator_cache[cache_key], self._index)
+        return _last_value(_indicator_series(key, list(source), kwargs))
+
+    def _refresh_indicator_cache(self) -> None:
+        if (
+            self._indicator_cache_bars is self._bars
+            and self._indicator_cache_length == len(self._bars)
+        ):
+            return
+        self._indicator_cache.clear()
+        self._indicator_cache_bars = self._bars
+        self._indicator_cache_length = len(self._bars)
 
 
-class AccountProvider:
+class AccountProvider(AccountRead):
     """``ctx.account`` — read-only funding-pool view over ``FuturesAccount``."""
 
-    def __init__(self, account: FuturesAccount, cost: CostModel, account_type: str = "USDM_FUTURES",
-                 quote_asset: str = "USDT") -> None:
+    def __init__(
+        self,
+        account: FuturesAccount,
+        cost: CostModel,
+        account_type: AccountType | str = AccountType.USDM_FUTURES,
+        quote_asset: str = "USDT",
+    ) -> None:
         self._account = account
         self._cost = cost
-        self._account_type = account_type
+        self._account_type = normalize_account_type(account_type)
         self._quote_asset = quote_asset
         self._mark_price = 0.0
         self._reserved_order_margin = 0.0
@@ -130,7 +151,7 @@ class AccountProvider:
 
     # --- convenience reads a strategy uses directly ----------------------
     @property
-    def account_type(self) -> str:
+    def account_type(self) -> AccountType:
         return self._account_type
 
     @property
@@ -187,11 +208,11 @@ class AccountProvider:
                 wallet_balance=self.wallet_balance,
                 margin_available=True,
             )],
-            permissions=[self._account_type],
+            permissions=[self._account_type.value],
         )
 
 
-class PositionProvider:
+class PositionProvider(PositionRead):
     """``ctx.positions`` — unified view over the single signed futures position."""
 
     def __init__(self, account: FuturesAccount, symbol: str) -> None:
@@ -249,5 +270,67 @@ class PositionProvider:
         return pos.quantity * self._mark_price
 
 
-def _last(series: list[Any]) -> Any:
+def _indicator_cache_key(key: str, kwargs: dict[str, Any]) -> tuple[Any, ...]:
+    if key in {"sma", "ema", "rsi"}:
+        return key, int(kwargs["period"])
+    if key in {"rolling_max", "max"}:
+        return "rolling_max", int(kwargs["period"])
+    if key in {"rolling_min", "min"}:
+        return "rolling_min", int(kwargs["period"])
+    if key == "macd":
+        return (
+            "macd",
+            int(kwargs.get("fast", 12)),
+            int(kwargs.get("slow", 26)),
+            int(kwargs.get("signal", 9)),
+        )
+    if key in {"bollinger", "boll"}:
+        return (
+            "bollinger",
+            int(kwargs.get("period", 20)),
+            float(kwargs.get("numStd", 2.0)),
+        )
+    raise ValueError(f"Unknown indicator: {key}")
+
+
+def _indicator_series(
+    key: str,
+    source: list[float],
+    kwargs: dict[str, Any],
+) -> Any:
+    if key == "sma":
+        return indicators.sma(source, int(kwargs["period"]))
+    if key == "ema":
+        return indicators.ema(source, int(kwargs["period"]))
+    if key == "rsi":
+        return indicators.rsi(source, int(kwargs["period"]))
+    if key in ("rolling_max", "max"):
+        return indicators.rolling_max(source, int(kwargs["period"]))
+    if key in ("rolling_min", "min"):
+        return indicators.rolling_min(source, int(kwargs["period"]))
+    if key == "macd":
+        return indicators.macd(
+            source,
+            int(kwargs.get("fast", 12)),
+            int(kwargs.get("slow", 26)),
+            int(kwargs.get("signal", 9)),
+        )
+    if key in ("bollinger", "boll"):
+        return indicators.bollinger(
+            source,
+            int(kwargs.get("period", 20)),
+            float(kwargs.get("numStd", 2.0)),
+        )
+    raise ValueError(f"Unknown indicator: {key}")
+
+
+def _last_value(series: Any) -> Any:
+    if isinstance(series, tuple):
+        return tuple(values[-1] if values else None for values in series)
     return series[-1] if series else None
+
+
+def _at(series: Any, index: int) -> Any:
+    if isinstance(series, tuple):
+        return tuple(values[index] if 0 <= index < len(values) else None for values in series)
+    return series[index] if 0 <= index < len(series) else None

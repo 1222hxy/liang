@@ -9,18 +9,17 @@ onto every gateway call so a strategy never has to pass ``now`` itself.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from typing import Any
 
-from .orders import BacktestOrderGateway
+from .contracts import AccountRead, DataRead, OrderGatewayLike, PositionRead
 from .types import FillView, OrderEstimate, OrderIntent, OrderTicket, OrderView
-from .providers import AccountProvider, DataProvider, PositionProvider
 
 
 class OrdersFacade:
-    """Time-stamping wrapper over ``BacktestOrderGateway`` for ``ctx.orders``."""
+    """Time-stamping wrapper over any runtime order gateway."""
 
-    def __init__(self, gateway: BacktestOrderGateway) -> None:
+    def __init__(self, gateway: OrderGatewayLike) -> None:
         self._gateway = gateway
         self._now = 0
         self._last_close = 0.0
@@ -70,9 +69,9 @@ class OrdersFacade:
 class RuntimeContext:
     """What a strategy sees at one decision point (the current bar close)."""
 
-    data: DataProvider
-    account: AccountProvider
-    positions: PositionProvider
+    data: DataRead
+    account: AccountRead
+    positions: PositionRead
     orders: OrdersFacade
     symbol: str
     instrument_type: str
@@ -91,6 +90,7 @@ class RuntimeContext:
 _INTENT_ALIASES = {
     "quoteOrderQty": "quote_order_qty",
     "triggerPrice": "trigger_price",
+    "workingType": "working_type",
     "timeInForce": "time_in_force",
     "postOnly": "post_only",
     "reduceOnly": "reduce_only",
@@ -99,6 +99,7 @@ _INTENT_ALIASES = {
     "marginMode": "margin_mode",
     "clientOrderId": "client_order_id",
 }
+_INTENT_FIELDS = frozenset(field.name for field in fields(OrderIntent))
 
 
 def _coerce_intent(intent: OrderIntent | dict[str, Any]) -> OrderIntent:
@@ -107,5 +108,16 @@ def _coerce_intent(intent: OrderIntent | dict[str, Any]) -> OrderIntent:
         return intent
     if not isinstance(intent, dict):
         raise TypeError("ctx.orders.place expects an OrderIntent or a dict")
+    unknown = sorted(
+        key for key in intent
+        if _INTENT_ALIASES.get(key, key) not in _INTENT_FIELDS
+    )
+    if unknown:
+        supported = ", ".join(sorted(_INTENT_FIELDS))
+        names = ", ".join(unknown)
+        raise TypeError(
+            f"ctx.orders received unknown order field(s): {names}. "
+            f"Supported fields: {supported}"
+        )
     kwargs = {_INTENT_ALIASES.get(k, k): v for k, v in intent.items()}
     return OrderIntent(**kwargs)

@@ -11,12 +11,16 @@ from __future__ import annotations
 
 from copy import deepcopy
 
+import pytest
+
+from liang.backtest.engine import indicators
 from liang.backtest.engine.broker import Broker, CostModel, ExchangeRules, Fill
 from liang.backtest.engine.futures import FuturesEngineConfig
 from liang.backtest.engine.futures.position import FuturesAccount
 from liang.backtest.engine.runtime import run_runtime_backtest
+from liang.backtest.engine.runtime.context import _coerce_intent
 from liang.backtest.engine.runtime.orders import BacktestOrderGateway
-from liang.backtest.engine.runtime.providers import AccountProvider, PositionProvider
+from liang.backtest.engine.runtime.providers import AccountProvider, DataProvider, PositionProvider
 from liang.backtest.engine.runtime.types import OrderIntent, OrderStatus
 from liang.backtest.engine.strategy import create_strategy
 
@@ -85,6 +89,62 @@ def test_account_and_position_providers_match_account():
     assert abs(pp.net_exposure() - 20.0 * 110.0) < 1e-9
 
 
+def test_data_provider_caches_default_indicator_series_and_invalidates_on_growth(monkeypatch):
+    bars = _bars([100, 101, 102, 103])
+    provider = DataProvider(bars, "BTCUSDT", "usdm_futures")
+    real_ema = indicators.ema
+    calls = 0
+
+    def counted_ema(values, period):
+        nonlocal calls
+        calls += 1
+        return real_ema(values, period)
+
+    monkeypatch.setattr(indicators, "ema", counted_ema)
+    expected = real_ema([100.0, 101.0, 102.0, 103.0], 2)
+    for index, value in enumerate(expected):
+        provider._advance(index, float(bars[index]["close"]), 0.0)
+        assert provider.indicator("ema", period=2) == value
+    assert calls == 1
+
+    bars.append({
+        "time": bars[-1]["time"] + 3600,
+        "open": 103.0,
+        "high": 104.5,
+        "low": 102.5,
+        "close": 104.0,
+        "volume": 1000.0,
+        "interval": "1h",
+    })
+    provider._advance(4, 104.0, 0.0)
+    assert provider.indicator("ema", period=2) == real_ema(
+        [100.0, 101.0, 102.0, 103.0, 104.0],
+        2,
+    )[4]
+    assert calls == 2
+
+
+def test_data_provider_bars_limit_returns_visible_tail():
+    bars = _bars([100, 101, 102, 103, 104])
+    provider = DataProvider(bars, "BTCUSDT", "usdm_futures")
+    provider._advance(3, 103.0, 0.0)
+
+    assert provider.bars(limit=2) == bars[2:4]
+
+
+def test_coerce_intent_reports_unknown_strategy_fields():
+    with pytest.raises(TypeError) as exc_info:
+        _coerce_intent({
+            "symbol": "BTCUSDT",
+            "side": "BUY",
+            "quantitty": 1.0,
+        })
+
+    message = str(exc_info.value)
+    assert "unknown order field(s): quantitty" in message
+    assert "quantity" in message
+
+
 # --- order lifecycle state machine ------------------------------------------
 
 def _gateway():
@@ -102,6 +162,36 @@ def test_market_order_fills_at_next_open():
     assert acc.position is not None and acc.position.side == "LONG"
     assert any(e.event_type == "FILLED" for e in gw.events)
     assert gw.open_order_count() == 0
+
+
+def test_gateway_normalizes_lowercase_intent_before_risk_and_execution():
+    acc, gw, broker = _gateway()
+    b0, b1 = _bars([100, 100])
+    raw = OrderIntent(
+        symbol="btcusdt",
+        side="buy",
+        type="market",
+        quantity=1.0,
+        working_type="last_price",
+        position_side="both",
+        margin_mode="ISOLATED",
+    )
+
+    ticket = gw.place(raw, now=b0["time"])
+    view = gw.get(ticket.client_order_id)
+
+    assert ticket.accepted is True
+    assert (ticket.symbol, ticket.side, ticket.type) == ("BTCUSDT", "BUY", "MARKET")
+    assert view is not None
+    assert (view.symbol, view.side, view.type, view.position_side) == (
+        "BTCUSDT", "BUY", "MARKET", "BOTH",
+    )
+    assert raw.side == "buy"  # boundary normalization does not mutate strategy state
+
+    gw.match(b1, broker, 1)
+
+    assert acc.position is not None
+    assert acc.position.side == "LONG"
 
 
 def test_limit_order_works_then_fills_when_crossed():

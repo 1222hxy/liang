@@ -1,14 +1,25 @@
-"""Bar-level backtest engine.
+"""Backtest engine package.
 
-A causal, event-driven spot backtester that fixes the toy simulator's flaws:
-signals are computed on bar close and executed on the NEXT bar's open (no
-look-ahead), intrabar high/low trigger stops, real maker/taker fees, three
-slippage models, and exchange tick/lot/min-notional quantization.
+``engine.runtime`` is the only standard strategy runtime. The historical
+``run_backtest``/``EngineConfig`` exports remain for compatibility with existing
+spot presets and validation baselines; they are frozen and must not receive new
+strategy or execution capabilities.
 """
 
 from __future__ import annotations
 
 from .runner import run_backtest, EngineConfig, EngineResult
+from .runtime import RuntimeEngineResult, run_runtime_backtest
 from . import strategies_builtin  # noqa: F401  (registers built-in strategies on import)
 
-__all__ = ["run_backtest", "EngineConfig", "EngineResult"]
+STANDARD_STRATEGY_RUNTIME = "liang.backtest.engine.runtime"
+
+__all__ = [
+    "STANDARD_STRATEGY_RUNTIME",
+    "RuntimeEngineResult",
+    "run_runtime_backtest",
+    # Frozen compatibility exports.
+    "run_backtest",
+    "EngineConfig",
+    "EngineResult",
+]
