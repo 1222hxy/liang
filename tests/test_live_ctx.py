@@ -24,6 +24,9 @@ from liang.backtest.engine.runtime.live import (
 from liang.backtest.engine.runtime.types import OrderIntent, OrderStatus
 
 
+_UNSET = object()
+
+
 def _bars(n: int, start: float = 100.0) -> list[list[Any]]:
     """n raw Binance-style kline rows, close rising by 1 each bar (ms times)."""
     rows = []
@@ -41,7 +44,8 @@ class FakeAdapter:
                  mark_time=None, account=None, positions=None,
                  open_orders=None, order_history=None, trades=None,
                  place_response=None, cancel_response=None,
-                 place_error=None, cancel_error=None, mark_error=None) -> None:
+                 cancel_all_response=_UNSET, place_error=None, cancel_error=None,
+                 cancel_all_error=None, mark_error=None) -> None:
         # klines()/mark_price() map raw rows the way the real adapter does.
         from liang.futures_adapter import normalize_futures_kline_bar
         self._bars = [normalize_futures_kline_bar(r) for r in klines_rows]
@@ -63,8 +67,14 @@ class FakeAdapter:
             if cancel_response is None
             else cancel_response
         )
+        self._cancel_all_response = (
+            {"code": 200, "msg": "success"}
+            if cancel_all_response is _UNSET
+            else cancel_all_response
+        )
         self._place_error = place_error
         self._cancel_error = cancel_error
+        self._cancel_all_error = cancel_all_error
         self._mark_error = mark_error
         self.placed: list[dict[str, Any]] = []
         self.canceled: list[dict[str, Any]] = []
@@ -116,7 +126,9 @@ class FakeAdapter:
 
     def cancel_all_orders(self, *, symbol, recv_window=None):
         self.cancel_all_calls.append({"symbol": symbol})
-        return {"code": 200, "msg": "success"}
+        if self._cancel_all_error is not None:
+            raise self._cancel_all_error
+        return self._cancel_all_response
 
 
 # ─── Pure mappers ────────────────────────────────────────────────────────────
@@ -451,6 +463,144 @@ def test_gateway_reconcile_updates_status_and_deduplicates_fills():
     assert len(gateway.fills(ticket.client_order_id)) == 2
 
 
+def test_gateway_reconcile_does_not_regress_terminal_state_from_stale_row():
+    adapter = FakeAdapter(klines_rows=_bars(3))
+    gateway = LiveOrderGateway(adapter, "BTCUSDT", dry_run=False)
+    ticket = gateway.place(
+        OrderIntent(
+            symbol="BTCUSDT",
+            side="BUY",
+            type="MARKET",
+            quantity=0.2,
+            client_order_id="terminal-stays-terminal",
+        ),
+        now=1,
+    )
+    filled_row = {
+        "orderId": 999,
+        "clientOrderId": ticket.client_order_id,
+        "status": "FILLED",
+        "quantity": 0.2,
+        "executedQuantity": 0.2,
+        "updateTime": 4,
+    }
+    gateway.reconcile(
+        open_orders=[],
+        order_history=[filled_row],
+        trades=[],
+        now=4,
+    )
+
+    stale_working_row = {
+        **filled_row,
+        "status": "NEW",
+        "executedQuantity": 0.0,
+        "updateTime": 2,
+    }
+    result = gateway.reconcile(
+        open_orders=[stale_working_row],
+        order_history=[],
+        trades=[],
+        now=5,
+    )
+
+    view = gateway.get(ticket.client_order_id)
+    assert result["updatedOrders"] == 0
+    assert view.status is OrderStatus.FILLED
+    assert view.executed_qty == 0.2
+    assert gateway.open_order_count() == 0
+
+
+def test_gateway_clamps_venue_executed_quantity_and_audits_anomaly():
+    adapter = FakeAdapter(klines_rows=_bars(3))
+    gateway = LiveOrderGateway(adapter, "BTCUSDT", dry_run=False)
+    ticket = gateway.place(
+        OrderIntent(
+            symbol="BTCUSDT",
+            side="BUY",
+            type="MARKET",
+            quantity=0.2,
+            client_order_id="overfilled-row",
+        ),
+        now=1,
+    )
+    gateway.reconcile(
+        open_orders=[{
+            "orderId": 999,
+            "clientOrderId": ticket.client_order_id,
+            "status": "PARTIALLY_FILLED",
+            "quantity": 0.2,
+            "executedQuantity": 0.3,
+            "updateTime": 2,
+        }],
+        order_history=[],
+        trades=[],
+        now=2,
+    )
+
+    view = gateway.get(ticket.client_order_id)
+    assert view.executed_qty == 0.2
+    anomalies = [
+        event
+        for event in gateway.events
+        if event.event_type == "RECONCILE_ANOMALY"
+    ]
+    assert len(anomalies) == 1
+    assert anomalies[0].reason == "venue-executed-qty-exceeds-orig"
+
+
+def test_gateway_clamps_cumulative_trade_quantity_but_keeps_raw_fills():
+    adapter = FakeAdapter(klines_rows=_bars(3))
+    gateway = LiveOrderGateway(adapter, "BTCUSDT", dry_run=False)
+    ticket = gateway.place(
+        OrderIntent(
+            symbol="BTCUSDT",
+            side="BUY",
+            type="MARKET",
+            quantity=0.2,
+            client_order_id="overfilled-trades",
+        ),
+        now=1,
+    )
+    trades = [
+        {
+            "id": trade_id,
+            "orderId": 999,
+            "symbol": "BTCUSDT",
+            "side": "BUY",
+            "price": 100.0,
+            "quantity": 0.15,
+            "commission": 0.0,
+            "maker": False,
+            "time": trade_id * 1_000,
+        }
+        for trade_id in (1, 2)
+    ]
+    gateway.reconcile(
+        open_orders=[],
+        order_history=[{
+            "orderId": 999,
+            "clientOrderId": ticket.client_order_id,
+            "status": "FILLED",
+            "quantity": 0.2,
+            "executedQuantity": 0.2,
+            "updateTime": 2,
+        }],
+        trades=trades,
+        now=2,
+    )
+
+    view = gateway.get(ticket.client_order_id)
+    assert view.status is OrderStatus.FILLED
+    assert view.executed_qty == 0.2
+    assert sum(fill.quantity for fill in gateway.fills(ticket.client_order_id)) == 0.3
+    assert any(
+        event.event_type == "RECONCILE_ANOMALY"
+        and event.reason == "venue-executed-qty-exceeds-orig"
+        for event in gateway.events
+    )
+
+
 # ─── Session sync + step ─────────────────────────────────────────────────────
 
 
@@ -586,6 +736,54 @@ def test_strategy_failure_bulk_cancels_orders_and_preserves_original_error():
     assert session.safety_events[-1]["canceled"] == 1
     assert session.safety_events[-1]["remainingActive"] == 0
     assert session.safety_events[-1]["cleanupError"] == ""
+
+
+@pytest.mark.parametrize("cancel_all_response", [None, {}])
+def test_strategy_failure_does_not_treat_ambiguous_bulk_cancel_as_success(
+    cancel_all_response,
+):
+    adapter = FakeAdapter(
+        klines_rows=_bars(5),
+        account={
+            "totalMarginBalance": "1000",
+            "totalWalletBalance": "1000",
+            "availableBalance": "1000",
+            "totalInitialMargin": "0",
+            "totalMaintMargin": "0",
+            "totalUnrealizedProfit": "0",
+            "assets": [],
+        },
+        positions=[],
+        cancel_all_response=cancel_all_response,
+    )
+    session = LiveRuntimeSession(
+        "BTCUSDT",
+        adapter=adapter,
+        allow_orders=True,
+    )
+
+    class Strat:
+        def on_bar(self, ctx):
+            ctx.orders.place(
+                OrderIntent(
+                    symbol=ctx.symbol,
+                    side="BUY",
+                    type="MARKET",
+                    quantity=0.1,
+                )
+            )
+            raise ValueError("strategy exploded")
+
+    with pytest.raises(ValueError, match="strategy exploded"):
+        asyncio.run(session.step(Strat()))
+
+    view = session.order_gateway.open_orders()[0]
+    safety_event = session.safety_events[-1]
+    assert view.status is OrderStatus.UNKNOWN
+    assert adapter.cancel_all_calls == [{"symbol": "BTCUSDT"}]
+    assert safety_event["canceled"] == 0
+    assert safety_event["remainingActive"] == 1
+    assert "did not acknowledge success" in safety_event["cleanupError"]
 
 
 def test_order_enabled_session_rejects_script_facade_before_sync():

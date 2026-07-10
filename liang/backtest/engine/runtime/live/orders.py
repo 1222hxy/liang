@@ -99,9 +99,11 @@ class LiveOrderGateway(OrderGatewayLike):
         self._fids = OrderIdGenerator("fill-live")
         self._orders: dict[str, OrderView] = {}      # keyed by client_order_id
         self._venue_to_client: dict[str, str] = {}
+        self._venue_update_times: dict[str, int] = {}
         self._fills: list[FillView] = []
         self._fills_by_client_id: dict[str, list[FillView]] = {}
         self._seen_trade_keys: set[str] = set()
+        self._reported_anomalies: set[tuple[str, str]] = set()
         self.events: list[OrderEvent] = []
         self.submitted: list[dict[str, Any]] = []     # audit of real submissions
 
@@ -179,9 +181,14 @@ class LiveOrderGateway(OrderGatewayLike):
             else:
                 view.venue_order_id = str(venue_id)
                 self._venue_to_client[str(venue_id)] = cid
+                response_data = _response_data(response)
                 response_status = _map_venue_status(_extract_status(response))
                 view.status = response_status or OrderStatus.ACCEPTED
-                self._apply_response_quantities(view, _response_data(response))
+                quantity_anomaly = self._apply_response_quantities(
+                    view,
+                    response_data,
+                )
+                self._remember_venue_update_time(view, response_data)
                 view.reject_reason = ""
             view.updated_at = now
             audit["venueOrderId"] = venue_id
@@ -192,6 +199,8 @@ class LiveOrderGateway(OrderGatewayLike):
                 now,
                 view.reject_reason or "venue-ack",
             )
+            if venue_id is not None and quantity_anomaly:
+                self._emit_quantity_anomaly(view, now)
             return self._ticket(view)
         except Exception as exc:  # noqa: BLE001 - submission may have reached the venue
             view.status = OrderStatus.UNKNOWN
@@ -240,11 +249,18 @@ class LiveOrderGateway(OrderGatewayLike):
                 view.reject_reason = "cancel-response-missing-status"
                 self._emit(view, "CANCEL_FAILED", now, view.reject_reason)
                 return False
-            self._apply_response_quantities(view, _response_data(response))
+            response_data = _response_data(response)
+            quantity_anomaly = self._apply_response_quantities(
+                view,
+                response_data,
+            )
+            self._remember_venue_update_time(view, response_data)
             view.status = status
             view.updated_at = now
             view.reject_reason = ""
             self._emit(view, status.value, now, "venue-cancel-response")
+            if quantity_anomaly:
+                self._emit_quantity_anomaly(view, now)
             return status is OrderStatus.CANCELED
         except Exception as exc:  # noqa: BLE001 - cancellation outcome is unknown
             view.status = OrderStatus.UNKNOWN
@@ -429,7 +445,7 @@ class LiveOrderGateway(OrderGatewayLike):
         self,
         view: OrderView,
         data: dict[str, Any],
-    ) -> None:
+    ) -> bool:
         orig = _dict_float(data, "quantity", "origQty", "orig_qty")
         executed = _dict_float(
             data,
@@ -439,8 +455,44 @@ class LiveOrderGateway(OrderGatewayLike):
         )
         if orig is not None and orig > 0:
             view.orig_qty = orig
-        if executed is not None:
-            view.executed_qty = max(view.executed_qty, executed)
+        if executed is None:
+            executed = view.executed_qty
+        return self._apply_executed_quantity(view, executed)
+
+    def _apply_executed_quantity(
+        self,
+        view: OrderView,
+        candidate: float,
+    ) -> bool:
+        candidate = max(view.executed_qty, float(candidate), 0.0)
+        anomaly = False
+        if view.orig_qty > 0:
+            tolerance = max(1e-12, abs(view.orig_qty) * 1e-9)
+            anomaly = candidate > view.orig_qty + tolerance
+            candidate = min(candidate, view.orig_qty)
+        view.executed_qty = candidate
+        return anomaly
+
+    def _emit_quantity_anomaly(self, view: OrderView, now: int) -> None:
+        reason = "venue-executed-qty-exceeds-orig"
+        key = (view.client_order_id, reason)
+        if key in self._reported_anomalies:
+            return
+        self._reported_anomalies.add(key)
+        self._emit(view, "RECONCILE_ANOMALY", now, reason)
+
+    def _remember_venue_update_time(
+        self,
+        view: OrderView,
+        data: dict[str, Any],
+    ) -> None:
+        update_time = _row_time(data)
+        if update_time <= 0:
+            return
+        self._venue_update_times[view.client_order_id] = max(
+            update_time,
+            self._venue_update_times.get(view.client_order_id, 0),
+        )
 
     def _apply_venue_order(
         self,
@@ -448,24 +500,32 @@ class LiveOrderGateway(OrderGatewayLike):
         row: dict[str, Any],
         now: int,
     ) -> bool:
+        row_time = _row_time(row)
+        last_row_time = self._venue_update_times.get(view.client_order_id, 0)
+        if row_time > 0 and last_row_time > 0 and row_time < last_row_time:
+            return False
+
         old_status = view.status
         old_executed = view.executed_qty
         venue_id = _dict_value(row, "orderId", "order_id")
         if venue_id is not None:
             view.venue_order_id = str(venue_id)
             self._venue_to_client[str(venue_id)] = view.client_order_id
-        self._apply_response_quantities(view, row)
+        quantity_anomaly = self._apply_response_quantities(view, row)
         mapped = _map_venue_status(_dict_value(row, "status"))
-        if mapped is not None:
+        if mapped is not None and _status_can_advance(view.status, mapped):
             view.status = mapped
             view.reject_reason = ""
-        else:
+        elif mapped is None and not view.status.is_terminal:
             view.status = OrderStatus.UNKNOWN
             view.reject_reason = "venue-returned-unknown-order-status"
+        self._remember_venue_update_time(view, row)
         view.updated_at = now
         changed = view.status is not old_status or view.executed_qty != old_executed
         if changed:
             self._emit(view, view.status.value, now, "venue-reconcile")
+        if quantity_anomaly:
+            self._emit_quantity_anomaly(view, now)
         return changed
 
     def _reconcile_fills(self, trades: list[dict[str, Any]], now: int) -> int:
@@ -519,9 +579,14 @@ class LiveOrderGateway(OrderGatewayLike):
                 item.quantity
                 for item in self._fills_by_client_id.get(client_id, ())
             )
-            view.executed_qty = max(view.executed_qty, known_quantity)
+            quantity_anomaly = self._apply_executed_quantity(
+                view,
+                known_quantity,
+            )
             view.updated_at = now
             added += 1
+            if quantity_anomaly:
+                self._emit_quantity_anomaly(view, now)
             if view.orig_qty > 0 and view.executed_qty >= view.orig_qty:
                 if view.status is not OrderStatus.FILLED:
                     view.status = OrderStatus.FILLED
@@ -662,6 +727,11 @@ def _map_venue_status(value: Any) -> OrderStatus | None:
 
 
 def _bulk_cancel_succeeded(response: Any) -> bool:
+    if response is True:
+        return True
+    if response is None or response is False:
+        return False
+
     data = _response_data(response)
     code = _dict_value(data, "code")
     if code is not None:
@@ -669,13 +739,58 @@ def _bulk_cancel_succeeded(response: Any) -> bool:
             return int(code) in {0, 200}
         except (TypeError, ValueError):
             return False
-    status = getattr(response, "status", None)
-    if status is not None:
+
+    success = _dict_value(data, "success", "ok")
+    if success is not None:
+        return _as_bool(success)
+
+    payload_status = _dict_value(
+        data,
+        "statusCode",
+        "status_code",
+        "httpStatus",
+        "http_status",
+    )
+    if payload_status is not None:
+        try:
+            return 200 <= int(payload_status) < 300
+        except (TypeError, ValueError):
+            return False
+
+    for name in ("status", "status_code"):
+        status = getattr(response, name, None)
+        if status is None:
+            continue
         try:
             return 200 <= int(status) < 300
         except (TypeError, ValueError):
             return False
-    return True
+
+    response_ok = getattr(response, "ok", None)
+    if response_ok is not None:
+        return response_ok is True
+    return False
+
+
+def _status_can_advance(current: OrderStatus, incoming: OrderStatus) -> bool:
+    """Keep venue reconciliation monotonic even when history snapshots lag."""
+    if current is OrderStatus.FILLED:
+        return incoming is OrderStatus.FILLED
+    if current.is_terminal:
+        return incoming is OrderStatus.FILLED
+    if incoming.is_terminal:
+        return True
+    if current is OrderStatus.UNKNOWN:
+        return True
+
+    active_rank = {
+        OrderStatus.DRAFT: 0,
+        OrderStatus.SUBMITTING: 1,
+        OrderStatus.ACCEPTED: 2,
+        OrderStatus.WORKING: 3,
+        OrderStatus.PARTIALLY_FILLED: 4,
+    }
+    return active_rank.get(incoming, -1) >= active_rank.get(current, -1)
 
 
 def _row_time(row: dict[str, Any]) -> int:
