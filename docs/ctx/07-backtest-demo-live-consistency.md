@@ -33,7 +33,7 @@ OrderIntent / OrderTicket / OrderView / FillView
 | 下单默认 | 本地撮合 | session 默认 dry-run | 默认关闭且需显式安全配置 |
 | 订单状态 | 本地状态机 | 订单启用时轮询 reconcile 已知订单 | 订单启用时轮询 reconcile；仍受 live 安全门控 |
 | Spot `ctx` | 未接通 | 未接通 | 未接通 |
-| 多 symbol | 不支持 | 不支持 | 不支持 |
+| 多 symbol | bar runtime、订单、共享账户和报告可用；L1 replay 仍单 symbol | pull session 仍单 symbol | pull session 仍单 symbol |
 | user stream | 不适用 | 未接入 runtime | 未接入 runtime |
 
 当前 live/demo session 是 bar-close pull 模型，不是持续 WebSocket 事件内核。
@@ -165,8 +165,10 @@ ctx.positions.get(...)
 
 ### 资金费和清算
 
-当前回测尚未完整模拟；demo/live 由 venue 账户事实决定。资金费或强平策略在
-回测模型完成前不能宣称已与实时对齐。
+bar 回测已支持历史 funding、当前 leverage bracket、mark-price K 线、
+cross-margin maintenance margin 和 bar 内保守强平；demo/live 仍以 venue
+账户事实为准。当前模型不包含 isolated 独立钱包、部分清算、ADL、历史 bracket
+演化或 venue force-order 逐事件回放，因此不能宣称已与实时完全对齐。
 
 ## 7. 决策时间一致性
 
@@ -326,8 +328,8 @@ if ctx.environment.venue == "binance":
 - 显式处理活动订单，避免每根 bar 重复下单；
 - 使用 `client_order_id` / Ticket 追踪命令；
 - 对数据陈旧和 reconcile 状态有保护；
-- 不把 `maint_margin=0` 当成无清算风险；
-- 不把回测 funding `0.0` 当成真实资金费；
+- 在 L1 或未启用强平模型时，不把 `maint_margin=0` 当成无清算风险；
+- 在 L1 或未启用 funding 模型时，不把 funding `0.0` 当成真实资金费；
 - 不修改 Provider 返回对象；
 - 参数和状态可序列化。
 
@@ -374,3 +376,491 @@ demo 允许订单
 - kill switch 和撤单路径经过演练；
 - 凭证与日志脱敏；
 - 策略明确声明所需 capability。
+
+## 14. 现有数据源覆盖审计
+
+**审计日期：2026-07-10**
+
+### 14.1 结论
+
+当前数据源：
+
+- 足以支持 demo/live 当前账户、仓位、mark price、最近订单和成交的只读展示；
+- 足以支持只使用普通 OHLCV 和固定成本参数的基础回测；
+- 在具备完整 funding、mark-price K 线和 bracket 输入时，已能支持
+  cross-margin bar 级资金费、维持保证金和强平模拟；
+- **不足以支持“回测成本和风险在统计上预测 live”的合约账务回测**。
+
+Binance 作为第一个 exchange adapter 的数据来源，可以支撑当前 cross-margin
+bar 模型，并为后续 isolated USD-M 模型提供所需原始数据，不要求立即增加第二家
+外部数据供应商。当前主要缺口不是 venue 没有接口，而是项目尚未把相关接口变成：
+
+```text
+按时间生效
+可分页追赶
+可持久化
+可验证覆盖
+可确定性回放
+可与 demo/live 账务对账
+```
+
+历史账户专属手续费、账户专属 leverage bracket、逐时账户快照等数据通常不能
+在事后完整回填。需要从现在开始持续保存快照；快照覆盖之前的回测只能使用显式
+配置或近似模型，并在报告中标记数据质量，不能声称精确历史对齐。
+
+### 14.2 能力覆盖矩阵
+
+| 能力 | 当前来源 | 当前状态 | 结论 |
+|---|---|---|---|
+| 普通 Futures K 线 | `/fapi/v1/klines` | adapter 只读取最近 `limit` 条 | 只够当前窗口，不够任意历史区间 |
+| 本地普通历史 K 线 | `data/binance/klines` | 当前下载器使用 Spot archive | 不能作为 USD-M 合约权威行情 |
+| 当前 mark price | `/fapi/v1/premiumIndex` | 已归一化 | 足够当前估值 |
+| 实时 mark price | Futures mark-price WS | L1 collector 已支持 | 采集能力有，本地只有短时 smoke 数据 |
+| 历史 mark-price K 线 | `/fapi/v1/markPriceKlines` | 已接入区间分页、连续性校验与 JSON 缓存 | 引擎可用于 bar 级强平；本地仍缺长期完整覆盖 |
+| 历史 funding rate | `/fapi/v1/fundingRate` | 已接入 start/end 分页、缺口覆盖与 JSON 缓存 | 可补请求区间，但本地尚未形成长期连续数据集 |
+| 实际 funding 入账 | `/fapi/v1/income` | 可轮询读取 | 未形成统一 FundingSettlementEvent |
+| funding interval/cap/floor 调整 | `/fapi/v1/fundingInfo` 已读取 interval | cap/floor 尚未进入策略契约 | 结算周期不再硬编码固定八小时 |
+| 当前 leverage bracket | `/fapi/v1/leverageBracket` | 已接入快照缓存；BTC/ETH 可显式降级到内置档位 | 足够当前近似，不够历史精确回测 |
+| 历史 leverage bracket | 无版本快照 | 缺失 | 必须从现在开始采集 |
+| 当前账户维持保证金 | Account/Position V3 | 已读取 | 可作为 venue 对齐值 |
+| 当前 venue 强平价 | Position V3 | 已读取 | 可作为当前对照，不能代替历史强平事件 |
+| 实际强平事实 | user/force-order/margin-call 事件 | 未接入 | 缺失 |
+| 实际成交手续费 | account trades `commission` | 已归一化 | 可对账已拉取成交，但追赶窗口有限 |
+| 当前 maker/taker 费率 | commission-rate endpoint | 未接入 | live/runtime 仍存在硬编码默认值 |
+| 历史手续费率 | 无版本快照 | 缺失 | 必须显式配置 fallback 或持续快照 |
+| 合约规则 | Futures exchange info | gateway 可读取 | 尚未形成版本化 ContractSpec provider |
+| 用户数据流 | Futures user data stream | 未接入 runtime | 只能轮询，不能保证完整事件顺序和及时性 |
+| bar 级 maintenance/liquidation | funding + mark-price K 线 + bracket | cross-margin 计算、bar 内保守触发、费用和事件已实现 | 不等于 isolated、部分清算或 venue 逐事件回放 |
+| 多 symbol bar 组合 | 多 symbol K 线/funding/mark/bracket | 数据因果对齐、订单、共享账户、组合投影和报告已实现 | L1 replay 与 demo/live session 仍为单 symbol |
+| Scheduler 数据 | 内部 event clock/checkpoint | 不依赖 venue | daily/weekly/monthly 已按事件时间运行；仍缺 occurrence ID、misfire 状态和持久化 |
+
+### 14.3 当前本地数据实况
+
+当前 `data/binance/klines/BTCUSDT/1h` 只有 11 个日文件，文件日期在
+2026-06-20 至 2026-07-03 之间且存在缺日。更重要的是，当前历史下载器使用：
+
+```python
+BINANCE_PUBLIC_DATA_BASE_URL = "https://data.binance.vision/data/spot"
+```
+
+因此这些文件是 Spot BTCUSDT K 线，只适合基础信号研究，不能作为 USD-M
+合约账务的权威价格数据。
+
+当前 Futures L1 数据主要位于 `data/l1-smoke*`、`data/l1-ws-*` 等验证目录，
+集中在 2026-07-10 的短时采集窗口。collector 已能存储：
+
+```text
+bbo
+trade
+mark_price
+bar_close
+control
+```
+
+但现有数据只能证明采集和回放链路可用，不能作为连续历史数据集。其中带
+`mark_price` 的 smoke 数据覆盖很短，不能支撑统计回测。
+
+本地目前没有形成以下长期、版本化或账户权威可回放数据集：
+
+```text
+长期连续的历史 funding 覆盖
+funding interval/config 版本
+leverage bracket 版本
+账户手续费版本
+合约规则版本
+demo/live funding income 事件
+账户与仓位风险快照历史
+强平事件
+engine-vs-venue 风险对齐记录
+```
+
+### 14.4 Funding 数据缺口
+
+现有 adapter 已经归一化：
+
+```text
+fundingRate
+fundingTime
+markPrice
+```
+
+也可以读取 income 中的：
+
+```text
+incomeType
+income
+asset
+time
+tranId
+```
+
+当前 funding history 已支持 `symbol + startTime + endTime + limit` 分页、去重、
+覆盖验证和本地缓存；income/trades 仍默认只读取最近有限条数。要支持 live
+断线恢复，仍必须增加：
+
+```text
+income/trades startTime/endTime
+income/trades 自动分页
+tranId 去重
+live 缺口重抓
+原始 payload 和 schema version
+live 事件 append-only 持久化
+```
+
+回测与 demo/live 最终都应产生同一种事件：
+
+```text
+FundingSettlementEvent:
+  event_id
+  event_ts_ms
+  account_id
+  venue
+  market
+  symbol
+  position_side
+  signed_qty
+  funding_rate
+  settlement_mark_price
+  calculated_amount
+  booked_amount
+  asset
+  venue_transaction_id
+  sequence
+  source
+```
+
+回测以 `calculated_amount` 入账；demo/live 以 venue 的实际 `booked_amount`
+为权威值，本地计算值只用于对账。
+
+在 signed quantity 约定为多头正数、空头负数的线性合约中，基础计算为：
+
+```text
+funding_wallet_delta
+    = -signed_qty * settlement_mark_price * funding_rate
+```
+
+当前两条 Futures runner 已共用历史 funding schedule 并结算到账户；配置提供
+历史 mark-price K 线时使用 settlement mark，缺失时必须在报告中披露价格
+fallback。多 symbol bar runtime 也会按 symbol 分别结算。
+
+### 14.5 维持保证金与 bracket 数据缺口
+
+当前 leverage-bracket normalizer 已保留：
+
+```text
+notionalFloor
+notionalCap
+initialLeverage
+maintMarginRatio
+cum
+notionalCoef
+```
+
+这些字段足以实现 Binance 风格的当前风险近似：
+
+```text
+notional = abs(qty) * mark_price
+maintenance_margin = notional * maint_margin_ratio - cum
+```
+
+但当前读取的是调用时的 bracket，没有：
+
+```text
+effective_from_ms
+observed_at_ms
+payload_hash
+normalized_version
+raw_payload
+```
+
+必须增加 bracket 快照任务。建议至少在下列时机读取并比较 payload hash：
+
+- runtime 启动；
+- 每日定时；
+- 回测数据集构建；
+- venue/account 配置变化后；
+- demo 风险对齐任务启动前。
+
+内容变化时创建新版本，不能覆盖旧版本。对于最早 bracket 快照之前的区间，
+风险报告必须标记：
+
+```text
+risk_model_quality = APPROXIMATE
+reason = MISSING_HISTORICAL_BRACKET
+```
+
+### 14.6 强平数据缺口
+
+当前 position snapshot 已保留：
+
+```text
+markPrice
+liquidationPrice
+initialMargin
+maintMargin
+isolatedMargin
+leverage
+marginType
+```
+
+这足以把 venue 当前 `maintMargin` 和 `liquidationPrice` 作为对齐基准，但不能
+用来回放历史强平。历史强平至少需要：
+
+1. 历史 mark-price OHLC 或更细粒度 mark-price events；
+2. 当时生效的 ContractSpec；
+3. 当时生效的 leverage bracket；
+4. 结算时刻的仓位、钱包和保证金状态；
+5. funding、fill、fee 与账户调整事件；
+6. 实际强平订单和费用，用于 demo/live 校验。
+
+历史 mark-price K 线当前已经接入：
+
+```text
+symbol
+interval
+startTime
+endTime
+pagination
+JSON 缓存
+覆盖验证
+连续性校验
+```
+
+bar 级回测已经使用 mark high/low 保守判断是否触发强平，并让强平优先于止损。
+缺少 mark-price 数据时可显式退化到普通 OHLC，但报告必须标记
+ordinary-close fallback，不能静默宣称精确。
+
+实际强平还应进入独立账务事件，而不是直接把仓位数量清零：
+
+```text
+LiquidationEvent:
+  event_id
+  event_ts_ms
+  account_id
+  symbol
+  position_side
+  pre_qty
+  liquidated_qty
+  remaining_qty
+  trigger_mark_price
+  execution_price
+  liquidation_fee
+  commission
+  realized_pnl
+  wallet_delta
+  venue_order_id
+  venue_trade_id
+  source
+```
+
+当前第一版 bar 模型已经按账户全局余额和全部共享仓位实现 cross margin。
+isolated USD-M 必须增加逐仓独立钱包、追加保证金和逐仓清算状态，不能复用
+cross-margin 全钱包公式冒充。
+
+### 14.7 手续费数据缺口
+
+account trades 已包含实际：
+
+```text
+commission
+commissionAsset
+maker
+trade ID
+order ID
+```
+
+所以 demo/live 已发生的成交可以按实际 commission 入账和对账。但是当前没有
+接入账户 commission-rate 查询，也没有 effective-dated fee schedule；live
+session 和部分回测入口仍使用固定 maker/taker 默认值。
+
+需要增加：
+
+```text
+FeeScheduleSnapshot:
+  account_id
+  venue
+  market
+  symbol_or_scope
+  effective_from_ms
+  observed_at_ms
+  maker_rate
+  taker_rate
+  discount_configuration
+  source
+  version
+  raw_payload
+```
+
+live/demo 以 fill 中的实际 commission 为权威；费率快照用于预估和校验。无法
+回填历史费率时，必须显式配置 fallback 并记录：
+
+```text
+fee_quality = CONFIGURED_APPROXIMATION
+reason = MISSING_HISTORICAL_FEE_SCHEDULE
+```
+
+不得把缺失手续费静默转换为零。
+
+### 14.8 live/demo 权威事件源缺口
+
+当前 live/demo runtime 是 bar-close pull 模型，轮询：
+
+```text
+klines
+mark price
+account
+positions
+open orders
+order history
+trades
+```
+
+这种模式足够做当前快照展示，但不足以成为完整账务事件源：
+
+- 两次轮询之间的 funding、成交和余额变化可能无法精确排序；
+- 长时间断线后，最近 100 条窗口可能不足以追平；
+- 进程重启后没有持久化事件游标；
+- 强平后可能只看到仓位结果，看不到触发和清算过程；
+- 无法保证同一 venue transaction 只入账一次。
+
+目标结构应为：
+
+```text
+user data stream 实时事件
+        +
+REST trades/income/orders/account 定期 reconcile
+        +
+position/account snapshot 最终状态验证
+        |
+        v
+统一 append-only accounting event log
+```
+
+每个事件必须有稳定 ID、交易所时间、本地接收时间和可重放顺序。checkpoint
+保存消费游标和已提交事件 ID，恢复后不能重复扣 funding、手续费或重复应用 fill。
+
+### 14.9 时间可见性的数据约束
+
+本阶段内部统一使用毫秒整数：
+
+```text
+event_ts_ms
+exchange_ts_ms
+receive_ts_ms
+visible_ts_ms
+effective_from_ms
+observed_at_ms
+```
+
+当前 kline normalizer 把 open time 除以 1000 变成秒，但 `closeTime` 保持
+毫秒；L1/runtime 的部分类型又使用纳秒。实现 `visible_ts` 前必须先统一内部
+时间契约，adapter 入口负责把秒、微秒、纳秒归一为毫秒。
+
+完整历史 K 线只能安全支持：
+
+```text
+include_partial=False
+```
+
+如果支持 `include_partial=True`，必须从截至 `visible_ts_ms` 已经到达的
+trade/tick/子周期 bar 重新聚合 partial OHLCV，不能读取完整历史 bar 的最终
+high、low、close 和 volume。
+
+### 14.10 数据质量等级
+
+每次回测报告必须声明数据质量，建议至少分为：
+
+#### `EXACT_ACCOUNTING`
+
+要求同时具备：
+
+```text
+mark-price coverage
+funding coverage
+effective bracket
+effective fee schedule
+actual demo fill commission
+actual demo funding income
+venue parity snapshots
+```
+
+#### `VENUE_MODEL_APPROXIMATE`
+
+具备 mark price、funding 和显式配置的 bracket/fee，但没有完整历史账户专属
+版本。可以运行，但不得声称历史精确对齐。
+
+#### `PRICE_ONLY`
+
+只有普通 OHLCV 和固定成本参数。只能用于信号研究和初筛，不能用于预测真实
+合约清算风险。
+
+当前大部分历史回测属于 `PRICE_ONLY`；当前 demo runtime 接近
+`CURRENT_VENUE_SNAPSHOT`，但尚未形成完整事件化账务。
+
+缺失数据必须产生 warning 或 failure，禁止以下静默降级：
+
+```text
+缺 funding       -> funding = 0
+缺 bracket       -> maintenance margin = 0
+缺 mark price    -> 用 last price 冒充且不告警
+缺 fee schedule  -> fee = 0
+缺 liquidation   -> 永不强平
+```
+
+### 14.11 P0 数据建设清单
+
+第一版可长期验证的 USD-M 数据集至少补齐：
+
+1. USD-M Futures 普通 K 线历史下载和分页；
+2. mark-price K 线历史下载和分页；
+3. funding history 全量分页、去重、覆盖验证；
+4. funding interval/cap/floor 配置快照；
+5. leverage bracket effective-dated 快照；
+6. maker/taker commission-rate effective-dated 快照；
+7. Futures ContractSpec 版本化；
+8. demo trades 与实际 commission 持久化；
+9. demo funding income 持久化；
+10. position/account 风险快照持久化；
+11. engine 与 venue 的 `maintMargin`、风险率和 `liquidationPrice` diff；
+12. 统一账务事件 ID、顺序、checkpoint 和去重。
+
+P0 完成后，可以在当前已实现的 cross-margin bar 引擎上提供质量更高的：
+
+```text
+cross-margin linear USD-M
++ historical funding
++ dynamic fees
++ maintenance-margin tiers
++ bar-level estimated liquidation
++ demo parity validation
+```
+
+isolated 独立钱包、部分清算、ADL 和 venue force-order 事实事件不属于当前已完成
+模型，需要单独建设，不能由 cross-margin 结果推断。
+
+### 14.12 P1 数据建设清单
+
+P1 再补：
+
+1. Futures user data stream；
+2. 断线检测、重连与 REST 缺口回补；
+3. margin-call、force-order 和 liquidation 事实事件；
+4. 跨进程账务游标恢复；
+5. Cross-margin account-wide risk snapshots；
+6. 多资产模式的资产折算配置；
+7. fee/bracket/contract-config 变化检测；
+8. 更长周期的 engine-vs-venue 误差统计。
+
+### 14.13 当前阶段的准入规则
+
+在 P0 数据建设完成前：
+
+- 允许继续做普通 OHLCV 策略研究；
+- 允许使用 demo 当前 position/account snapshot 做只读验证；
+- 允许用当前 bracket 运行已披露近似边界的 cross-margin 风险模型；
+- 不允许把 funding 缺失默认成零后宣称净收益可预测；
+- 不允许用 Spot K 线冒充 USD-M 合约权威行情；
+- 不允许用普通 last-price bar 无提示地替代 mark-price 强平判断；
+- 不允许把当前 leverage bracket 当成任意历史时点的精确配置；
+- 不允许把硬编码 maker/taker 费率描述为账户真实历史费率；
+- 不允许在缺少事件对账的情况下宣称 backtest/demo/live 账务一致。

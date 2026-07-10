@@ -211,6 +211,10 @@ Observed L1 collection and replay:
 
 See [docs/l1-observed-data-and-matching.md](docs/l1-observed-data-and-matching.md)
 for storage guarantees, matching rules, and explicit L1 limitations.
+See
+[docs/l1-realtime-trading-capability-roadmap.md](docs/l1-realtime-trading-capability-roadmap.md)
+for the current capability matrix and the staged path to realtime simulated,
+Demo, Live, and Shadow execution.
 
 The web API exposes the same workflow:
 

@@ -1,5 +1,9 @@
 # L1 Observed Data And Matching
 
+For the current capability matrix and the implementation path from historical
+L1 replay to realtime simulated, Demo, Live, and Shadow execution, see
+[L1 实时模拟与交易能力差距路线图](./l1-realtime-trading-capability-roadmap.md).
+
 ## Scope
 
 The implemented precision ladder is:

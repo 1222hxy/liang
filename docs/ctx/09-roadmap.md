@@ -47,7 +47,7 @@ Shadow 的专项能力矩阵和验收顺序见
 - IOC、FOK、post-only、部分成交；
 - 前置 `RiskEngine`；
 - 三层订单 ID；
-- 单 symbol USD-M 回测；
+- 单/多 symbol USD-M bar 回测；
 - 单 symbol USD-M demo/live pull session；
 - demo/live 对本进程已知订单的 open orders/history/trades 主动轮询；
 - 实时不确定提交进入活动 `UNKNOWN`，并可经 pull reconcile 解析；
@@ -61,7 +61,7 @@ Shadow 的专项能力矩阵和验收顺序见
 - 回调异常进入 `CALLBACK_ERROR`，不回滚成交事实；
 - 历史 funding、mark-price K 线、维护保证金与 bar 级强平；
 - `ctx.data.bars(timeframe=...)` 向上整数倍聚合与周期指标；
-- 聚宽风格脚本 loader 和单 symbol façade；
+- 聚宽风格脚本 loader、多 symbol façade 和 `context.portfolio` 组合投影；
 - adapter registry；
 - `backtest/demo/live` 模式；
 - live 显式安全门。
@@ -71,8 +71,10 @@ Shadow 的专项能力矩阵和验收顺序见
 - K 线 for-loop 仍是核心；
 - 缺统一 EventLog；
 - 当前时间是输入整数，没有统一纳秒 Clock；
-- 数据仍为单 symbol；多周期只支持从基础 bar 向上整数倍聚合；
-- 回测账户为单净仓；
+- bar 数据、订单、账户和报告已支持多 symbol；L1 replay 与 demo/live 仍为单
+  symbol，多周期只支持从基础 bar 向上整数倍聚合；
+- 回测使用单个 USDT cross-margin 账户，每个 symbol 一个 signed 净仓；尚无
+  isolated 独立钱包、hedge mode 或多账户注册表；
 - Spot adapter 尚未接到 `RuntimeContext`；
 - 实时 user stream、断线补偿、跨进程恢复和完整订单发现未接入；
 - 原生 `prepare()` 生命周期仍未跨后端统一；
@@ -226,15 +228,19 @@ ctx.scheduler
 
 ## 9. 阶段 G：多 symbol 数据
 
+**当前进度：bar runtime 的多 symbol 数据加载、因果对齐、stale 标记、
+`ctx.data.of(symbol)` 和 façade symbol 路由已完成；L1/demo/live 仍待扩展。**
+
 交付：
 
-- universe；
-- 多 symbol 数据源；
-- 时间轴对齐；
-- `current(symbol)`；
-- `bars(symbols, ...)`；
-- 缺 bar 和 stale 处理；
-- 单 symbol 兼容。
+- universe；【bar/façade 已完成】
+- 多 symbol 数据源；【bar 已完成】
+- 时间轴对齐；【bar 已完成】
+- `ctx.data.of(symbol)`；【bar 已完成】
+- façade `history(symbol, ...)` 路由；【已完成】
+- 缺 bar 和 stale 处理；【bar 已完成】
+- 单 symbol 兼容。【已完成】
+- L1/demo/live 多 symbol event/session。【待完成】
 
 验收：
 
@@ -243,6 +249,10 @@ ctx.scheduler
 - 单 symbol 报告继续可用。
 
 ## 10. 阶段 H：组合账户与仓位
+
+**当前进度：单个 USDT cross-margin 账户、多 symbol signed 净仓、组合敞口、
+账户级强平和 façade `context.portfolio` 已完成；多账户、Spot、hedge mode 与
+原生 `ctx.portfolio/accounts` 仍待完成。**
 
 交付：
 
@@ -255,12 +265,14 @@ ctx.positions
 
 以及：
 
-- AccountRegistry；
-- PositionRegistry；
-- `(account_id, symbol, position_side)` 主键；
-- Spot synthetic position；
-- USD-M 单向/双向仓位；
-- 组合估值和敞口。
+- 单账户多 symbol Position registry；【已完成】
+- 共享 cross-margin wallet、组合估值和敞口；【已完成】
+- façade `context.portfolio`；【已完成】
+- AccountRegistry 与原生 `ctx.accounts`；【待完成】
+- 原生 `ctx.portfolio`；【待完成】
+- `(account_id, symbol, position_side)` 完整主键；【待完成】
+- Spot synthetic position；【待完成】
+- USD-M hedge mode 双向独立仓位。【待完成】
 
 验收：
 
@@ -372,8 +384,8 @@ liquidation 已完成，bar 引擎当前明确为 cross；完整 isolated、ADL/
 ## 16. 不应提前做的事
 
 - 在 EventLog 前实现复杂 checkpoint；
-- 在统一 Clock 前继续扩展跨数据源、partial bar 或跨 symbol 多周期缓存；
-- 在 PositionRegistry 前伪造多账户 portfolio；
+- 在统一 Clock 前继续扩展独立跨数据源或 partial bar；
+- 在 AccountRegistry 前伪造多账户 portfolio；
 - 在 user stream/reconcile 前宣称实时订单状态完整；
 - 在 ADL、逐仓独立钱包、tick 级强平等完成前宣称合约回测完全对齐；
 - 为了兼容聚宽脚本而实现股票基本面、指数、行业或 A 股交易日历；

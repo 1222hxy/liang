@@ -65,15 +65,15 @@ ctx.index
 
 | 对象 | 状态 | 当前说明 |
 |---|---|---|
-| `ctx.data` | **有限可用** | 单标的 K 线窗口、向上多周期聚合、mark、funding 和周期指标 |
+| `ctx.data` | **有限可用** | bar 回测支持多 symbol 因果窗口、向上多周期聚合、mark、funding 和周期指标；L1/live 仍单 symbol |
 | `ctx.account` | **有限可用** | 单个 USD-M 合约资金池的只读投影 |
-| `ctx.positions` | **有限可用** | 回测为单个净仓位；实时 Provider 可读取同标的仓位列表 |
+| `ctx.positions` | **有限可用** | bar 回测返回每个 symbol 的 signed 净仓；实时 Provider 当前读取单 session 标的仓位 |
 | `ctx.orders` | **当前可用** | 下单、撤单、查询挂单、查询成交、成本估算和 ID 生成 |
 | `ctx.params` | **当前可用** | 运行时传入的策略参数字典；目前未强制不可变 |
 | `ctx.now` / `ctx.index` | **当前可用** | 当前决策点的时间整数和 bar 索引 |
 | `ctx.clock` | **已设计** | 统一事件时间、可见时间和 bar 边界 |
 | `ctx.state` | **当前可用** | 当前运行内 JSON 可序列化的策略状态；尚无 checkpoint |
-| `ctx.portfolio` | **已设计** | 多账户组合汇总；脚本 façade 当前有单账户兼容视图 |
+| `ctx.portfolio` | **已设计** | 原生对象尚未加入；脚本 façade 已有当前 cross-margin 账户的多 symbol 组合投影 |
 | `ctx.accounts` | **规划中** | Spot、USD-M 等账户注册表 |
 | `ctx.risk` | **已设计** | 只读风险状态和预检结果；当前风险引擎位于订单链路内部 |
 | `ctx.scheduler` | **当前可用** | UTC bar event time 驱动的 daily/weekly/monthly 调度；尚无 live misfire 持久化 |
@@ -140,7 +140,8 @@ façade 负责降低策略编写门槛，不负责定义订单最终事实。长
 4. 模拟盘和实盘的最终订单状态必须来自事件流或对账，不能只看 REST 返回。
 5. 所有交易写操作必须经过风险引擎和可替换的交易所适配器边界。
 6. 策略不能根据 Binance 原始字段编写业务逻辑；交易所差异应留在 adapter。
-7. 当前实现仍以单标的 USD-M 合约为主，不能把规划中的多标的能力当作已完成。
+7. 多 symbol 当前只在 bar runtime、订单、共享 cross-margin 账户、façade 和报告
+   中可用；L1 replay、demo/live session、多账户和 hedge mode 仍不能当作已完成。
 
 ## 文档真相优先级
 

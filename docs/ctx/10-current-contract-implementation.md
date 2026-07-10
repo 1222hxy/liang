@@ -1,4 +1,4 @@
-# 当前 `ctx` 契约实施说明（A–J）
+# 当前 `ctx` 契约实施说明（A–K）
 
 本文记录截至 2026-07-10 已由代码和测试锁定、但过去在文档中描述不完整或
 已经过时的契约。它是实施索引，不替代各主题文档：
@@ -61,7 +61,7 @@ bar backtest、L1 replay 和 demo/live gateway 共用 `OrderIntent`、订单状�
 
 `ctx.clock/log/risk/environment/portfolio/accounts` 仍是后续原生对象；`ctx.state`
 与 `ctx.scheduler` 已进入当前契约，但 checkpoint、misfire 持久化、Spot `ctx`、
-多 symbol 和统一事件内核仍未完成。
+L1/demo/live 多 symbol、原生多账户/portfolio 和统一事件内核仍未完成。
 
 ## B. demo/live 订单 polling reconcile
 
@@ -374,11 +374,42 @@ open/high/low/close/volume 分别为首值/最大/最小/末值/求和。未完�
 
 ### 尚未完成
 
-独立高周期数据源、向下钻取、跨 symbol 对齐、周/月交易日历和 partial bar
-配置尚未实现。
+独立高周期数据源、向下钻取、跨 symbol 高周期联合查询、周/月交易日历和
+partial bar 配置尚未实现。基础 bar 的多 symbol 因果对齐已完成。
 
 ## J. 报告事件与命名
 
 当前财务/系统事件使用稳定大写 `eventType`：`FUNDING`、`LIQUIDATION`、
 `CALLBACK_ERROR`。订单 `reject_reason` 保持 kebab-case；财务事实不能塞入
 `reject_reason`。完整命名表见 [05-orders-and-risk.md](./05-orders-and-risk.md)。
+
+## K. 多 symbol bar runtime 与组合投影
+
+### 当前实现
+
+- 多 symbol K 线、funding、mark-price 和 bracket 按 symbol 加载；
+- union clock 只暴露当前时点已关闭的 bar，缺 bar 时标记 stale；
+- `ctx.data.of(symbol)`、订单路由、撮合和回调按 symbol 确定性排序；
+- 每个 symbol 保留一个 signed 净仓，共享一个 USDT cross-margin wallet；
+- funding 按 symbol 结算，保证金不足时按 symbol 顺序执行账户级全部强平；
+- façade 支持 `set_universe()`、symbol history、目标订单和
+  `order_target_portfolio()`；
+- 报告提供 per-symbol 贡献、组合风险指标和前端 symbol 选择。
+
+### 公共契约
+
+多 symbol bar runtime 仍是单账户、单向净仓模型。stale bar 可用于因果观察，
+但不能被解释为当前时点的新行情；同一 clock point 的 symbol 遍历按字典序稳定
+执行。旧单 symbol 路径保持兼容。
+
+### 验证
+
+`tests/test_multi_symbol_data.py`、`tests/test_multi_symbol_account.py`、
+`tests/test_multi_symbol_orders.py`、`tests/test_multi_symbol_report.py` 和
+`tests/test_script_facade.py` 覆盖因果对齐、账户守恒、订单隔离、确定性和报告。
+
+### 尚未完成
+
+L1 replay、demo/live session 的多 symbol 事件循环，原生 `ctx.portfolio` /
+`ctx.accounts`，多账户、Spot 组合、hedge mode、isolated 独立钱包和部分清算尚未
+实现。
