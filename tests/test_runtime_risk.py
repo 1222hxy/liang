@@ -135,3 +135,22 @@ def test_custom_risk_policy_is_isolated_and_can_reject():
         "custom-risk",
         risk=_RiskRejects(),
     )
+
+
+def test_risk_enforces_per_symbol_and_account_notional_layers():
+    _assert_rejected(
+        OrderIntent(symbol="BTCUSDT", side="BUY", quantity=2.0),
+        "max-symbol-notional-exceeded",
+        risk=BacktestRiskEngine(
+            max_symbol_notional=100.0, max_total_notional=1_000.0
+        ),
+        price=60.0,
+    )
+    _assert_rejected(
+        OrderIntent(symbol="BTCUSDT", side="BUY", quantity=2.0),
+        "max-total-notional-exceeded",
+        risk=BacktestRiskEngine(
+            max_symbol_notional=1_000.0, max_total_notional=100.0
+        ),
+        price=60.0,
+    )

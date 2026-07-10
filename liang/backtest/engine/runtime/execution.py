@@ -46,6 +46,16 @@ class BacktestExecutionEngine:
         self.fill_records: list[FillView] = []
         self.markers: list[dict[str, Any]] = []
 
+    @property
+    def _position(self) -> Any:
+        return self._account.get_position(
+            self._symbol if self._account.multi_symbol_mode else None
+        )
+
+    @property
+    def _mutation_symbol(self) -> str | None:
+        return self._symbol if self._account.multi_symbol_mode else None
+
     def execute(
         self,
         view: OrderView,
@@ -63,7 +73,7 @@ class BacktestExecutionEngine:
             return ExecutionOutcome(OrderStatus.REJECTED, "missing-quantity")
 
         order_sign = 1 if view.side == "BUY" else -1
-        pos = self._account.position
+        pos = self._position
         pos_sign = pos.sign if pos else 0
 
         if pos_sign == 0:
@@ -99,7 +109,7 @@ class BacktestExecutionEngine:
         reason: str,
     ) -> ExecutionOutcome:
         """Engine-initiated full position close, used at time/end-of-range exits."""
-        pos = self._account.position
+        pos = self._position
         if pos is None:
             return ExecutionOutcome(OrderStatus.REJECTED, "reduce-only-no-position")
         order_side: Side = "SELL" if pos.sign > 0 else "BUY"
@@ -115,7 +125,10 @@ class BacktestExecutionEngine:
         self._record_order(view, order_side, reference_price, fill)
         if fill.rejected:
             return ExecutionOutcome(OrderStatus.REJECTED, fill.reject_reason or "fill-rejected")
-        self._account.close(fill, time=now, index=index, exit_reason=reason)
+        self._account.close(
+            fill, time=now, index=index, exit_reason=reason,
+            symbol=self._mutation_symbol,
+        )
         self._record_fill(view, fill, "close", now)
         self.markers.append({
             "time": now,
@@ -147,7 +160,8 @@ class BacktestExecutionEngine:
             return ExecutionOutcome(OrderStatus.REJECTED, fill.reject_reason or "fill-rejected")
         self._account.open(fill, side_sign=side_sign, time=now, index=index,
                            reason=_reason(view), leverage=self._leverage,
-                           mark_price=reference_price, stop=None, take=None, trail=None)
+                           mark_price=reference_price, stop=None, take=None, trail=None,
+                           symbol=self._mutation_symbol)
         view.executed_qty += fill.quantity
         self._record_fill(view, fill, "open", now)
         direction = "LONG" if side_sign > 0 else "SHORT"
@@ -167,7 +181,7 @@ class BacktestExecutionEngine:
         index: int,
         is_maker: bool,
     ) -> ExecutionOutcome:
-        pos = self._account.position
+        pos = self._position
         if pos is None:
             return ExecutionOutcome(OrderStatus.REJECTED, "reduce-only-no-position")
         order_side: Side = "SELL" if pos.sign > 0 else "BUY"
@@ -178,7 +192,10 @@ class BacktestExecutionEngine:
         self._record_order(view, order_side, reference_price, fill)
         if fill.rejected:
             return ExecutionOutcome(OrderStatus.REJECTED, fill.reject_reason or "fill-rejected")
-        trade = self._account.close(fill, time=now, index=index, exit_reason=_reason(view))
+        trade = self._account.close(
+            fill, time=now, index=index, exit_reason=_reason(view),
+            symbol=self._mutation_symbol,
+        )
         view.executed_qty += fill.quantity
         self._record_fill(view, fill, "close", now)
         if trade is not None:
@@ -206,7 +223,8 @@ class BacktestExecutionEngine:
         if fill.rejected:
             return ExecutionOutcome(OrderStatus.REJECTED, fill.reject_reason or "fill-rejected")
         self._account.add_to_position(fill, side_sign=side_sign, time=now, index=index,
-                                      leverage=self._leverage, mark_price=reference_price)
+                                      leverage=self._leverage, mark_price=reference_price,
+                                      symbol=self._mutation_symbol)
         view.executed_qty += fill.quantity
         self._record_fill(view, fill, "add", now)
         direction = "LONG" if side_sign > 0 else "SHORT"
@@ -226,7 +244,7 @@ class BacktestExecutionEngine:
         index: int,
         is_maker: bool,
     ) -> ExecutionOutcome:
-        pos = self._account.position
+        pos = self._position
         if pos is None:
             return ExecutionOutcome(OrderStatus.REJECTED, "reduce-only-no-position")
         order_side: Side = "SELL" if pos.sign > 0 else "BUY"
@@ -238,10 +256,14 @@ class BacktestExecutionEngine:
         if fill.rejected:
             return ExecutionOutcome(OrderStatus.REJECTED, fill.reject_reason or "fill-rejected")
         if fill.quantity >= abs(pos.quantity):
-            trade = self._account.close(fill, time=now, index=index, exit_reason=_reason(view))
+            trade = self._account.close(
+                fill, time=now, index=index, exit_reason=_reason(view),
+                symbol=self._mutation_symbol,
+            )
         else:
             trade = self._account.reduce_position(fill, time=now, index=index,
-                                                  exit_reason=_reason(view))
+                                                  exit_reason=_reason(view),
+                                                  symbol=self._mutation_symbol)
         view.executed_qty += fill.quantity
         self._record_fill(view, fill, "reduce", now)
         if trade is not None:
@@ -263,7 +285,7 @@ class BacktestExecutionEngine:
         index: int,
         is_maker: bool,
     ) -> ExecutionOutcome:
-        pos = self._account.position
+        pos = self._position
         if pos is None:
             return ExecutionOutcome(OrderStatus.REJECTED, "reduce-only-no-position")
         close_side: Side = "SELL" if pos.sign > 0 else "BUY"
@@ -277,7 +299,10 @@ class BacktestExecutionEngine:
         self._record_order(view, close_side, reference_price, close_fill)
         if close_fill.rejected:
             return ExecutionOutcome(OrderStatus.REJECTED, close_fill.reject_reason or "fill-rejected")
-        self._account.close(close_fill, time=now, index=index, exit_reason=reason)
+        self._account.close(
+            close_fill, time=now, index=index, exit_reason=reason,
+            symbol=self._mutation_symbol,
+        )
         self._record_fill(view, close_fill, "flip-close", now)
         self.markers.append({"time": now, "price": close_fill.fill_price,
                              "label": f"X{len(self._account.trades)}",
@@ -295,7 +320,8 @@ class BacktestExecutionEngine:
         if not open_fill.rejected:
             self._account.open(open_fill, side_sign=order_sign, time=now, index=index,
                                reason=reason, leverage=self._leverage,
-                               mark_price=reference_price, stop=None, take=None, trail=None)
+                               mark_price=reference_price, stop=None, take=None, trail=None,
+                               symbol=self._mutation_symbol)
             self._record_fill(view, open_fill, "flip-open", now)
             new_dir = "LONG" if order_sign > 0 else "SHORT"
             self.markers.append({"time": now, "price": open_fill.fill_price,

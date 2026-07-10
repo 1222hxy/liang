@@ -11,6 +11,7 @@ clean entry→exit record.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from collections.abc import Mapping
 from typing import Any
 
 from ..broker import Fill
@@ -65,14 +66,15 @@ class FuturesPosition:
 
 @dataclass
 class FuturesAccount:
-    """Wallet + single signed position + closed-trade ledger (cross margin)."""
+    """One USDT cross-margin wallet with one signed net position per symbol."""
     initial_capital: float
     leverage: float = 1.0
     margin_mode: str = "cross"
     max_position_fraction: float = 1.0     # cap on |target_fraction| per entry
     max_total_exposure: float = 1.0        # cap on notional / equity
+    multi_symbol_mode: bool = False
     wallet_balance: float = field(init=False)
-    position: FuturesPosition | None = field(default=None, init=False)
+    positions: dict[str, FuturesPosition] = field(default_factory=dict, init=False)
     trades: list[dict[str, Any]] = field(default_factory=list, init=False)
     total_fees: float = field(default=0.0, init=False)
     total_slippage: float = field(default=0.0, init=False)
@@ -85,7 +87,11 @@ class FuturesAccount:
     maintenance_brackets: list[dict[str, Any]] = field(
         default_factory=lambda: [dict(row) for row in DEFAULT_MAINTENANCE_BRACKETS]
     )
+    maintenance_brackets_by_symbol: dict[str, list[dict[str, Any]]] = field(
+        default_factory=dict
+    )
     max_leverage_used: float = field(default=0.0, init=False)
+    _legacy_symbol: str = field(default="", init=False, repr=False)
 
     def __post_init__(self) -> None:
         self.margin_mode = str(self.margin_mode).lower()
@@ -97,31 +103,99 @@ class FuturesAccount:
 
     # --- valuation -------------------------------------------------------
     @property
+    def position(self) -> FuturesPosition | None:
+        """Compatibility view used by the legacy single-symbol engines."""
+        if self._legacy_symbol and self._legacy_symbol in self.positions:
+            return self.positions[self._legacy_symbol]
+        if len(self.positions) == 1:
+            return next(iter(self.positions.values()))
+        return None
+
+    @position.setter
+    def position(self, value: FuturesPosition | None) -> None:
+        key = self._legacy_symbol or "__PRIMARY__"
+        self._legacy_symbol = key
+        if value is None:
+            self.positions.pop(key, None)
+        else:
+            self.positions[key] = value
+
+    def get_position(self, symbol: str | None = None) -> FuturesPosition | None:
+        if symbol is None:
+            return self.position
+        key = str(symbol).upper()
+        position = self.positions.get(key)
+        if position is None and self._legacy_symbol == "__PRIMARY__" and len(self.positions) == 1:
+            return self.position
+        return position
+
+    def _position_key(self, symbol: str | None, *, create: bool = False) -> str:
+        if symbol is not None:
+            key = str(symbol).strip().upper()
+            if not key:
+                raise ValueError("position symbol cannot be empty")
+            if create and not self._legacy_symbol:
+                self._legacy_symbol = key
+            if not create and key not in self.positions and self._legacy_symbol == "__PRIMARY__":
+                return "__PRIMARY__"
+            return key
+        if self._legacy_symbol:
+            return self._legacy_symbol
+        if len(self.positions) == 1:
+            return next(iter(self.positions))
+        if create:
+            self._legacy_symbol = "__PRIMARY__"
+            return self._legacy_symbol
+        return "__PRIMARY__"
+
+    @staticmethod
+    def _mark(marks: float | Mapping[str, float], symbol: str) -> float:
+        if isinstance(marks, Mapping):
+            if symbol in marks:
+                return float(marks[symbol])
+            if symbol == "__PRIMARY__" and len(marks) == 1:
+                return float(next(iter(marks.values())))
+            raise KeyError(f"mark price is unavailable for {symbol}")
+        return float(marks)
+
+    @property
     def position_quantity(self) -> float:
         return self.position.quantity if self.position else 0.0
 
-    def equity(self, mark_price: float) -> float:
-        unrealized = self.position.unrealized_pnl(mark_price) if self.position else 0.0
+    def equity(self, mark_price: float | Mapping[str, float]) -> float:
+        unrealized = sum(
+            pos.unrealized_pnl(self._mark(mark_price, symbol))
+            for symbol, pos in self.positions.items()
+        )
         return self.wallet_balance + unrealized
 
-    def exposure(self, mark_price: float) -> float:
-        if self.position is None:
+    def exposure(self, mark_price: float | Mapping[str, float]) -> float:
+        if not self.positions:
             return 0.0
         equity = self.equity(mark_price)
         if equity <= 0:
             return float("inf")
-        return self.position.notional(mark_price) / equity
+        gross = sum(
+            pos.notional(self._mark(mark_price, symbol))
+            for symbol, pos in self.positions.items()
+        )
+        return gross / equity
 
-    def leverage_used(self, mark_price: float) -> float:
+    def leverage_used(self, mark_price: float | Mapping[str, float]) -> float:
         """Effective leverage = notional / equity (0 when flat)."""
         return self.exposure(mark_price)
 
-    def maintenance_bracket(self, mark_price: float) -> dict[str, Any]:
-        if not self.maintenance_brackets:
+    def maintenance_bracket(self, mark_price: float, symbol: str | None = None) -> dict[str, Any]:
+        key = self._position_key(symbol)
+        brackets_for_symbol = self.maintenance_brackets_by_symbol.get(
+            key, self.maintenance_brackets
+        )
+        if not brackets_for_symbol:
             raise ValueError("maintenance-margin brackets are unavailable")
-        notional = self.position.notional(mark_price) if self.position else 0.0
+        pos = self.positions.get(key)
+        notional = pos.notional(mark_price) if pos else 0.0
         brackets = sorted(
-            self.maintenance_brackets,
+            brackets_for_symbol,
             key=lambda item: float(item.get("notionalFloor", 0.0)),
         )
         for bracket in brackets:
@@ -130,27 +204,39 @@ class FuturesAccount:
                 return bracket
         return brackets[-1]
 
-    def maint_margin(self, mark_price: float) -> float:
-        if self.position is None or not self.maintenance_brackets:
-            return 0.0
-        bracket = self.maintenance_bracket(mark_price)
-        return max(
-            self.position.notional(mark_price)
-            * float(bracket.get("maintMarginRatio", 0.0))
-            - float(bracket.get("cum", 0.0)),
-            0.0,
-        )
+    def maint_margin(self, mark_price: float | Mapping[str, float],
+                     symbol: str | None = None) -> float:
+        symbols = [self._position_key(symbol)] if symbol is not None else sorted(self.positions)
+        total = 0.0
+        for key in symbols:
+            pos = self.positions.get(key)
+            if pos is None:
+                continue
+            if not self.maintenance_brackets_by_symbol.get(key, self.maintenance_brackets):
+                continue
+            mark = self._mark(mark_price, key)
+            bracket = self.maintenance_bracket(mark, key)
+            total += max(
+                pos.notional(mark) * float(bracket.get("maintMarginRatio", 0.0))
+                - float(bracket.get("cum", 0.0)),
+                0.0,
+            )
+        return total
 
-    def margin_balance(self, mark_price: float) -> float:
+    def margin_balance(self, mark_price: float | Mapping[str, float]) -> float:
         return self.equity(mark_price)
 
-    def liquidation_price(self) -> float | None:
-        pos = self.position
-        if pos is None or pos.quantity == 0 or not self.maintenance_brackets:
+    def liquidation_price(self, symbol: str | None = None) -> float | None:
+        key = self._position_key(symbol)
+        pos = self.positions.get(key)
+        brackets_for_symbol = self.maintenance_brackets_by_symbol.get(
+            key, self.maintenance_brackets
+        )
+        if pos is None or pos.quantity == 0 or not brackets_for_symbol:
             return None
         quantity = abs(pos.quantity)
         for bracket in sorted(
-            self.maintenance_brackets,
+            brackets_for_symbol,
             key=lambda item: float(item.get("notionalFloor", 0.0)),
         ):
             rate = float(bracket.get("maintMarginRatio", 0.0))
@@ -180,8 +266,10 @@ class FuturesAccount:
         index: int,
         taker_fee_rate: float,
         insurance_fee_rate: float,
+        symbol: str | None = None,
     ) -> dict[str, Any] | None:
-        pos = self.position
+        key = self._position_key(symbol)
+        pos = self.positions.get(key)
         if pos is None:
             return None
         quantity = abs(pos.quantity)
@@ -201,13 +289,14 @@ class FuturesAccount:
             is_maker=False,
         )
         position_qty = pos.quantity
-        maint_margin = self.maint_margin(mark_price)
+        maint_margin = self.maint_margin(mark_price, key)
         trade = self.close(
             fill,
             time=time,
             index=index,
             exit_reason="liquidation",
             liquidation=True,
+            symbol=key,
         )
         if trade is None:
             return None
@@ -230,6 +319,8 @@ class FuturesAccount:
             "walletDeficitAbsorbed": deficit_absorbed,
             "walletBalance": self.wallet_balance,
         }
+        if key != "__PRIMARY__":
+            event["symbol"] = key
         self.liquidation_events.append(event)
         return event
 
@@ -238,6 +329,7 @@ class FuturesAccount:
         rate: float,
         mark_price: float,
         time: int,
+        symbol: str | None = None,
     ) -> dict[str, Any] | None:
         """Apply one funding settlement to the current signed position.
 
@@ -245,7 +337,8 @@ class FuturesAccount:
         wallet movement has the opposite sign, so positive-rate longs pay and
         positive-rate shorts receive.
         """
-        pos = self.position
+        key = self._position_key(symbol)
+        pos = self.positions.get(key)
         if pos is None or pos.quantity == 0:
             return None
         payment = pos.quantity * float(mark_price) * float(rate)
@@ -264,11 +357,14 @@ class FuturesAccount:
             "walletDelta": wallet_delta,
             "walletBalance": self.wallet_balance,
         }
+        if key != "__PRIMARY__":
+            event["symbol"] = key
         self.funding_events.append(event)
         return event
 
     # --- sizing ----------------------------------------------------------
-    def target_quantity(self, price: float, target_fraction: float, mark_price: float) -> float:
+    def target_quantity(self, price: float, target_fraction: float,
+                        mark_price: float | Mapping[str, float]) -> float:
         """Signed quantity for a target notional = |fraction| * equity, capped.
 
         Follows the doc: ``target_fraction`` is notional/equity. Leverage does
@@ -291,10 +387,11 @@ class FuturesAccount:
     # --- mutations -------------------------------------------------------
     def open(self, fill: Fill, *, side_sign: int, time: int, index: int, reason: str,
              leverage: float, mark_price: float, stop: float | None, take: float | None,
-             trail: float | None) -> None:
+             trail: float | None, symbol: str | None = None) -> None:
         if fill.quantity <= 0 or side_sign == 0:
             return
-        if self.position is not None:
+        key = self._position_key(symbol, create=True)
+        if key in self.positions:
             raise RuntimeError("cannot open a new futures position before closing the existing position")
         self.wallet_balance -= fill.fee
         self.total_fees += fill.fee
@@ -302,7 +399,7 @@ class FuturesAccount:
         self.total_precision_loss += fill.precision_loss
         signed_qty = fill.quantity * side_sign
         notional = fill.fill_price * fill.quantity
-        self.position = FuturesPosition(
+        self.positions[key] = FuturesPosition(
             quantity=signed_qty,
             entry_price=fill.fill_price,
             entry_time=time,
@@ -318,11 +415,13 @@ class FuturesAccount:
             take_price=take,
             trail_pct=trail,
         )
-        self.max_leverage_used = max(self.max_leverage_used, self.leverage_used(mark_price))
+        if not self.multi_symbol_mode:
+            self.max_leverage_used = max(self.max_leverage_used, self.leverage_used(mark_price))
 
     def close(self, fill: Fill, *, time: int, index: int, exit_reason: str,
-              liquidation: bool = False) -> dict[str, Any] | None:
-        pos = self.position
+              liquidation: bool = False, symbol: str | None = None) -> dict[str, Any] | None:
+        key = self._position_key(symbol)
+        pos = self.positions.get(key)
         if pos is None or fill.quantity <= 0:
             return None
         self.wallet_balance -= fill.fee
@@ -384,14 +483,17 @@ class FuturesAccount:
             "rMultiple": round(r_multiple, 4),
             "netCapitalAfterTrade": round(self.wallet_balance, 8),
         }
+        if key != "__PRIMARY__":
+            trade["symbol"] = key
         self.trades.append(trade)
         if liquidation:
             self.liquidation_count += 1
-        self.position = None
+        self.positions.pop(key, None)
         return trade
 
     def add_to_position(self, fill: Fill, *, side_sign: int, time: int, index: int,
-                        leverage: float, mark_price: float) -> None:
+                        leverage: float, mark_price: float,
+                        symbol: str | None = None) -> None:
         """Grow the existing lot on the **same** side (pyramiding).
 
         No realized PnL: only the blended (notional-weighted) entry price, the
@@ -400,7 +502,8 @@ class FuturesAccount:
         the position's sign. Entry fee/slippage are accumulated onto the lot so a
         later reduce/close attributes them proportionally, mirroring ``open``.
         """
-        pos = self.position
+        key = self._position_key(symbol)
+        pos = self.positions.get(key)
         if pos is None or fill.quantity <= 0 or side_sign != pos.sign:
             return
         self.wallet_balance -= fill.fee
@@ -420,10 +523,11 @@ class FuturesAccount:
         pos.entry_slippage += fill.slippage_cost
         # entry_time/entry_index and excursion trackers stay at the first open:
         # holding time and MFE/MAE are measured from when the lot was first held.
-        self.max_leverage_used = max(self.max_leverage_used, self.leverage_used(mark_price))
+        if not self.multi_symbol_mode:
+            self.max_leverage_used = max(self.max_leverage_used, self.leverage_used(mark_price))
 
     def reduce_position(self, fill: Fill, *, time: int, index: int,
-                        exit_reason: str) -> dict[str, Any] | None:
+                        exit_reason: str, symbol: str | None = None) -> dict[str, Any] | None:
         """Partially close the lot (fill on the **opposite** side, dq < |qty|).
 
         Realizes PnL on the closed slice only, attributes a proportional share of
@@ -433,7 +537,8 @@ class FuturesAccount:
         down so ``realized + remaining == original`` (conservation). The caller
         guarantees ``0 < fill.quantity < abs(pos.quantity)``.
         """
-        pos = self.position
+        key = self._position_key(symbol)
+        pos = self.positions.get(key)
         if pos is None or fill.quantity <= 0:
             return None
         closed_abs = fill.quantity
@@ -507,6 +612,8 @@ class FuturesAccount:
             "rMultiple": round(r_multiple, 4),
             "netCapitalAfterTrade": round(self.wallet_balance, 8),
         }
+        if key != "__PRIMARY__":
+            trade["symbol"] = key
         self.trades.append(trade)
 
         # Shrink the surviving lot in place (entry price unchanged).
@@ -517,8 +624,41 @@ class FuturesAccount:
         pos.funding_paid -= funding_portion
         return trade
 
-    def update_excursions(self, high: float, low: float) -> None:
-        if self.position is None:
+    def update_excursions(self, high: float, low: float, symbol: str | None = None) -> None:
+        pos = self.get_position(symbol)
+        if pos is None:
             return
-        self.position.highest_price = max(self.position.highest_price, high)
-        self.position.lowest_price = min(self.position.lowest_price, low)
+        pos.highest_price = max(pos.highest_price, high)
+        pos.lowest_price = min(pos.lowest_price, low)
+
+    def set_maintenance_brackets(
+        self, symbol: str, brackets: list[dict[str, Any]]
+    ) -> None:
+        self.maintenance_brackets_by_symbol[str(symbol).upper()] = [
+            dict(row) for row in brackets
+        ]
+
+    def liquidate_all(
+        self,
+        marks: Mapping[str, float],
+        *,
+        time: int,
+        index: int,
+        taker_fee_rate: float,
+        insurance_fee_rate: float,
+    ) -> list[dict[str, Any]]:
+        """Account-level cross liquidation, closing every symbol in order."""
+        maintenance = self.maint_margin(marks)
+        if maintenance <= 0 or self.margin_balance(marks) >= maintenance:
+            return []
+        events: list[dict[str, Any]] = []
+        for symbol in sorted(self.positions):
+            event = self.liquidate(
+                self._mark(marks, symbol), time=time, index=index,
+                taker_fee_rate=taker_fee_rate,
+                insurance_fee_rate=insurance_fee_rate,
+                symbol=symbol,
+            )
+            if event is not None:
+                events.append(event)
+        return events

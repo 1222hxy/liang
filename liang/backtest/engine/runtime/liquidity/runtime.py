@@ -44,6 +44,9 @@ from .types import (
 )
 
 
+L1_BACKEND_CAPABILITIES = {"multi_symbol": False}
+
+
 @dataclass(slots=True)
 class L1EngineConfig:
     initial_capital: float = 10_000.0
@@ -865,5 +868,6 @@ __all__ = [
     "EventPositionProvider",
     "L1EngineConfig",
     "L1RuntimeResult",
+    "L1_BACKEND_CAPABILITIES",
     "run_l1_backtest",
 ]

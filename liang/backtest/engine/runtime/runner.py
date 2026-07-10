@@ -41,7 +41,8 @@ class RuntimeEngineResult:
     order_fills: list[dict[str, Any]]
 
 
-def run_runtime_backtest(bars: list[dict[str, Any]], strategy: Any, config: FuturesEngineConfig,
+def run_runtime_backtest(bars: list[dict[str, Any]] | dict[str, list[dict[str, Any]]],
+                         strategy: Any, config: FuturesEngineConfig,
                          *, symbol: str = "",
                          on_progress: Callable[[int, int], None] | None = None) -> RuntimeEngineResult:
     """Run an imperative ``on_bar(ctx)`` strategy over the bar series.
@@ -49,6 +50,10 @@ def run_runtime_backtest(bars: list[dict[str, Any]], strategy: Any, config: Futu
     ``strategy`` must expose ``prepare(bars)`` and ``on_bar(ctx)`` (see
     ``strategies_runtime.py``). ``params`` is read for the strategy's own config.
     """
+    if isinstance(bars, dict):
+        return _run_multi_runtime_backtest(
+            bars, strategy, config, symbol=symbol, on_progress=on_progress
+        )
     if len(bars) < 2:
         raise ValueError("Need at least 2 bars to run the engine.")
     strategy.prepare(bars)
@@ -74,6 +79,8 @@ def run_runtime_backtest(bars: list[dict[str, Any]], strategy: Any, config: Futu
         max_leverage=config.risk_max_leverage,
         max_open_orders=config.risk_max_open_orders,
         max_order_notional=config.risk_max_order_notional,
+        max_symbol_notional=config.risk_max_symbol_notional,
+        max_total_notional=config.risk_max_total_notional,
     )
     gateway = BacktestOrderGateway(symbol, account, config.leverage, broker=broker,
                                    matcher=matcher, latency=latency, risk=risk)
@@ -103,7 +110,6 @@ def run_runtime_backtest(bars: list[dict[str, Any]], strategy: Any, config: Futu
     initialized = False
 
     for index, bar in enumerate(bars):
-        open_price = float(bar["open"])
         close = float(bar["close"])
         volume = float(bar.get("volume", 0.0))
         time = int(bar["time"])
@@ -141,7 +147,7 @@ def run_runtime_backtest(bars: list[dict[str, Any]], strategy: Any, config: Futu
         data._advance(index, mark_bar["close"], funding.rate_at(time))
         account_prov._advance(mark_bar["close"], gateway.reserved_margin())
         pos_prov._advance(mark_bar["close"], time)
-        orders_facade._advance(time, mark_bar["close"])
+        orders_facade._advance(time, mark_bar["close"], symbol)
 
         # 4) Strategy decides on THIS close (orders queued for next open); the
         #    final bar liquidates so equity reflects a flat book.
@@ -195,7 +201,7 @@ def run_runtime_backtest(bars: list[dict[str, Any]], strategy: Any, config: Futu
 
 
 def _liquidation_marker(event: dict[str, Any], count: int) -> dict[str, Any]:
-    return {
+    marker = {
         "time": int(event["time"]),
         "price": float(event["markPrice"]),
         "label": f"LQ{count}",
@@ -203,6 +209,249 @@ def _liquidation_marker(event: dict[str, Any], count: int) -> dict[str, Any]:
         "side": "SELL" if float(event["positionQty"]) > 0 else "BUY",
         "direction": "LONG" if float(event["positionQty"]) > 0 else "SHORT",
     }
+    if event.get("symbol"):
+        marker["symbol"] = event["symbol"]
+    return marker
+
+
+def _run_multi_runtime_backtest(
+    bars_by_symbol: dict[str, list[dict[str, Any]]],
+    strategy: Any,
+    config: FuturesEngineConfig,
+    *,
+    symbol: str,
+    on_progress: Callable[[int, int], None] | None,
+) -> RuntimeEngineResult:
+    normalized = {
+        str(key).upper(): sorted(value, key=lambda row: int(row["time"]))
+        for key, value in bars_by_symbol.items()
+    }
+    symbols = sorted(normalized)
+    primary = str(symbol).upper() if symbol else (symbols[0] if symbols else "")
+    if primary not in normalized:
+        raise ValueError(f"primary symbol {primary!r} has no bars")
+    data = DataProvider(normalized, primary, "usdm_futures")
+    alignment = data.alignment
+    if alignment is None or len(alignment.timeline) < 2:
+        raise ValueError("Need at least 2 aligned clock points to run the engine.")
+    strategy.prepare(normalized[primary])
+
+    brokers = {
+        item: Broker(config.rules_by_symbol.get(item, config.rules), config.cost)
+        for item in symbols
+    }
+    account = FuturesAccount(
+        initial_capital=config.initial_capital, leverage=config.leverage,
+        margin_mode=config.margin_mode,
+        max_position_fraction=config.max_position_fraction,
+        max_total_exposure=config.max_total_exposure,
+        maintenance_brackets=[], multi_symbol_mode=True,
+    )
+    for item in symbols:
+        rows = config.maintenance_brackets_by_symbol.get(item)
+        if rows is None and item == primary:
+            rows = config.maintenance_brackets
+        if rows:
+            account.set_maintenance_brackets(item, normalize_brackets(rows))
+    gateway = BacktestOrderGateway(
+        primary, account, config.leverage, broker=brokers,
+        matcher=BarMatcher(
+            max_participation=config.max_participation,
+            market_fill_policy=config.market_fill_policy,
+        ),
+        latency=BarLatencyEngine(latency_bars=config.fill_latency_bars),
+        risk=BacktestRiskEngine(
+            max_leverage=config.risk_max_leverage,
+            max_open_orders=config.risk_max_open_orders,
+            max_order_notional=config.risk_max_order_notional,
+            max_symbol_notional=config.risk_max_symbol_notional,
+            max_total_notional=config.risk_max_total_notional,
+        ),
+    )
+    account_prov = AccountProvider(account, config.cost)
+    pos_prov = PositionProvider(account, symbols)
+    orders_facade = OrdersFacade(gateway)
+    ctx = RuntimeContext(
+        data=data, account=account_prov, positions=pos_prov, orders=orders_facade,
+        symbol=primary, instrument_type="usdm_futures",
+        params=getattr(strategy, "params", {}) or {},
+    )
+    dispatcher = RuntimeEventDispatcher(gateway, ctx)
+    funding = {
+        item: FundingSchedule(
+            config.funding_rates_by_symbol.get(
+                item, config.funding_rates if item == primary else []
+            ),
+            enabled=config.funding_enabled,
+            metadata=config.funding_metadata_by_symbol.get(
+                item, config.funding_metadata if item == primary else {}
+            ),
+        ) for item in symbols
+    }
+    marks = {
+        item: MarkPriceSchedule(config.mark_price_bars_by_symbol.get(
+            item, config.mark_price_bars if item == primary else []
+        )) for item in symbols
+    }
+    last_marks: dict[str, float] = {}
+    last_bars: dict[str, dict[str, Any]] = {}
+    previous_symbol_time: dict[str, int | None] = {item: None for item in symbols}
+    equity_series: list[dict[str, Any]] = []
+    drawdown_series: list[dict[str, Any]] = []
+    exposure_series: list[dict[str, Any]] = []
+    leverage_series: list[dict[str, Any]] = []
+    peak_equity = config.initial_capital
+    initialized = False
+    total = len(alignment.timeline)
+    progress_step = max(1, total // 100)
+
+    for clock_index, time in enumerate(alignment.timeline):
+        fresh: dict[str, tuple[dict[str, Any], dict[str, float]]] = {}
+        for item in symbols:
+            if alignment.stale[item][clock_index]:
+                continue
+            source_index = alignment.visible_indices[item][clock_index]
+            bar = {**normalized[item][source_index], "symbol": item}
+            mark_bar = marks[item].at(bar)
+            fresh[item] = (bar, mark_bar)
+            last_bars[item] = bar
+            last_marks[item] = float(mark_bar["open"])
+
+        crossed: dict[str, tuple[Any, Any]] = {}
+        for item in symbols:
+            if item not in fresh:
+                continue
+            _, mark_bar = fresh[item]
+            crossed[item] = funding[item].crossed(previous_symbol_time[item], int(time))
+            settle_funding_points(
+                account, crossed[item][0], mark_price=mark_bar["open"], symbol=item
+            )
+        _liquidate_multi_if_needed(account, last_marks, gateway, time, clock_index, config)
+
+        for item in symbols:
+            if item in fresh:
+                gateway.match(fresh[item][0], brokers[item], clock_index)
+
+        for item in symbols:
+            if item not in fresh:
+                continue
+            _, mark_bar = fresh[item]
+            settle_funding_points(
+                account, crossed[item][1], mark_price=mark_bar["open"], symbol=item
+            )
+            previous_symbol_time[item] = int(time)
+        _liquidate_multi_if_needed(account, last_marks, gateway, time, clock_index, config)
+
+        if config.max_hold_bars is not None:
+            for item in symbols:
+                pos = account.get_position(item)
+                if pos is None or clock_index - pos.entry_index < config.max_hold_bars:
+                    continue
+                bar = last_bars[item]
+                gateway.force_close(
+                    bar, brokers[item], last_marks[item], "time-exit",
+                    float(bar.get("volume", 0.0)), clock_index, symbol=item,
+                )
+
+        for item, (_, mark_bar) in fresh.items():
+            last_marks[item] = float(mark_bar["close"])
+        data._advance(clock_index, last_marks, {
+            item: funding[item].rate_at(int(time)) for item in symbols
+        })
+        account_prov._advance(last_marks, gateway.reserved_margin())
+        pos_prov._advance(last_marks, int(time))
+        orders_facade._advance(int(time), last_marks, primary)
+
+        is_last = clock_index == total - 1
+        if is_last:
+            gateway.expire_all(now=int(time))
+            for item in symbols:
+                if account.get_position(item) is None:
+                    continue
+                bar = last_bars[item]
+                gateway.force_close(
+                    bar, brokers[item], last_marks[item], "end-of-range",
+                    float(bar.get("volume", 0.0)), clock_index, symbol=item,
+                )
+            dispatcher.dispatch_once()
+        else:
+            if not initialized:
+                initialize = getattr(strategy, "initialize_context", None)
+                if not callable(initialize):
+                    initialize = getattr(strategy, "initialize", None)
+                if callable(initialize):
+                    initialize(ctx)
+                initialized = True
+            dispatcher.dispatch_once()
+            previous_clock = alignment.timeline[clock_index - 1] if clock_index else None
+            ctx.scheduler.advance(previous_clock, int(time), ctx)
+            strategy.on_bar(ctx)
+
+        equity = account.equity(last_marks)
+        peak_equity = max(peak_equity, equity)
+        equity_series.append({"time": int(time), "value": round(equity, 6)})
+        drawdown_series.append({
+            "time": int(time),
+            "value": round(0.0 if peak_equity == 0 else equity / peak_equity - 1, 6),
+            "amount": round(equity - peak_equity, 6),
+        })
+        exposure_series.append({
+            "time": int(time), "value": round(account.exposure(last_marks), 6)
+        })
+        leverage_series.append({
+            "time": int(time), "value": round(account.leverage_used(last_marks), 6)
+        })
+        account.max_leverage_used = max(
+            account.max_leverage_used, account.leverage_used(last_marks)
+        )
+        if on_progress is not None and (
+            clock_index % progress_step == 0 or clock_index == total - 1
+        ):
+            on_progress(clock_index + 1, total)
+
+    audits = [marks[item].audit() for item in symbols]
+    mark_count = sum(int(item["barCount"]) for item in audits)
+    fallback_count = sum(int(item["fallbackBarCount"]) for item in audits)
+    result = finalize_futures_result(
+        account, config, equity_series, drawdown_series, exposure_series,
+        leverage_series, gateway.markers, gateway.order_records,
+        _build_indicator_series(strategy, normalized[primary]),
+        mark_price_audit={
+            "barCount": mark_count, "fallbackBarCount": fallback_count,
+            "fallbackRatio": fallback_count / mark_count if mark_count else 0.0,
+        },
+    )
+    result.events.extend(dispatcher.report_events)
+    result.events.sort(
+        key=lambda event: (int(event.get("time", 0)), str(event.get("symbol", "")))
+    )
+    return RuntimeEngineResult(
+        result=result,
+        order_events=[event.to_dict() for event in gateway.events],
+        order_fills=[fill.to_dict() for fill in gateway.fill_records],
+    )
+
+
+def _liquidate_multi_if_needed(
+    account: FuturesAccount,
+    marks: dict[str, float],
+    gateway: BacktestOrderGateway,
+    time: int,
+    index: int,
+    config: FuturesEngineConfig,
+) -> None:
+    if not account.positions or not marks:
+        return
+    events = account.liquidate_all(
+        marks, time=int(time), index=index, taker_fee_rate=config.cost.taker_fee,
+        insurance_fee_rate=config.liquidation_insurance_fee,
+    )
+    if not events:
+        return
+    gateway.expire_all(now=int(time), reason="liquidation")
+    first_count = account.liquidation_count - len(events) + 1
+    for offset, event in enumerate(events):
+        gateway.markers.append(_liquidation_marker(event, first_count + offset))
 
 
 def _build_indicator_series(strategy: Any, bars: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:

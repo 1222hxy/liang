@@ -57,18 +57,31 @@ class OrdersFacade:
     def __init__(self, gateway: OrderGatewayLike) -> None:
         self._gateway = gateway
         self._now = 0
-        self._last_close = 0.0
+        self._last_close: dict[str, float] = {}
+        self._primary_symbol = ""
 
-    def _advance(self, now: int, close: float = 0.0) -> None:
+    def _advance(self, now: int, close: float | dict[str, float] = 0.0,
+                 primary_symbol: str = "") -> None:
         self._now = now
-        self._last_close = close
+        if isinstance(close, dict):
+            self._last_close = {str(key).upper(): float(value) for key, value in close.items()}
+        elif primary_symbol:
+            self._last_close = {str(primary_symbol).upper(): float(close)}
+        else:
+            self._last_close = {"": float(close)}
+        self._primary_symbol = str(primary_symbol).upper()
+
+    def _reference_price(self, intent: OrderIntent) -> float:
+        symbol = str(intent.symbol or self._primary_symbol).upper()
+        return self._last_close.get(symbol, self._last_close.get("", 0.0))
 
     def place(self, intent: OrderIntent | dict[str, Any]) -> OrderTicket:
         """Submit an order; returns a tracking ``OrderTicket`` (final state via ``get``)."""
+        normalized = _coerce_intent(intent)
         return self._gateway.place(
-            _coerce_intent(intent),
+            normalized,
             now=self._now,
-            reference_price=self._last_close,
+            reference_price=self._reference_price(normalized),
         )
 
     def cancel(self, client_order_id: str) -> bool:
@@ -93,8 +106,9 @@ class OrdersFacade:
     def estimate(self, intent: OrderIntent | dict[str, Any], *, price: float | None = None,
                  is_maker: bool = False) -> OrderEstimate:
         """Dry-run an order's cost at ``price`` (defaults to the current close)."""
-        ref = price if price is not None else self._last_close
-        return self._gateway.estimate(_coerce_intent(intent), ref, is_maker=is_maker)
+        normalized = _coerce_intent(intent)
+        ref = price if price is not None else self._reference_price(normalized)
+        return self._gateway.estimate(normalized, ref, is_maker=is_maker)
 
     def next_client_order_id(self) -> str:
         return self._gateway.next_client_order_id()

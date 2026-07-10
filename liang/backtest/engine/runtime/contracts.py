@@ -49,6 +49,9 @@ class DataRead(Protocol):
     def current_bar(self) -> dict[str, Any]: ...
 
     @abstractmethod
+    def of(self, symbol: str) -> "DataRead": ...
+
+    @abstractmethod
     def bars(
         self,
         timeframe: str | None = None,

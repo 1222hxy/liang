@@ -13,12 +13,14 @@ index only after ``on_bar`` returns).
 from __future__ import annotations
 
 from bisect import bisect_right
+from collections.abc import Mapping
 from typing import Any, Sequence
 
 from .. import indicators
 from ..broker import CostModel
 from ..futures.position import FuturesAccount
 from .contracts import AccountRead, DataRead, PositionRead
+from .alignment import AlignedBars, align_bars
 from .resample import resample_complete_bars, timeframe_seconds
 from .types import (
     AccountType,
@@ -32,9 +34,29 @@ from .types import (
 class DataProvider(DataRead):
     """``ctx.data`` — causal, read-only market data for the current bar."""
 
-    def __init__(self, bars: list[dict[str, Any]], symbol: str, instrument_type: str) -> None:
+    def __init__(self, bars: list[dict[str, Any]] | dict[str, list[dict[str, Any]]],
+                 symbol: str, instrument_type: str) -> None:
+        self._symbol = str(symbol).upper()
+        self._alignment: AlignedBars | None = None
+        self._clock_index = 0
+        self._stale = False
+        self._views: dict[str, DataProvider] = {self._symbol: self}
+        if isinstance(bars, dict):
+            normalized = {str(key).upper(): value for key, value in bars.items()}
+            if self._symbol not in normalized:
+                raise ValueError(f"primary symbol {self._symbol!r} has no bars")
+            self._alignment = align_bars(normalized)
+            primary_bars = normalized[self._symbol]
+            bars = primary_bars
+            for child_symbol in sorted(normalized):
+                if child_symbol == self._symbol:
+                    continue
+                child = DataProvider(normalized[child_symbol], child_symbol, instrument_type)
+                child._alignment = self._alignment
+                self._views[child_symbol] = child
+            for child in self._views.values():
+                child._views = self._views
         self._bars = bars
-        self._symbol = symbol
         self._instrument_type = instrument_type
         self._index = 0
         self._mark_price = float(bars[0]["close"]) if bars else 0.0
@@ -47,10 +69,29 @@ class DataProvider(DataRead):
         self._resample_times_cache: dict[str, list[int]] = {}
 
     # The runner advances these each bar before calling the strategy.
-    def _advance(self, index: int, mark_price: float, funding_rate: float) -> None:
-        self._index = index
-        self._mark_price = mark_price
-        self._funding_rate = funding_rate
+    def _advance(self, index: int, mark_price: float | dict[str, float],
+                 funding_rate: float | dict[str, float]) -> None:
+        if self._alignment is None or len(self._views) == 1:
+            self._index = index
+            self._clock_index = index
+            self._stale = False
+            self._mark_price = float(mark_price)
+            self._funding_rate = float(funding_rate)
+            return
+        self._clock_index = index
+        for child_symbol in sorted(self._views):
+            child = self._views[child_symbol]
+            child._clock_index = index
+            child._index = self._alignment.visible_indices[child_symbol][index]
+            child._stale = self._alignment.stale[child_symbol][index]
+            if isinstance(mark_price, dict) and child_symbol in mark_price:
+                child._mark_price = float(mark_price[child_symbol])
+            elif child._index >= 0:
+                child._mark_price = float(child._bars[child._index]["close"])
+            if isinstance(funding_rate, dict):
+                child._funding_rate = float(funding_rate.get(child_symbol, 0.0))
+            else:
+                child._funding_rate = float(funding_rate)
 
     @property
     def symbol(self) -> str:
@@ -62,10 +103,14 @@ class DataProvider(DataRead):
 
     @property
     def index(self) -> int:
-        return self._index
+        return self._clock_index if self._alignment is not None else self._index
 
     @property
     def now(self) -> int:
+        if self._alignment is not None:
+            if not self._alignment.timeline:
+                return 0
+            return self._alignment.timeline[self._clock_index]
         if not self._bars:
             return 0
         return int(self._bars[self._index]["time"])
@@ -73,10 +118,29 @@ class DataProvider(DataRead):
     def current_bar(self) -> dict[str, Any]:
         if not self._bars:
             return {}
-        return self._bars[self._index]
+        if self._index < 0:
+            return {"symbol": self._symbol, "stale": True}
+        return {**self._bars[self._index], "stale": self._stale}
+
+    def of(self, symbol: str) -> "DataProvider":
+        normalized = str(symbol).strip().upper()
+        try:
+            return self._views[normalized]
+        except KeyError as exc:
+            raise KeyError(f"symbol {normalized!r} is not in the data universe") from exc
+
+    @property
+    def stale(self) -> bool:
+        return self._stale
+
+    @property
+    def alignment(self) -> AlignedBars | None:
+        return self._alignment
 
     def bars(self, timeframe: str | None = None, limit: int | None = None) -> list[dict[str, Any]]:
         """Return visible base bars or complete upward-resampled bars."""
+        if self._index < 0:
+            return []
         visible = self._bars[: self._index + 1]
         if timeframe is not None and timeframe != self._base_timeframe:
             if not self._base_timeframe:
@@ -140,7 +204,10 @@ class DataProvider(DataRead):
                 aggregated = self.bars(timeframe=timeframe)
                 if not aggregated:
                     return None
-                cache_key = ("timeframe", timeframe, *_indicator_cache_key(key, kwargs))
+                cache_key = (
+                    "timeframe", timeframe, *_indicator_cache_key(key, kwargs),
+                    self._symbol,
+                )
                 if cache_key not in self._indicator_cache:
                     full = self._resample_full_cache[str(timeframe)]
                     self._indicator_cache[cache_key] = _indicator_series(
@@ -150,7 +217,7 @@ class DataProvider(DataRead):
                     )
                 return _at(self._indicator_cache[cache_key], len(aggregated) - 1)
             self._refresh_indicator_cache()
-            cache_key = _indicator_cache_key(key, kwargs)
+            cache_key = (*_indicator_cache_key(key, kwargs), self._symbol)
             if cache_key not in self._indicator_cache:
                 source_values = [float(b["close"]) for b in self._bars]
                 self._indicator_cache[cache_key] = _indicator_series(
@@ -188,10 +255,11 @@ class AccountProvider(AccountRead):
         self._cost = cost
         self._account_type = normalize_account_type(account_type)
         self._quote_asset = quote_asset
-        self._mark_price = 0.0
+        self._mark_price: float | dict[str, float] = 0.0
         self._reserved_order_margin = 0.0
 
-    def _advance(self, mark_price: float, reserved_order_margin: float = 0.0) -> None:
+    def _advance(self, mark_price: float | dict[str, float],
+                 reserved_order_margin: float = 0.0) -> None:
         self._mark_price = mark_price
         self._reserved_order_margin = reserved_order_margin
 
@@ -210,8 +278,9 @@ class AccountProvider(AccountRead):
 
     @property
     def initial_margin(self) -> float:
-        pos = self._account.position
-        return (pos.initial_margin if pos else 0.0) + self._reserved_order_margin
+        return sum(
+            pos.initial_margin for pos in self._account.positions.values()
+        ) + self._reserved_order_margin
 
     @property
     def maint_margin(self) -> float:
@@ -219,8 +288,7 @@ class AccountProvider(AccountRead):
 
     @property
     def unrealized_pnl(self) -> float:
-        pos = self._account.position
-        return pos.unrealized_pnl(self._mark_price) if pos else 0.0
+        return self.equity - self.wallet_balance
 
     @property
     def available_balance(self) -> float:
@@ -258,25 +326,35 @@ class AccountProvider(AccountRead):
 
 
 class PositionProvider(PositionRead):
-    """``ctx.positions`` — unified view over the single signed futures position."""
+    """``ctx.positions`` — all signed futures positions in symbol order."""
 
-    def __init__(self, account: FuturesAccount, symbol: str) -> None:
+    def __init__(self, account: FuturesAccount, symbol: str | Sequence[str]) -> None:
         self._account = account
-        self._symbol = symbol
-        self._mark_price = 0.0
+        if isinstance(symbol, str):
+            self._symbols = [symbol.upper()]
+        else:
+            self._symbols = sorted({str(item).upper() for item in symbol})
+        self._symbol = self._symbols[0]
+        self._mark_price: float | dict[str, float] = 0.0
         self._time = 0
 
-    def _advance(self, mark_price: float, time: int) -> None:
+    def _advance(self, mark_price: float | dict[str, float], time: int) -> None:
         self._mark_price = mark_price
         self._time = time
 
-    def _to_view(self) -> PositionView | None:
-        pos = self._account.position
+    def _mark_for(self, symbol: str) -> float:
+        if isinstance(self._mark_price, Mapping):
+            return float(self._mark_price.get(symbol, 0.0))
+        return float(self._mark_price)
+
+    def _to_view(self, symbol: str) -> PositionView | None:
+        pos = self._account.get_position(symbol)
         if pos is None:
             return None
-        mark = self._mark_price
+        mark = self._mark_for(symbol)
+        single_legacy = len(self._symbols) == 1
         return PositionView(
-            symbol=self._symbol,
+            symbol=symbol,
             kind="futures",
             position_side=pos.side,
             qty=pos.quantity,
@@ -287,32 +365,35 @@ class PositionProvider(PositionRead):
             leverage=pos.leverage,
             margin_mode=self._account.margin_mode,
             initial_margin=pos.initial_margin,
-            maint_margin=self._account.maint_margin(mark),
+            maint_margin=(
+                self._account.maint_margin(mark)
+                if single_legacy else self._account.maint_margin(mark, symbol)
+            ),
             break_even_price=pos.entry_price,
-            liquidation_price=self._account.liquidation_price(),
+            liquidation_price=self._account.liquidation_price(
+                None if single_legacy else symbol
+            ),
             updated_at=self._time,
         )
 
     def list(self) -> list[PositionView]:
-        view = self._to_view()
-        return [view] if view is not None else []
+        return [
+            view for symbol in sorted(self._symbols)
+            if (view := self._to_view(symbol)) is not None
+        ]
 
     def get(self, symbol: str | None = None, side: str | None = None) -> PositionView | None:
-        view = self._to_view()
-        if view is None:
+        target = self._symbol if symbol is None else str(symbol).upper()
+        if target not in self._symbols:
             return None
-        if symbol is not None and symbol != view.symbol:
-            return None
-        if side is not None and side != view.position_side:
+        view = self._to_view(target)
+        if view is None or (side is not None and side != view.position_side):
             return None
         return view
 
     def net_exposure(self, quote_asset: str = "USDT") -> float:
         """Signed notional exposure in the quote asset (>0 long, <0 short)."""
-        pos = self._account.position
-        if pos is None:
-            return 0.0
-        return pos.quantity * self._mark_price
+        return sum(view.qty * float(view.mark_price or 0.0) for view in self.list())
 
 
 def _indicator_cache_key(key: str, kwargs: dict[str, Any]) -> tuple[Any, ...]:

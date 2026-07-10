@@ -1,4 +1,6 @@
 import asyncio
+import csv
+import io
 import json
 import time
 import urllib.error
@@ -7,7 +9,7 @@ import zipfile
 from datetime import date, datetime, timezone
 from pathlib import Path
 from threading import Thread
-from typing import Any, Awaitable, Callable, TypeVar
+from typing import Any, Awaitable, Callable, Iterable, TypeVar
 
 from liang.futures_adapter import FuturesExchangeAdapter
 from liang.futures_gateway import (
@@ -681,6 +683,84 @@ def fetch_leverage_brackets(
     }
     _write_funding_cache(cache_path, payload)
     return {**payload, "cachePath": str(cache_path.as_posix())}
+
+
+def load_multi_symbol_market_data(
+    symbols: Iterable[str],
+    *,
+    interval: str,
+    start: int | float | str | date | datetime,
+    end: int | float | str | date | datetime,
+    output_dir: Path = Path("data"),
+    include_funding: bool = True,
+    include_mark_prices: bool = True,
+    include_brackets: bool = True,
+) -> dict[str, dict[str, Any]]:
+    """Load existing USD-M datasets once per symbol in dictionary order."""
+    start_date = datetime.fromtimestamp(
+        _funding_time_ms(start) / 1000, tz=timezone.utc
+    ).date()
+    end_date = datetime.fromtimestamp(
+        _funding_time_ms(end) / 1000, tz=timezone.utc
+    ).date()
+    normalized = sorted({str(symbol).strip().upper() for symbol in symbols})
+    if not normalized or any(not symbol for symbol in normalized):
+        raise ValueError("symbols must contain at least one non-empty symbol")
+    result: dict[str, dict[str, Any]] = {}
+    for symbol in normalized:
+        kline_dir = output_dir / "binance" / "klines" / symbol / interval
+        paths = [
+            download_public_zip(
+                dataset="klines", symbol=symbol, interval=interval,
+                day=day, output_dir=kline_dir,
+            )
+            for day in date_range(start_date, end_date)
+        ]
+        bars_by_time: dict[int, dict[str, Any]] = {}
+        for path in paths:
+            for bar in _read_kline_zip(path, symbol=symbol, interval=interval):
+                bars_by_time[int(bar["time"])] = bar
+        item: dict[str, Any] = {
+            "bars": [bars_by_time[key] for key in sorted(bars_by_time)],
+            "klineFiles": [str(path.as_posix()) for path in paths],
+        }
+        if include_funding:
+            item["funding"] = fetch_funding_rates(
+                symbol, start, end, output_dir=output_dir / "funding"
+            )
+        if include_mark_prices:
+            item["markPrices"] = fetch_mark_price_klines(
+                symbol, interval, start, end, output_dir=output_dir / "mark"
+            )
+        if include_brackets:
+            item["brackets"] = fetch_leverage_brackets(
+                symbol, output_dir=output_dir / "brackets"
+            )
+        result[symbol] = item
+    return result
+
+
+def _read_kline_zip(path: Path, *, symbol: str, interval: str) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    with zipfile.ZipFile(path) as archive:
+        names = sorted(name for name in archive.namelist() if name.lower().endswith(".csv"))
+        if not names:
+            raise ValueError(f"No CSV found in {path}")
+        with archive.open(names[0], "r") as handle:
+            reader = csv.reader(io.TextIOWrapper(handle, encoding="utf-8"))
+            for raw in reader:
+                if not raw or not raw[0].lstrip("-").isdigit():
+                    continue
+                timestamp = int(raw[0])
+                while timestamp > 10_000_000_000:
+                    timestamp //= 1000
+                rows.append({
+                    "time": timestamp, "open": float(raw[1]),
+                    "high": float(raw[2]), "low": float(raw[3]),
+                    "close": float(raw[4]), "volume": float(raw[5]),
+                    "symbol": symbol, "interval": interval,
+                })
+    return rows
 
 
 def download_public_zip(

@@ -80,6 +80,7 @@ def settle_funding_points(
     points: Iterable[FundingPoint],
     *,
     mark_price: float,
+    symbol: str | None = None,
 ) -> list[dict[str, Any]]:
     """Settle each crossed point using its historical mark when available."""
     events: list[dict[str, Any]] = []
@@ -88,6 +89,7 @@ def settle_funding_points(
             rate=point.rate,
             mark_price=point.mark_price if point.mark_price is not None else mark_price,
             time=point.time,
+            symbol=symbol,
         )
         if event is not None:
             events.append(event)

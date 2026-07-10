@@ -41,6 +41,13 @@ class FuturesEngineConfig:
     risk_max_leverage: float = 125.0
     risk_max_open_orders: int | None = None
     risk_max_order_notional: float | None = None
+    risk_max_symbol_notional: float | None = None
+    risk_max_total_notional: float | None = None
+    rules_by_symbol: dict[str, ExchangeRules] = field(default_factory=dict)
+    funding_rates_by_symbol: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    funding_metadata_by_symbol: dict[str, dict[str, Any]] = field(default_factory=dict)
+    maintenance_brackets_by_symbol: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    mark_price_bars_by_symbol: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     funding_enabled: bool = False
     funding_rates: list[dict[str, Any]] = field(default_factory=list)
     funding_metadata: dict[str, Any] = field(default_factory=dict)

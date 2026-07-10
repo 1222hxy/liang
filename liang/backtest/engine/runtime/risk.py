@@ -47,6 +47,8 @@ class BacktestRiskEngine:
     max_leverage: float = 125.0
     max_open_orders: int | None = None
     max_order_notional: float | None = None
+    max_symbol_notional: float | None = None
+    max_total_notional: float | None = None
 
     def evaluate(
         self,
@@ -74,12 +76,30 @@ class BacktestRiskEngine:
         if self.max_open_orders is not None and open_order_count >= self.max_open_orders:
             return RiskDecision(False, "max-open-orders-exceeded")
 
-        if self.max_order_notional is not None:
-            price = notional_reference_price(intent, reference_price)
-            if price is not None:
-                notional = float(intent.quantity) * price
+        price = notional_reference_price(intent, reference_price)
+        if price is not None:
+            notional = float(intent.quantity) * price
+            if self.max_order_notional is not None:
                 if not math.isfinite(notional) or notional > self.max_order_notional:
                     return RiskDecision(False, "max-order-notional-exceeded")
+            position = account.get_position(symbol)
+            symbol_notional = (
+                abs(position.quantity) * price if position is not None else 0.0
+            ) + notional
+            if (
+                self.max_symbol_notional is not None
+                and symbol_notional > self.max_symbol_notional
+            ):
+                return RiskDecision(False, "max-symbol-notional-exceeded")
+            total_notional = sum(
+                abs(item.quantity) * item.entry_price
+                for item in account.positions.values()
+            ) + notional
+            if (
+                self.max_total_notional is not None
+                and total_notional > self.max_total_notional
+            ):
+                return RiskDecision(False, "max-total-notional-exceeded")
 
         return RiskDecision(True)
 
