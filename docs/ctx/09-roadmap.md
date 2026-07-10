@@ -54,7 +54,11 @@ Shadow 的专项能力矩阵和验收顺序见
 - 实时 trade fill 重建与进程内去重；
 - 旧订单快照防终态回退、异常成交累计量钳制和审计；
 - `OrderTicket.accepted` 已统一为“只有确定 `REJECTED` 才为 False”；
-- `run_daily("HH:MM")` 已按 UTC bar event time 触发；
+- `ctx.state` 与 JSON 可序列化写入边界；
+- `context.g` 已代理 `ctx.state`；
+- `run_daily/weekly/monthly` 已按 UTC bar event time 跨点触发；
+- `ctx.on("fill" | "order_update", callback)` 与三后端共享 dispatcher；
+- 回调异常进入 `CALLBACK_ERROR`，不回滚成交事实；
 - 聚宽风格脚本 loader 和单 symbol façade；
 - adapter registry；
 - `backtest/demo/live` 模式；
@@ -64,15 +68,16 @@ Shadow 的专项能力矩阵和验收顺序见
 
 - K 线 for-loop 仍是核心；
 - 缺统一 EventLog；
-- 缺订单/成交事件回调；
 - 当前时间是输入整数，没有统一纳秒 Clock；
 - 数据为单 symbol、单实际周期；
 - 回测账户为单净仓；
 - Spot adapter 尚未接到 `RuntimeContext`；
 - 实时 user stream、断线补偿、跨进程恢复和完整订单发现未接入；
-- 脚本调度只有限支持；
 - 原生 `prepare()` 生命周期仍未跨后端统一；
-- `ctx.state/log/environment/risk/portfolio/accounts` 尚未成为原生对象；
+- `ctx.log/environment/risk/portfolio/accounts` 尚未成为原生对象；
+- `ctx.state` 尚未 checkpoint、版本化或跨进程恢复；
+- scheduler 尚未实现 live misfire policy 和 occurrence 持久化；
+- L1 回调仍按 bar close 单次派发，不是 tick 级派发；
 - 财务值仍为 `float`；
 - 回测历史 funding 已完成；maintenance margin、liquidation 未完成。
 
@@ -159,6 +164,8 @@ ctx.data.funding()
 
 ## 7. 阶段 E：生命周期和策略服务
 
+**当前进度：订单/成交注册回调与一次性 `initialize(ctx)` 已完成；其余待完成。**
+
 交付：
 
 ```text
@@ -188,6 +195,9 @@ shutdown
 
 ## 8. 阶段 F：状态、日志和调度
 
+**当前进度：内存 `ctx.state`、`context.g` 代理和 UTC
+`run_daily/weekly/monthly` 已完成；持久化、日志和 misfire 待完成。**
+
 交付：
 
 ```python
@@ -198,9 +208,9 @@ ctx.scheduler
 
 同时：
 
-- `context.g` 代理 `ctx.state`；
+- `context.g` 代理 `ctx.state`；【已完成】
 - 全局 `log` 代理 `ctx.log`；
-- `run_daily/weekly/monthly` 代理 scheduler；
+- `run_daily/weekly/monthly` 代理 scheduler；【已完成】
 - occurrence ID、misfire policy 和事件时间调度；
 - state schema/version 和受控序列化。
 

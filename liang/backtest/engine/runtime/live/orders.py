@@ -102,6 +102,7 @@ class LiveOrderGateway(OrderGatewayLike):
         self._venue_to_client: dict[str, str] = {}
         self._venue_update_times: dict[str, int] = {}
         self._fills: list[FillView] = []
+        self.fill_records = self._fills
         self._fills_by_client_id: dict[str, list[FillView]] = {}
         self._seen_trade_keys: set[str] = set()
         self._reported_anomalies: set[tuple[str, str]] = set()

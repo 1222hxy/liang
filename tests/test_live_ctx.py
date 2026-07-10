@@ -707,6 +707,45 @@ def test_session_step_deduplicates_same_closed_bar():
     assert strat.calls == 1
 
 
+def test_session_dispatches_order_callbacks_before_next_bar_on_bar():
+    from liang.futures_adapter import normalize_futures_kline_bar
+
+    adapter, session = _session()
+
+    class Strat:
+        def __init__(self):
+            self.placed = False
+            self.steps = []
+
+        def initialize(self, ctx):
+            ctx.on(
+                "order_update",
+                lambda _ctx, order: self.steps.append(
+                    f"order:{order.status.value}"
+                ),
+            )
+
+        def on_bar(self, ctx):
+            self.steps.append("bar")
+            if not self.placed:
+                self.placed = True
+                ctx.orders.place(OrderIntent(
+                    symbol=ctx.symbol,
+                    side="BUY",
+                    type="MARKET",
+                    quantity=0.1,
+                ))
+
+    strategy = Strat()
+    asyncio.run(session.step(strategy))
+    adapter._bars.append(normalize_futures_kline_bar(_bars(6)[-1]))
+    asyncio.run(session.step(strategy))
+
+    assert strategy.steps[0] == "bar"
+    assert strategy.steps[-1] == "bar"
+    assert any(step.startswith("order:") for step in strategy.steps[1:-1])
+
+
 def test_session_repeats_prepare_once_for_each_new_closed_bar():
     from liang.futures_adapter import normalize_futures_kline_bar
 

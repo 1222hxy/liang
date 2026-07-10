@@ -23,6 +23,7 @@ from ..futures.common import (
 from ..futures.funding import FundingSchedule, settle_funding_points
 from ..futures.position import FuturesAccount
 from .context import OrdersFacade, RuntimeContext
+from .dispatcher import RuntimeEventDispatcher
 from .latency import BarLatencyEngine
 from .matching import BarMatcher
 from .orders import BacktestOrderGateway
@@ -79,6 +80,7 @@ def run_runtime_backtest(bars: list[dict[str, Any]], strategy: Any, config: Futu
         data=data, account=account_prov, positions=pos_prov, orders=orders_facade,
         symbol=symbol, instrument_type="usdm_futures", params=getattr(strategy, "params", {}) or {},
     )
+    dispatcher = RuntimeEventDispatcher(gateway, ctx)
 
     equity_series: list[dict[str, Any]] = []
     drawdown_series: list[dict[str, Any]] = []
@@ -92,6 +94,7 @@ def run_runtime_backtest(bars: list[dict[str, Any]], strategy: Any, config: Futu
         enabled=config.funding_enabled,
         metadata=config.funding_metadata,
     )
+    initialized = False
 
     for index, bar in enumerate(bars):
         open_price = float(bar["open"])
@@ -126,6 +129,15 @@ def run_runtime_backtest(bars: list[dict[str, Any]], strategy: Any, config: Futu
             if account.position is not None:
                 gateway.force_close(bar, broker, close, "end-of-range", volume, index)
         else:
+            if not initialized:
+                initialize = getattr(strategy, "initialize_context", None)
+                if not callable(initialize):
+                    initialize = getattr(strategy, "initialize", None)
+                if callable(initialize):
+                    initialize(ctx)
+                initialized = True
+            dispatcher.dispatch_once()
+            ctx.scheduler.advance(previous_time, time, ctx)
             strategy.on_bar(ctx)
 
         # 5) Mark-to-market on this close.
@@ -148,6 +160,8 @@ def run_runtime_backtest(bars: list[dict[str, Any]], strategy: Any, config: Futu
         account, config, equity_series, drawdown_series, exposure_series,
         leverage_series, gateway.markers, gateway.order_records, indicator_accum,
     )
+    result.events.extend(dispatcher.report_events)
+    result.events.sort(key=lambda event: int(event.get("time", 0)))
     return RuntimeEngineResult(
         result=result,
         order_events=[event.to_dict() for event in gateway.events],

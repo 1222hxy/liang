@@ -13,7 +13,9 @@ The declarative futures/spot runners are frozen compatibility baselines.
 from __future__ import annotations
 
 from .contracts import AccountRead, DataRead, OrderGatewayLike, PositionRead
-from .context import RuntimeContext
+from .context import RuntimeContext, StrategyState
+from .dispatcher import RuntimeEventDispatcher
+from .scheduler import RuntimeScheduler
 from .runner import RuntimeEngineResult, run_runtime_backtest
 from .types import (
     AccountType,
@@ -32,6 +34,9 @@ from . import strategies_runtime  # noqa: F401  (registers runtime strategies on
 
 __all__ = [
     "RuntimeContext",
+    "StrategyState",
+    "RuntimeScheduler",
+    "RuntimeEventDispatcher",
     "AccountRead",
     "DataRead",
     "PositionRead",

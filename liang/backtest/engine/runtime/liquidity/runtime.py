@@ -8,6 +8,7 @@ from typing import Any, Callable, Iterable
 from ...broker import CostModel, ExchangeRules
 from ..contracts import AccountRead, OrderGatewayLike, PositionRead
 from ..context import OrdersFacade, RuntimeContext
+from ..dispatcher import RuntimeEventDispatcher
 from ..providers import DataProvider
 from ..types import (
     AccountType,
@@ -64,6 +65,7 @@ class L1RuntimeResult:
     fills: list[dict[str, Any]]
     orders: list[dict[str, Any]]
     positions: list[dict[str, Any]]
+    events: list[dict[str, Any]] = field(default_factory=list)
     matching_mode: str = "l1_observed"
 
 
@@ -769,6 +771,7 @@ def run_l1_backtest(
         orders=orders, symbol=symbol, instrument_type="usdm_futures",
         params=getattr(strategy, "params", {}) or {},
     )
+    dispatcher = RuntimeEventDispatcher(gateway, ctx)
     bar_rows = [event for event in rows if isinstance(event, BarClose)]
     prepare = getattr(strategy, "prepare", None)
     if callable(prepare):
@@ -788,6 +791,8 @@ def run_l1_backtest(
     equity_series: list[dict[str, Any]] = []
     exposure_series: list[dict[str, Any]] = []
     last_mark = 0.0
+    initialized = False
+    previous_bar_time: int | None = None
     total = len(rows)
     for index, event in enumerate(rows):
         data.ingest(event)
@@ -802,10 +807,20 @@ def run_l1_backtest(
         account_provider.advance(last_mark)
         position_provider.advance(last_mark, data.now)
         orders._advance(data.now, last_mark)
+        if not initialized:
+            initialize = getattr(strategy, "initialize_context", None)
+            if not callable(initialize):
+                initialize = getattr(strategy, "initialize", None)
+            if callable(initialize):
+                initialize(ctx)
+            initialized = True
         if isinstance(event, BarClose):
             callback = getattr(strategy, "on_bar", None)
             if callable(callback):
+                dispatcher.dispatch_once()
+                ctx.scheduler.advance(previous_bar_time, data.now, ctx)
                 callback(ctx)
+                previous_bar_time = data.now
         elif isinstance(event, (BboUpdate, TradeTick, MarkPriceUpdate)):
             callback = getattr(strategy, "on_market_event", None)
             if callable(callback):
@@ -833,6 +848,7 @@ def run_l1_backtest(
             }
             for position in account.positions.values()
         ],
+        events=list(dispatcher.report_events),
     )
 
 

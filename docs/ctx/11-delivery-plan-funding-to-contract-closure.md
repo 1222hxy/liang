@@ -1,6 +1,6 @@
 # Funding 到策略契约收口实施计划
 
-> 状态：**执行中（阶段 A 已完成，阶段 B 待开始）**
+> 状态：**执行中（阶段 A–C 已完成，阶段 D 待开始）**
 >
 > 基线日期：2026-07-10
 >
@@ -78,7 +78,7 @@ public REST adapter。
 - 多资产保证金下的复杂计息；
 - 真 mark-price 历史，阶段 D 再替换当前开盘价近似。
 
-## 阶段 B：`ctx.state` 与调度
+## 阶段 B：`ctx.state` 与调度【已完成：2026-07-10】
 
 目标：策略拥有正式的可持久化状态边界和基于事件时间的定时钩子。
 
@@ -106,7 +106,14 @@ public REST adapter。
 - `context.g` 与 `ctx.state` 互见；
 - 不可序列化对象写入时立即报错。
 
-## 阶段 C：`on_fill` / `on_order` 回调
+实现结果：
+
+- `StrategyState`、`RuntimeScheduler` 已接入 bar、L1、demo/live runtime；
+- `context.g` 的属性和键访问与 `ctx.state` 双向互见；
+- daily/weekly/monthly 使用统一 UTC 跨点规则，同点按注册顺序执行；
+- 阶段 B 定向测试：72 passed。
+
+## 阶段 C：`on_fill` / `on_order` 回调【已完成：2026-07-10】
 
 目标：策略可确定性响应成交和订单状态变化，例如成交后立即挂保护单。
 
@@ -128,6 +135,15 @@ public REST adapter。
 - 回调异常不中断；
 - 未注册回调保持低开销路径；
 - 三后端契约一致。
+
+实现结果：
+
+- `ctx.on("fill", fn)` 与 `ctx.on("order_update", fn)` 当前可用；
+- bar、L1、demo/live 共用游标式 `RuntimeEventDispatcher`；
+- 回调产生的新订单事件下一轮派发，异常记录为 `CALLBACK_ERROR`；
+- L1 保持每个 `BarClose` 前单次派发，未扩张到 tick 级递归回调；
+- demo/live 仍服从现有订单 capability 与 live 安全门；
+- 阶段 C 定向测试：162 passed。
 
 ## 阶段 D：维持保证金与强平模拟
 

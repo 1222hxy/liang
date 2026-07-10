@@ -1,0 +1,99 @@
+"""Deterministic order/fill callback dispatcher over gateway audit lists."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from typing import Any
+
+from .types import FillView, OrderEvent, OrderView
+
+
+class RuntimeEventDispatcher:
+    """Consume each gateway event once and invoke registered callbacks once."""
+
+    def __init__(self, gateway: Any, ctx: Any) -> None:
+        self._gateway = gateway
+        self._ctx = ctx
+        self._order_cursor = 0
+        self._fill_cursor = 0
+        self._sequence = 0
+        self.report_events: list[dict[str, Any]] = []
+
+    def dispatch_once(self) -> None:
+        order_events = getattr(self._gateway, "events", ())
+        fills = getattr(self._gateway, "fill_records", None)
+        if fills is None:
+            fills = self._gateway.fills()
+        new_orders = list(order_events[self._order_cursor :])
+        new_fills = list(fills[self._fill_cursor :])
+        self._order_cursor = len(order_events)
+        self._fill_cursor = len(fills)
+
+        if not self._ctx.has_callbacks:
+            return
+
+        pending: list[tuple[int, str, int, str, OrderView | FillView]] = []
+        for event in new_orders:
+            self._sequence += 1
+            pending.append((
+                int(event.time),
+                str(event.engine_order_id),
+                self._sequence,
+                "order_update",
+                self._order_view(event),
+            ))
+        for fill in new_fills:
+            self._sequence += 1
+            pending.append((
+                int(fill.time),
+                str(fill.engine_order_id),
+                self._sequence,
+                "fill",
+                fill,
+            ))
+
+        for _time, _engine_id, _sequence, event_name, payload in sorted(
+            pending,
+            key=lambda item: (item[0], item[1], item[2]),
+        ):
+            for callback in self._ctx.callbacks(event_name):
+                try:
+                    callback(self._ctx, payload)
+                except Exception as exc:  # noqa: BLE001 - callback isolation is the contract
+                    self.report_events.append({
+                        "eventType": "CALLBACK_ERROR",
+                        "time": int(getattr(payload, "time", self._ctx.now)),
+                        "callbackEvent": event_name,
+                        "engineOrderId": getattr(payload, "engine_order_id", ""),
+                        "clientOrderId": getattr(payload, "client_order_id", ""),
+                        "callback": getattr(callback, "__name__", type(callback).__name__),
+                        "errorType": type(exc).__name__,
+                        "error": str(exc),
+                    })
+
+    def _order_view(self, event: OrderEvent) -> OrderView:
+        current = self._gateway.get(event.client_order_id)
+        if current is not None:
+            return replace(
+                current,
+                status=event.status,
+                updated_at=event.time,
+                price=event.price if event.price is not None else current.price,
+            )
+        return OrderView(
+            client_order_id=event.client_order_id,
+            engine_order_id=event.engine_order_id,
+            symbol=event.symbol,
+            side=event.side,
+            type=event.order_type,
+            status=event.status,
+            orig_qty=event.quantity,
+            executed_qty=event.quantity if event.status.value == "FILLED" else 0.0,
+            price=event.price,
+            created_at=event.time,
+            updated_at=event.time,
+            reject_reason=event.reason if event.status.value == "REJECTED" else "",
+        )
+
+
+__all__ = ["RuntimeEventDispatcher"]

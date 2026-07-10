@@ -40,19 +40,20 @@ class ScriptStrategy(RuntimeStrategy):
         self.name = f"Script strategy ({base})"
         self._initialized = False
         self._last_day: _dt.date | None = None
-        self._schedule_last_run: dict[int, _dt.date] = {}
 
     def prepare(self, bars: list[dict[str, Any]]) -> None:
-        # No context yet; initialize() runs on the first on_bar instead.
         self._bars = bars
 
-    def on_bar(self, ctx: Any) -> None:
+    def initialize_context(self, ctx: Any) -> None:
         rt = self.runtime
         rt.bind(ctx)
         if not self._initialized:
             self._initialize(rt.context)
             self._initialized = True
 
+    def on_bar(self, ctx: Any) -> None:
+        self.initialize_context(ctx)
+        rt = self.runtime
         current = _dt.datetime.fromtimestamp(ctx.now, _dt.timezone.utc)
         day = current.date()
         new_day = day != self._last_day
@@ -60,20 +61,6 @@ class ScriptStrategy(RuntimeStrategy):
             self._last_day = day
             if self._before is not None:
                 self._before(rt.context)
-
-        current_minute = current.hour * 60 + current.minute
-        for index, (func, when) in enumerate(rt.scheduled):
-            if when == "every_bar":
-                func(rt.context)
-                continue
-            hour, minute = (int(part) for part in when.split(":"))
-            scheduled_minute = hour * 60 + minute
-            if (
-                self._schedule_last_run.get(index) != day
-                and current_minute >= scheduled_minute
-            ):
-                func(rt.context)
-                self._schedule_last_run[index] = day
 
         self._handle_data(rt.context, rt.current_data())
 

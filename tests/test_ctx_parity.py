@@ -14,6 +14,7 @@ import pytest
 from liang.backtest.engine.broker import Broker, CostModel, ExchangeRules
 from liang.backtest.engine.futures.position import FuturesAccount
 from liang.backtest.engine.runtime.context import OrdersFacade, RuntimeContext
+from liang.backtest.engine.runtime.dispatcher import RuntimeEventDispatcher
 from liang.backtest.engine.runtime.contracts import (
     AccountRead,
     DataRead,
@@ -226,6 +227,38 @@ def _l1_backend() -> _Backend:
 )
 def backend(request) -> _Backend:
     return request.param()
+
+
+def test_callback_registration_and_order_dispatch_contract_is_shared(backend):
+    observed = []
+    backend.ctx.on(
+        "order_update",
+        lambda ctx, order: observed.append((
+            ctx.symbol,
+            order.client_order_id,
+            order.engine_order_id,
+            order.status,
+        )),
+    )
+    ticket = backend.ctx.orders.place(OrderIntent(
+        symbol=_SYMBOL,
+        side="BUY",
+        type="LIMIT",
+        quantity=1.0,
+        price=90.0,
+    ))
+
+    RuntimeEventDispatcher(backend.gateway, backend.ctx).dispatch_once()
+
+    assert observed
+    assert all(item[0] == _SYMBOL for item in observed)
+    assert all(item[1] == ticket.client_order_id for item in observed)
+    assert all(item[2] == ticket.engine_order_id for item in observed)
+
+
+def test_callback_registration_rejects_unknown_event(backend):
+    with pytest.raises(ValueError, match="fill.*order_update"):
+        backend.ctx.on("trade", lambda ctx, event: None)
 
 
 def test_explicit_protocol_subclasses_cannot_inherit_empty_contract_stubs():

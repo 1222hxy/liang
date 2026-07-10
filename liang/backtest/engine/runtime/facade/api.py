@@ -15,9 +15,10 @@ stock-market helpers (fundamentals, index/industry membership) raise
 from __future__ import annotations
 
 import datetime as _dt
-import re as _re
 from typing import Any, Callable, Sequence
 
+from ..context import StrategyState
+from ..scheduler import parse_utc_time
 from ..types import OrderIntent, OrderStatus
 
 
@@ -56,6 +57,54 @@ class _FacadeCallable(_OpaqueFacadeObject):
 
 class _G(_OpaqueFacadeObject):
     """Mutable cross-bar state bag (``context.g`` / global ``g``)."""
+
+    __slots__ = ("_state",)
+
+    def __init__(self, state: StrategyState) -> None:
+        _raw_set(self, "_state", state)
+
+    def bind(self, state: StrategyState) -> None:
+        current = _raw_get(self, "_state")
+        for key, value in current.items():
+            if key not in state:
+                state[key] = value
+        _raw_set(self, "_state", state)
+
+    def __getitem__(self, key: str) -> Any:
+        return _raw_get(self, "_state")[key]
+
+    def __setitem__(self, key: str, value: Any) -> None:
+        _raw_get(self, "_state")[key] = value
+
+    def __delitem__(self, key: str) -> None:
+        del _raw_get(self, "_state")[key]
+
+    def __iter__(self):
+        return iter(_raw_get(self, "_state"))
+
+    def __len__(self) -> int:
+        return len(_raw_get(self, "_state"))
+
+    def __getattribute__(self, name: str) -> Any:
+        if name.startswith("_"):
+            raise AttributeError("private façade state is not exposed to strategies")
+        try:
+            return _raw_get(self, "_state")[name]
+        except KeyError as exc:
+            raise AttributeError(name) from exc
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name.startswith("_"):
+            raise AttributeError("private façade state is not writable by strategies")
+        _raw_get(self, "_state")[name] = value
+
+    def __delattr__(self, name: str) -> None:
+        if name.startswith("_"):
+            raise AttributeError("private façade state is not writable by strategies")
+        try:
+            del _raw_get(self, "_state")[name]
+        except KeyError as exc:
+            raise AttributeError(name) from exc
 
 
 class _Log(_OpaqueFacadeObject):
@@ -222,15 +271,13 @@ class FacadeRuntime:
     """Per-run façade state: the live ctx, script globals, and the schedule table."""
 
     def __init__(self, params: dict[str, Any] | None = None) -> None:
-        self.g = _G()
+        self.g = _G(StrategyState())
         self.params = params or {}
         self.universe: str = ""
         self.log = _Log()
         self._ctx: Any = None
         self._context = _Context(self)
-        # (callback, when) — "every_bar" fires each bar; HH:MM fires at/after
-        # that UTC minute once per day.
-        self.scheduled: list[tuple[Callable[[Any], None], str]] = []
+        self._pending_schedules: list[tuple[str, Callable[[Any], None], int, str]] = []
 
     # --- runner glue -----------------------------------------------------
     def bind(self, ctx: Any) -> None:
@@ -243,6 +290,14 @@ class FacadeRuntime:
         self._ctx = ctx
         if not self.universe:
             self.universe = ctx_symbol
+        state = getattr(ctx, "state", None)
+        if state is not None:
+            _G.bind(self.g, state)
+        if self._pending_schedules:
+            pending = self._pending_schedules
+            self._pending_schedules = []
+            for kind, func, day, when in pending:
+                self._register_schedule(kind, func, day, when)
 
     @property
     def ctx(self) -> Any:
@@ -373,19 +428,45 @@ class FacadeRuntime:
         return None
 
     def run_daily(self, func: Callable[[Any], None], time: str = "every_bar") -> None:
-        if not callable(func):
-            raise TypeError("run_daily expects a callable")
-        self.scheduled.append((func, _normalize_daily_time(time)))
+        when = _normalize_schedule_time(time, allow_every_bar=True, api="run_daily")
+        self._schedule("daily", func, 1, when)
 
     def run_weekly(self, func: Callable[[Any], None], weekday: int = 1, time: str = "00:00") -> None:
-        raise NotImplementedError(
-            "run_weekly is not yet supported in the Liang runtime; use run_daily or handle_data"
-        )
+        when = _normalize_schedule_time(time, allow_every_bar=False, api="run_weekly")
+        self._schedule("weekly", func, weekday, when)
 
     def run_monthly(self, func: Callable[[Any], None], monthday: int = 1, time: str = "00:00") -> None:
-        raise NotImplementedError(
-            "run_monthly is not yet supported in the Liang runtime; use run_daily or handle_data"
-        )
+        when = _normalize_schedule_time(time, allow_every_bar=False, api="run_monthly")
+        self._schedule("monthly", func, monthday, when)
+
+    def _schedule(
+        self,
+        kind: str,
+        func: Callable[[Any], None],
+        day: int,
+        when: str,
+    ) -> None:
+        if not callable(func):
+            raise TypeError(f"run_{kind} expects a callable")
+        if self._ctx is None:
+            self._pending_schedules.append((kind, func, day, when))
+            return
+        self._register_schedule(kind, func, day, when)
+
+    def _register_schedule(
+        self,
+        kind: str,
+        func: Callable[[Any], None],
+        day: int,
+        when: str,
+    ) -> None:
+        callback = lambda _ctx, fn=func: fn(self.context)
+        if kind == "daily":
+            self.ctx.scheduler.run_daily(callback, time=when)
+        elif kind == "weekly":
+            self.ctx.scheduler.run_weekly(callback, weekday=day, time=when)
+        else:
+            self.ctx.scheduler.run_monthly(callback, monthday=day, time=when)
 
 
 def _as_symbol_list(security: str | Sequence[str]) -> list[str]:
@@ -401,17 +482,23 @@ def _normalize_symbol(symbol: Any) -> str:
     return normalized
 
 
-def _normalize_daily_time(value: Any) -> str:
+def _normalize_schedule_time(
+    value: Any,
+    *,
+    allow_every_bar: bool,
+    api: str,
+) -> str:
     if not isinstance(value, str):
-        raise ValueError("run_daily time must be 'every_bar' or strict UTC 'HH:MM'")
+        expected = "'every_bar' or strict UTC 'HH:MM'" if allow_every_bar else "strict UTC 'HH:MM'"
+        raise ValueError(f"{api} time must be {expected}")
     normalized = value.strip()
-    if normalized.lower() == "every_bar":
+    if allow_every_bar and normalized.lower() == "every_bar":
         return "every_bar"
-    if _re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", normalized):
-        return normalized
-    raise ValueError(
-        f"invalid run_daily time {value!r}; expected 'every_bar' or UTC 'HH:MM'"
-    )
+    try:
+        parse_utc_time(normalized)
+    except ValueError as exc:
+        raise ValueError(f"invalid {api} time {value!r}; expected UTC 'HH:MM'") from exc
+    return normalized
 
 
 def _stock_stub(name: str) -> Callable[..., Any]:

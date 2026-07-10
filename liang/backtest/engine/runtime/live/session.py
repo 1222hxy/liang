@@ -22,6 +22,7 @@ import time
 from typing import Any, Callable
 
 from ..context import OrdersFacade, RuntimeContext
+from ..dispatcher import RuntimeEventDispatcher
 from .orders import LiveOrderGateway
 from .providers import LiveAccountProvider, LiveDataProvider, LivePositionProvider
 
@@ -77,8 +78,11 @@ class LiveRuntimeSession:
             orders=self._orders_facade, symbol=self.symbol, instrument_type="usdm_futures",
             params=params or {},
         )
+        self._dispatcher = RuntimeEventDispatcher(self._gateway, self._ctx)
         self._last_bar_time: int | None = None
+        self._initialized_strategies: set[int] = set()
         self.safety_events: list[dict[str, Any]] = []
+        self.runtime_events = self._dispatcher.report_events
 
     # --- accessors -----------------------------------------------------------
     @property
@@ -166,6 +170,16 @@ class LiveRuntimeSession:
         prepare = getattr(strategy, "prepare", None)
         if callable(prepare):
             prepare(self._data.bars())
+        strategy_key = id(strategy)
+        if strategy_key not in self._initialized_strategies:
+            initialize = getattr(strategy, "initialize_context", None)
+            if not callable(initialize):
+                initialize = getattr(strategy, "initialize", None)
+            if callable(initialize):
+                initialize(self._ctx)
+            self._initialized_strategies.add(strategy_key)
+        self._dispatcher.dispatch_once()
+        self._ctx.scheduler.advance(self._last_bar_time, self._data.now, self._ctx)
         strategy.on_bar(self._ctx)
 
     async def step(self, strategy: Any) -> int | None:
@@ -176,12 +190,12 @@ class LiveRuntimeSession:
             return None
         if bar_time == self._last_bar_time:
             return bar_time
-        self._last_bar_time = bar_time
         try:
             await asyncio.to_thread(self._dispatch, strategy)
         except BaseException as exc:
             await self._cleanup_after_strategy_failure(exc)
             raise
+        self._last_bar_time = bar_time
         return bar_time
 
     async def run(self, strategy: Any, *, poll_seconds: float = 5.0, max_steps: int | None = None,
@@ -201,12 +215,12 @@ class LiveRuntimeSession:
                 break
             bar_time = await self.sync()
             if bar_time is not None and bar_time != self._last_bar_time:
-                self._last_bar_time = bar_time
                 try:
                     await asyncio.to_thread(self._dispatch, strategy)
                 except BaseException as exc:
                     await self._cleanup_after_strategy_failure(exc)
                     raise
+                self._last_bar_time = bar_time
                 steps += 1
             if should_stop is not None and should_stop():
                 break

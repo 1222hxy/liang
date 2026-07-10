@@ -2,7 +2,7 @@
 
 ## 1. 当前原生生命周期
 
-**状态：有限可用**
+**状态：当前可用（同步 bar 生命周期）**
 
 当前 `run_runtime_backtest()` 接受一个实现以下接口的策略对象：
 
@@ -29,6 +29,9 @@ for each bar:
         expire_open_orders()
         force_close_position()
     else:
+        initialize(ctx) once, when provided
+        dispatch order/fill callbacks
+        dispatch due UTC schedules
         strategy.on_bar(ctx)
 
     mark_to_market()
@@ -141,18 +144,20 @@ def after_trading_end(context):
 | `initialize(context)` | 第一根可决策 bar 上执行一次，不是在 runner 构造阶段 |
 | `before_trading_start(context)` | 每个新的 UTC 日期第一次进入策略时执行 |
 | `run_daily(func, "every_bar")` | 每根可决策 bar 执行 |
-| `run_daily(func, "HH:MM")` | 严格按 UTC 解析；每天第一根事件时间达到或越过目标分钟的可决策 bar 执行一次 |
+| `run_daily(func, "HH:MM")` | 按 `上一 bar 时间 < 触发点 <= 当前 bar 时间` 的 UTC 规则执行；长 bar 跨多日时逐日补齐 |
+| `run_weekly(func, weekday, "HH:MM")` | `weekday=1..7` 对应周一到周日，使用同一跨点规则 |
+| `run_monthly(func, monthday, "HH:MM")` | `monthday=1..31`，不存在的日期不触发 |
 | `handle_data(context, data)` | 每根可决策 bar 执行 |
 | `after_trading_end(context)` | 当前 loader 会读取，但 runner 尚未分发，不应依赖 |
-| `run_weekly` / `run_monthly` | 当前明确抛出 `NotImplementedError` |
 
 当前每根 bar 的脚本调用顺序：
 
 ```text
 bind native ctx
 initialize once
-before_trading_start on new UTC day
+order/fill callbacks
 scheduled callbacks
+before_trading_start on new UTC day
 handle_data
 ```
 
@@ -167,12 +172,20 @@ bar.close
 bar.volume
 ```
 
-`context.g` 是跨 bar 保存的可变对象。它只在当前进程和当前运行中存在，没有
-持久化或恢复保证。
+`context.g` 是原生 `ctx.state` 的兼容代理：
+
+```python
+context.g.counter = 1
+context.g["counter"] += 1
+assert ctx.state["counter"] == 2
+```
+
+写入值必须能通过 `json.dumps`；不可序列化对象会立即抛 `TypeError`。当前仍只
+在内存中保存，尚未实现 checkpoint、schema version 和跨进程恢复。
 
 ## 3. 长期稳定生命周期
 
-**状态：已设计**
+**状态：部分当前可用**
 
 长期原生协议保留简单同步回调，同时把市场、订单、成交和时间事件分开：
 
@@ -205,6 +218,23 @@ class Strategy:
 
 只有 `on_bar()` 等策略订阅的事件回调是必需的；其他回调可选。
 
+当前已可用的子集：
+
+```python
+def initialize(self, ctx):
+    ctx.on("fill", self.on_fill)
+    ctx.on("order_update", self.on_order)
+
+def on_fill(self, ctx, fill):
+    ...
+
+def on_order(self, ctx, order):
+    ...
+```
+
+`initialize(ctx)` 在 bar、L1 和 demo/live runtime 中每次策略运行调用一次。
+`before_session/on_timer/after_session/shutdown` 仍属于后续范围。
+
 ### 为什么保留 `on_bar(ctx)` 单参数
 
 当前原生策略已经使用 `on_bar(ctx)`。长期设计不强制改成
@@ -221,7 +251,7 @@ ctx.event          # 规划中
 
 ## 4. 回调顺序设计
 
-单个市场事件的稳定顺序建议如下：
+当前 bar 决策点使用以下稳定顺序：
 
 ```text
 1. ingest market/system event
@@ -229,8 +259,8 @@ ctx.event          # 规划中
 3. match or reconcile existing orders
 4. apply fills to ledger
 5. publish order/fill/account/position events
-6. invoke on_order/on_fill callbacks
-7. invoke scheduled callbacks due at this time
+6. invoke registered `order_update` / `fill` callbacks
+7. invoke due `run_daily/weekly/monthly` callbacks
 8. invoke on_bar/on_tick
 9. run post-decision risk checks
 10. append audit events and checkpoint when needed
@@ -242,6 +272,8 @@ ctx.event          # 规划中
 - `on_fill()` 被调用时，对应账户和仓位快照必须已更新。
 - 同一时间戳事件使用稳定的二级排序键，保证回放确定性。
 - 回调内新提交的订单不能倒流到早于当前可见时间的市场事件中成交。
+- 回调内下单或撤单产生的新事件留到下一轮 dispatcher，不递归派发。
+- L1 当前只在 `BarClose` 前派发一次，不做 bar 内 tick 级多次派发。
 
 ## 5. 会话在 24/7 市场中的含义
 
@@ -274,8 +306,7 @@ ctx.environment.session_boundary
 |---|---|
 | `initialize` 抛异常 | 启动失败，不进入交易循环 |
 | 数据回调抛异常 | 记录策略错误，按运行配置停止或隔离 |
-| `on_order` 抛异常 | 不回滚已经发生的订单事件 |
-| `on_fill` 抛异常 | 不回滚成交和账务，停止策略并进入安全处置 |
+| 已注册的 `order_update` / `fill` 回调抛异常 | 记录 `CALLBACK_ERROR`，不回滚事实，继续当前运行 |
 | `after_session` 抛异常 | 记录错误，不丢失此前事件 |
 | `shutdown` 超时 | 强制结束策略任务，运行时负责订单安全策略 |
 
@@ -299,7 +330,7 @@ reduce_positions_then_stop
 | `before_trading_start(context)` | `Strategy.before_session(ctx)` |
 | `handle_data(context, data)` | `Strategy.on_bar(ctx)` |
 | `after_trading_end(context)` | `Strategy.after_session(ctx)` |
-| `run_daily` | `ctx.scheduler.daily(...)` |
+| `run_daily/weekly/monthly` | `ctx.scheduler.run_daily/run_weekly/run_monthly(...)` |
 | `context.g` | `ctx.state` |
 | `context.portfolio` | `ctx.portfolio` |
 | `log` | `ctx.log` |

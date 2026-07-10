@@ -9,11 +9,46 @@ onto every gateway call so a strategy never has to pass ``now`` itself.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, fields
-from typing import Any
+import json
+from collections.abc import Iterator, MutableMapping
+from dataclasses import dataclass, field, fields
+from typing import Any, Callable
 
 from .contracts import AccountRead, DataRead, OrderGatewayLike, PositionRead
+from .scheduler import RuntimeScheduler
 from .types import FillView, OrderEstimate, OrderIntent, OrderTicket, OrderView
+
+
+class StrategyState(MutableMapping[str, Any]):
+    """JSON-safe per-strategy state, currently held in memory for one run."""
+
+    def __init__(self, initial: dict[str, Any] | None = None) -> None:
+        self._values: dict[str, Any] = {}
+        if initial:
+            self.update(initial)
+
+    def __getitem__(self, key: str) -> Any:
+        return self._values[key]
+
+    def __setitem__(self, key: str, value: Any) -> None:
+        if not isinstance(key, str):
+            raise TypeError("ctx.state keys must be strings for JSON persistence")
+        try:
+            json.dumps(value)
+        except (TypeError, ValueError) as exc:
+            raise TypeError(
+                f"ctx.state[{key!r}] must be JSON serializable: {exc}"
+            ) from exc
+        self._values[key] = value
+
+    def __delitem__(self, key: str) -> None:
+        del self._values[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._values)
+
+    def __len__(self) -> int:
+        return len(self._values)
 
 
 class OrdersFacade:
@@ -76,6 +111,13 @@ class RuntimeContext:
     symbol: str
     instrument_type: str
     params: dict[str, Any]
+    state: StrategyState = field(default_factory=StrategyState)
+    scheduler: RuntimeScheduler = field(default_factory=RuntimeScheduler)
+    _callbacks: dict[str, list[Callable[[Any, Any], None]]] = field(
+        default_factory=lambda: {"fill": [], "order_update": []},
+        init=False,
+        repr=False,
+    )
 
     @property
     def now(self) -> int:
@@ -84,6 +126,22 @@ class RuntimeContext:
     @property
     def index(self) -> int:
         return self.data.index
+
+    def on(self, event: str, callback: Callable[[Any, Any], None]) -> None:
+        """Append a synchronous ``fill`` or ``order_update`` callback."""
+        name = str(event).strip().lower()
+        if name not in self._callbacks:
+            raise ValueError("ctx.on event must be 'fill' or 'order_update'")
+        if not callable(callback):
+            raise TypeError("ctx.on callback must be callable")
+        self._callbacks[name].append(callback)
+
+    def callbacks(self, event: str) -> tuple[Callable[[Any, Any], None], ...]:
+        return tuple(self._callbacks.get(event, ()))
+
+    @property
+    def has_callbacks(self) -> bool:
+        return any(self._callbacks.values())
 
 
 # camelCase keys (as in the report examples) mapped to OrderIntent fields.
