@@ -15,115 +15,169 @@ stock-market helpers (fundamentals, index/industry membership) raise
 from __future__ import annotations
 
 import datetime as _dt
+import re as _re
 from typing import Any, Callable, Sequence
 
-from ..types import OrderIntent
+from ..types import OrderIntent, OrderStatus
 
 
-class _G:
+_raw_get = object.__getattribute__
+_raw_set = object.__setattr__
+
+
+class _OpaqueFacadeObject:
+    """Hide implementation references from ordinary strategy attribute access."""
+
+    __slots__ = ()
+
+    def __getattribute__(self, name: str) -> Any:
+        if name.startswith("_"):
+            raise AttributeError("private façade state is not exposed to strategies")
+        return _raw_get(self, name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name.startswith("_"):
+            raise AttributeError("private façade state is not writable by strategies")
+        _raw_set(self, name, value)
+
+
+class _FacadeCallable(_OpaqueFacadeObject):
+    """Callable proxy that does not expose a runtime bound method via ``__self__``."""
+
+    __slots__ = ("_callback",)
+
+    def __init__(self, callback: Callable[..., Any]) -> None:
+        _raw_set(self, "_callback", callback)
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        callback = _raw_get(self, "_callback")
+        return callback(*args, **kwargs)
+
+
+class _G(_OpaqueFacadeObject):
     """Mutable cross-bar state bag (``context.g`` / global ``g``)."""
 
 
-class _Log:
+class _Log(_OpaqueFacadeObject):
     """Minimal ``log.info/warn/error`` sink; messages are collected, not printed."""
 
-    def __init__(self) -> None:
-        self.records: list[tuple[str, str]] = []
+    __slots__ = ("_records",)
 
-    def _emit(self, level: str, args: tuple[Any, ...]) -> None:
-        self.records.append((level, " ".join(str(a) for a in args)))
+    def __init__(self) -> None:
+        _raw_set(self, "_records", [])
+
+    @property
+    def records(self) -> list[tuple[str, str]]:
+        return list(_raw_get(self, "_records"))
 
     def info(self, *args: Any) -> None:
-        self._emit("info", args)
+        _log_emit(self, "info", args)
 
     def warn(self, *args: Any) -> None:
-        self._emit("warn", args)
+        _log_emit(self, "warn", args)
 
     def warning(self, *args: Any) -> None:
-        self._emit("warn", args)
+        _log_emit(self, "warn", args)
 
     def error(self, *args: Any) -> None:
-        self._emit("error", args)
+        _log_emit(self, "error", args)
 
     def debug(self, *args: Any) -> None:
-        self._emit("debug", args)
+        _log_emit(self, "debug", args)
 
 
-class _BarData:
+def _log_emit(log: _Log, level: str, args: tuple[Any, ...]) -> None:
+    _raw_get(log, "_records").append((level, " ".join(str(a) for a in args)))
+
+
+class _BarData(_OpaqueFacadeObject):
     """What ``handle_data(context, data)`` sees for the current bar per symbol."""
 
+    __slots__ = ("_bar",)
+
     def __init__(self, bar: dict[str, Any]) -> None:
-        self._b = bar
+        _raw_set(self, "_bar", dict(bar))
 
     def __getitem__(self, key: str) -> float:
-        return float(self._b[key])
+        return float(_raw_get(self, "_bar")[key])
 
     @property
     def close(self) -> float:
-        return float(self._b["close"])
+        return float(_raw_get(self, "_bar")["close"])
 
     @property
     def open(self) -> float:  # noqa: A003 - market field name
-        return float(self._b["open"])
+        return float(_raw_get(self, "_bar")["open"])
 
     @property
     def high(self) -> float:
-        return float(self._b["high"])
+        return float(_raw_get(self, "_bar")["high"])
 
     @property
     def low(self) -> float:
-        return float(self._b["low"])
+        return float(_raw_get(self, "_bar")["low"])
 
     @property
     def volume(self) -> float:
-        return float(self._b.get("volume", 0.0))
+        return float(_raw_get(self, "_bar").get("volume", 0.0))
 
 
-class _PositionObj:
+class _PositionObj(_OpaqueFacadeObject):
     """Position view (``total_amount`` is **signed** for futures long/short)."""
 
+    __slots__ = ("_total_amount", "_avg_cost", "_price", "_value", "_side")
+
     def __init__(self, view: Any) -> None:
-        self._v = view
+        _raw_set(self, "_total_amount", float(view.qty))
+        _raw_set(self, "_avg_cost", float(view.entry_price))
+        _raw_set(self, "_price", float(view.mark_price or 0.0))
+        _raw_set(self, "_value", float(view.notional))
+        _raw_set(self, "_side", str(view.position_side))
 
     @property
     def total_amount(self) -> float:
-        return self._v.qty
+        return _raw_get(self, "_total_amount")
 
     @property
     def avg_cost(self) -> float:
-        return self._v.entry_price
+        return _raw_get(self, "_avg_cost")
 
     @property
     def price(self) -> float:
-        return self._v.mark_price
+        return _raw_get(self, "_price")
 
     @property
     def value(self) -> float:
-        return self._v.notional
+        return _raw_get(self, "_value")
 
     @property
     def side(self) -> str:
-        return self._v.position_side
+        return _raw_get(self, "_side")
 
 
-class _Portfolio:
+class _Portfolio(_OpaqueFacadeObject):
     """``context.portfolio`` — equity, cash and the single open position."""
 
+    __slots__ = ("_total_value", "_available_cash", "_positions")
+
     def __init__(self, ctx: Any) -> None:
-        self._ctx = ctx
+        _raw_set(self, "_total_value", float(ctx.account.equity))
+        _raw_set(self, "_available_cash", float(ctx.account.available_balance))
+        view = ctx.positions.get()
+        positions = {view.symbol: _PositionObj(view)} if view is not None else {}
+        _raw_set(self, "_positions", positions)
 
     @property
     def total_value(self) -> float:
-        return self._ctx.account.equity
+        return _raw_get(self, "_total_value")
 
     @property
     def available_cash(self) -> float:
-        return self._ctx.account.available_balance
+        return _raw_get(self, "_available_cash")
 
     @property
     def positions(self) -> dict[str, _PositionObj]:
-        view = self._ctx.positions.get()
-        return {view.symbol: _PositionObj(view)} if view is not None else {}
+        return dict(_raw_get(self, "_positions"))
 
     @property
     def long_positions(self) -> dict[str, _PositionObj]:
@@ -134,28 +188,34 @@ class _Portfolio:
         return {k: p for k, p in self.positions.items() if p.total_amount < 0}
 
 
-class _Context:
+class _Context(_OpaqueFacadeObject):
     """``context`` handed to ``initialize`` / ``handle_data`` / scheduled funcs."""
 
+    __slots__ = ("_runtime", "g")
+
     def __init__(self, runtime: "FacadeRuntime") -> None:
-        self._rt = runtime
-        self.g = runtime.g
+        _raw_set(self, "_runtime", runtime)
+        _raw_set(self, "g", runtime.g)
 
     @property
     def portfolio(self) -> _Portfolio:
-        return _Portfolio(self._rt.ctx)
+        runtime = _raw_get(self, "_runtime")
+        return _Portfolio(runtime.ctx)
 
     @property
     def current_dt(self) -> _dt.datetime:
-        return _dt.datetime.fromtimestamp(self._rt.ctx.now, _dt.timezone.utc)
+        runtime = _raw_get(self, "_runtime")
+        return _dt.datetime.fromtimestamp(runtime.ctx.now, _dt.timezone.utc)
 
     @property
     def previous_date(self) -> _dt.date:
-        return _dt.datetime.fromtimestamp(self._rt.ctx.now, _dt.timezone.utc).date()
+        runtime = _raw_get(self, "_runtime")
+        return _dt.datetime.fromtimestamp(runtime.ctx.now, _dt.timezone.utc).date()
 
     @property
     def universe(self) -> list[str]:
-        return [self._rt.universe] if self._rt.universe else []
+        runtime = _raw_get(self, "_runtime")
+        return [runtime.universe] if runtime.universe else []
 
 
 class FacadeRuntime:
@@ -173,9 +233,15 @@ class FacadeRuntime:
 
     # --- runner glue -----------------------------------------------------
     def bind(self, ctx: Any) -> None:
+        ctx_symbol = _normalize_symbol(ctx.symbol)
+        if self.universe and self.universe != ctx_symbol:
+            raise ValueError(
+                f"strategy universe {self.universe!r} does not match "
+                f"runtime symbol {ctx_symbol!r}"
+            )
         self._ctx = ctx
         if not self.universe:
-            self.universe = ctx.symbol
+            self.universe = ctx_symbol
 
     @property
     def ctx(self) -> Any:
@@ -196,23 +262,41 @@ class FacadeRuntime:
         return float(p) if p else 0.0
 
     def _cur_qty(self, security: str) -> float:
-        view = self.ctx.positions.get(security)
-        return float(view.qty) if view is not None else 0.0
+        symbol = self._check_symbol(security)
+        view = self.ctx.positions.get(symbol)
+        quantity = float(view.qty) if view is not None else 0.0
+        for order in self.ctx.orders.open_orders(symbol):
+            remaining = max(float(order.orig_qty) - float(order.executed_qty), 0.0)
+            if str(order.side).upper() == "BUY":
+                quantity += remaining
+            elif str(order.side).upper() == "SELL":
+                quantity -= remaining
+        return quantity
 
-    def _check_symbol(self, security: str) -> None:
-        if security != self.universe:
+    def _check_symbol(self, security: str) -> str:
+        symbol = _normalize_symbol(security)
+        if symbol != self.universe:
             raise ValueError(
-                f"security {security!r} is not the runtime symbol {self.universe!r} "
+                f"security {symbol!r} is not the runtime symbol {self.universe!r} "
                 f"(single-symbol crypto runtime)"
             )
+        return symbol
 
     def _place_delta(self, security: str, delta: float) -> Any:
-        self._check_symbol(security)
+        symbol = self._check_symbol(security)
         if abs(delta) <= 1e-15:
             return None
         side = "BUY" if delta > 0 else "SELL"
-        return self.ctx.orders.place(OrderIntent(
-            symbol=security, side=side, type="MARKET", quantity=abs(delta), tags=["script"]))
+        ticket = self.ctx.orders.place(OrderIntent(
+            symbol=symbol, side=side, type="MARKET", quantity=abs(delta), tags=["script"]))
+        if not ticket.accepted or ticket.status is OrderStatus.REJECTED:
+            message = (
+                f"order rejected for {symbol}: "
+                f"{ticket.reject_reason or ticket.status.value}"
+            )
+            self.log.error(message)
+            raise RuntimeError(message)
+        return ticket
 
     # --- order façade (all reduce to a signed delta) ---------------------
     def order(self, security: str, amount: float) -> Any:
@@ -267,12 +351,19 @@ class FacadeRuntime:
 
     # --- universe / scheduling ------------------------------------------
     def set_universe(self, security: str | Sequence[str]) -> None:
-        syms = _as_symbol_list(security)
+        syms = [_normalize_symbol(symbol) for symbol in _as_symbol_list(security)]
         if len(syms) > 1:
             raise ValueError(
                 f"Liang runtime is single-symbol; set_universe got {len(syms)} symbols: {syms}"
             )
         if syms:
+            if self._ctx is not None:
+                ctx_symbol = _normalize_symbol(self._ctx.symbol)
+                if syms[0] != ctx_symbol:
+                    raise ValueError(
+                        f"strategy universe {syms[0]!r} does not match "
+                        f"runtime symbol {ctx_symbol!r}"
+                    )
             self.universe = syms[0]
 
     def set_benchmark(self, security: str) -> None:
@@ -281,7 +372,9 @@ class FacadeRuntime:
         return None
 
     def run_daily(self, func: Callable[[Any], None], time: str = "every_bar") -> None:
-        self.scheduled.append((func, time or "every_bar"))
+        if not callable(func):
+            raise TypeError("run_daily expects a callable")
+        self.scheduled.append((func, _normalize_daily_time(time)))
 
     def run_weekly(self, func: Callable[[Any], None], weekday: int = 1, time: str = "00:00") -> None:
         raise NotImplementedError(
@@ -298,6 +391,26 @@ def _as_symbol_list(security: str | Sequence[str]) -> list[str]:
     if isinstance(security, str):
         return [security]
     return [str(s) for s in security]
+
+
+def _normalize_symbol(symbol: Any) -> str:
+    normalized = str(symbol).strip().upper()
+    if not normalized:
+        raise ValueError("security symbol cannot be empty")
+    return normalized
+
+
+def _normalize_daily_time(value: Any) -> str:
+    if not isinstance(value, str):
+        raise ValueError("run_daily time must be 'every_bar' or strict UTC 'HH:MM'")
+    normalized = value.strip()
+    if normalized.lower() == "every_bar":
+        return "every_bar"
+    if _re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", normalized):
+        return normalized
+    raise ValueError(
+        f"invalid run_daily time {value!r}; expected 'every_bar' or UTC 'HH:MM'"
+    )
 
 
 def _stock_stub(name: str) -> Callable[..., Any]:
@@ -323,23 +436,23 @@ def build_namespace(runtime: FacadeRuntime) -> dict[str, Any]:
         "g": runtime.g,
         "log": runtime.log,
         # order façade
-        "order": runtime.order,
-        "order_value": runtime.order_value,
-        "order_target": runtime.order_target,
-        "order_target_value": runtime.order_target_value,
-        "order_percent": runtime.order_percent,
-        "order_target_percent": runtime.order_target_percent,
+        "order": _FacadeCallable(runtime.order),
+        "order_value": _FacadeCallable(runtime.order_value),
+        "order_target": _FacadeCallable(runtime.order_target),
+        "order_target_value": _FacadeCallable(runtime.order_target_value),
+        "order_percent": _FacadeCallable(runtime.order_percent),
+        "order_target_percent": _FacadeCallable(runtime.order_target_percent),
         # data façade
-        "history": runtime.history,
-        "attribute_history": runtime.attribute_history,
-        "get_current_data": runtime.get_current_data,
+        "history": _FacadeCallable(runtime.history),
+        "attribute_history": _FacadeCallable(runtime.attribute_history),
+        "get_current_data": _FacadeCallable(runtime.get_current_data),
         # universe / scheduling
-        "set_universe": runtime.set_universe,
-        "set_benchmark": runtime.set_benchmark,
-        "run_daily": runtime.run_daily,
-        "run_weekly": runtime.run_weekly,
-        "run_monthly": runtime.run_monthly,
+        "set_universe": _FacadeCallable(runtime.set_universe),
+        "set_benchmark": _FacadeCallable(runtime.set_benchmark),
+        "run_daily": _FacadeCallable(runtime.run_daily),
+        "run_weekly": _FacadeCallable(runtime.run_weekly),
+        "run_monthly": _FacadeCallable(runtime.run_monthly),
     }
     for name in _STOCK_STUBS:
-        ns[name] = _stock_stub(name)
+        ns[name] = _FacadeCallable(_stock_stub(name))
     return ns

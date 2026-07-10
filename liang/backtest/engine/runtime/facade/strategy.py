@@ -21,6 +21,7 @@ class ScriptStrategy(RuntimeStrategy):
     """A user strategy ``.py`` file, driven through the imperative ctx.orders runtime."""
 
     market = "futures"
+    is_script_facade = True
 
     def __init__(self, *, runtime: FacadeRuntime, initialize: Callable[[Any], None],
                  handle_data: Callable[[Any, Any], None],
@@ -38,6 +39,7 @@ class ScriptStrategy(RuntimeStrategy):
         self.name = f"Script strategy ({base})"
         self._initialized = False
         self._last_day: _dt.date | None = None
+        self._schedule_last_run: dict[int, _dt.date] = {}
 
     def prepare(self, bars: list[dict[str, Any]]) -> None:
         # No context yet; initialize() runs on the first on_bar instead.
@@ -50,16 +52,27 @@ class ScriptStrategy(RuntimeStrategy):
             self._initialize(rt.context)
             self._initialized = True
 
-        day = _dt.datetime.fromtimestamp(ctx.now, _dt.timezone.utc).date()
+        current = _dt.datetime.fromtimestamp(ctx.now, _dt.timezone.utc)
+        day = current.date()
         new_day = day != self._last_day
         if new_day:
             self._last_day = day
             if self._before is not None:
                 self._before(rt.context)
 
-        for func, when in rt.scheduled:
-            if when == "every_bar" or new_day:
+        current_minute = current.hour * 60 + current.minute
+        for index, (func, when) in enumerate(rt.scheduled):
+            if when == "every_bar":
                 func(rt.context)
+                continue
+            hour, minute = (int(part) for part in when.split(":"))
+            scheduled_minute = hour * 60 + minute
+            if (
+                self._schedule_last_run.get(index) != day
+                and current_minute >= scheduled_minute
+            ):
+                func(rt.context)
+                self._schedule_last_run[index] = day
 
         self._handle_data(rt.context, rt.current_data())
 

@@ -29,11 +29,11 @@ _ALLOWED_IMPORTS = frozenset({
 _SAFE_BUILTINS = (
     "abs", "all", "any", "bool", "bytes", "callable", "chr", "classmethod",
     "complex", "dict", "divmod", "enumerate", "filter", "float", "format",
-    "frozenset", "getattr", "hasattr", "hash", "hex", "int", "isinstance",
-    "issubclass", "iter", "len", "list", "map", "max", "min", "next", "object",
+    "frozenset", "hash", "hex", "int", "isinstance",
+    "issubclass", "iter", "len", "list", "map", "max", "min", "next",
     "oct", "ord", "pow", "print", "property", "range", "repr", "reversed",
-    "round", "set", "setattr", "slice", "sorted", "staticmethod", "str", "sum",
-    "super", "tuple", "type", "zip",
+    "round", "set", "slice", "sorted", "staticmethod", "str", "sum",
+    "super", "tuple", "zip",
     # exceptions a strategy might legitimately raise/catch
     "Exception", "ValueError", "TypeError", "KeyError", "IndexError",
     "RuntimeError", "ZeroDivisionError", "ArithmeticError", "StopIteration",

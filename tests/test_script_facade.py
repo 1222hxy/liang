@@ -14,6 +14,9 @@ Two layers:
 
 from __future__ import annotations
 
+import datetime as dt
+from types import SimpleNamespace
+
 import pytest
 
 from liang.backtest.engine.broker import Broker, CostModel, ExchangeRules, Fill
@@ -22,7 +25,11 @@ from liang.backtest.engine.futures.position import FuturesAccount
 from liang.backtest.engine.runtime import run_runtime_backtest
 from liang.backtest.engine.runtime.orders import BacktestOrderGateway
 from liang.backtest.engine.runtime.facade import FacadeRuntime, load_script_strategy
-from liang.backtest.engine.runtime.types import OrderIntent
+from liang.backtest.engine.runtime.types import (
+    OrderIntent,
+    OrderStatus,
+    OrderTicket,
+)
 
 
 def _bars(closes, *, start=1_700_000_000, step=3600, spread=0.5, volume=1_000_000.0):
@@ -199,6 +206,122 @@ def test_script_single_symbol_and_stock_apis_guarded():
     ns = build_namespace(rt)
     with pytest.raises(NotImplementedError):
         ns["get_fundamentals"]("q")
+
+
+def test_facade_callables_and_context_hide_runtime_references():
+    from liang.backtest.engine.runtime.facade.api import build_namespace
+
+    rt = FacadeRuntime()
+    namespace = build_namespace(rt)
+    assert callable(namespace["order"])
+    with pytest.raises(AttributeError):
+        _ = namespace["order"].__self__
+    with pytest.raises(AttributeError):
+        _ = namespace["order"].__class__
+    with pytest.raises(AttributeError):
+        _ = rt.context._runtime
+    with pytest.raises(AttributeError):
+        _ = rt.context.__dict__
+
+
+def test_facade_universe_must_match_bound_runtime_symbol():
+    rt = FacadeRuntime()
+    rt.set_universe("ethusdt")
+    with pytest.raises(ValueError, match="does not match"):
+        rt.bind(SimpleNamespace(symbol="BTCUSDT"))
+
+    bound = FacadeRuntime()
+    bound.bind(SimpleNamespace(symbol="btcusdt"))
+    assert bound.universe == "BTCUSDT"
+    with pytest.raises(ValueError, match="does not match"):
+        bound.set_universe("ETHUSDT")
+
+
+def test_order_target_counts_active_remaining_quantity():
+    source = """
+def initialize(context):
+    set_universe("BTCUSDT")
+
+def handle_data(context, data):
+    order_target("BTCUSDT", 1)
+    order_target("BTCUSDT", 1)
+"""
+    strategy = load_script_strategy(source=source, filename="pending-target.py")
+    runtime = run_runtime_backtest(
+        _bars([100.0, 100.0, 100.0, 100.0]),
+        strategy,
+        _cfg(),
+        symbol="BTCUSDT",
+    )
+    submitted = [
+        event
+        for event in runtime.order_events
+        if event["eventType"] == "SUBMITTED"
+    ]
+    assert len(submitted) == 1
+
+
+def test_facade_rejected_order_logs_and_raises():
+    class RejectedOrders:
+        def place(self, intent):
+            return OrderTicket(
+                engine_order_id="eng-1",
+                client_order_id="cid-1",
+                symbol=intent.symbol,
+                side=intent.side,
+                type=intent.type,
+                status=OrderStatus.REJECTED,
+                accepted=False,
+                reject_reason="risk-limit",
+            )
+
+    runtime = FacadeRuntime()
+    runtime.bind(SimpleNamespace(symbol="BTCUSDT", orders=RejectedOrders()))
+    with pytest.raises(RuntimeError, match="order rejected"):
+        runtime.order("BTCUSDT", 1)
+    assert runtime.log.records == [
+        ("error", "order rejected for BTCUSDT: risk-limit"),
+    ]
+
+
+def test_run_daily_honors_utc_time_once_per_day():
+    source = """
+def scheduled(context):
+    g.calls.append(context.current_dt.isoformat())
+
+def initialize(context):
+    g.calls = []
+    run_daily(scheduled, time="09:30")
+
+def handle_data(context, data):
+    pass
+"""
+    timestamps = [
+        dt.datetime(2024, 1, 1, 9, 0, tzinfo=dt.timezone.utc),
+        dt.datetime(2024, 1, 1, 9, 29, tzinfo=dt.timezone.utc),
+        dt.datetime(2024, 1, 1, 9, 30, tzinfo=dt.timezone.utc),
+        dt.datetime(2024, 1, 1, 10, 0, tzinfo=dt.timezone.utc),
+        dt.datetime(2024, 1, 2, 9, 31, tzinfo=dt.timezone.utc),
+        dt.datetime(2024, 1, 2, 10, 0, tzinfo=dt.timezone.utc),
+    ]
+    bars = _bars([100.0] * len(timestamps))
+    for bar, timestamp in zip(bars, timestamps):
+        bar["time"] = int(timestamp.timestamp())
+
+    strategy = load_script_strategy(source=source, filename="scheduled.py")
+    run_runtime_backtest(bars, strategy, _cfg(), symbol="BTCUSDT")
+
+    assert strategy.runtime.g.calls == [
+        "2024-01-01T09:30:00+00:00",
+        "2024-01-02T09:31:00+00:00",
+    ]
+
+
+@pytest.mark.parametrize("value", ["", "9:30", "24:00", "12:60", "noon", None])
+def test_run_daily_rejects_invalid_or_ignored_times(value):
+    rt = FacadeRuntime()
+    with pytest.raises(ValueError, match="run_daily time|invalid run_daily"):
+        rt.run_daily(lambda context: None, value)
 
 
 def test_script_forbids_importing_binance_sdk():
