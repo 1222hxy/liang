@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import calendar
 import datetime as dt
 from dataclasses import dataclass
 from typing import Any, Callable, Literal
@@ -135,7 +136,8 @@ def _date_matches(entry: _ScheduleEntry, date: dt.date) -> bool:
     if entry.kind == "weekly":
         return date.isoweekday() == entry.day
     if entry.kind == "monthly":
-        return date.day == entry.day
+        last_day = calendar.monthrange(date.year, date.month)[1]
+        return date.day == min(entry.day, last_day)
     return False
 
 

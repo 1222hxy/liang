@@ -176,7 +176,7 @@ def test_gateway_normalizes_lowercase_intent_before_risk_and_execution():
         quantity=1.0,
         working_type="last_price",
         position_side="both",
-        margin_mode="ISOLATED",
+        margin_mode="CROSS",
     )
 
     ticket = gw.place(raw, now=b0["time"])
@@ -189,11 +189,24 @@ def test_gateway_normalizes_lowercase_intent_before_risk_and_execution():
         "BTCUSDT", "BUY", "MARKET", "BOTH",
     )
     assert raw.side == "buy"  # boundary normalization does not mutate strategy state
-
     gw.match(b1, broker, 1)
 
     assert acc.position is not None
     assert acc.position.side == "LONG"
+
+
+def test_gateway_rejects_order_margin_mode_that_differs_from_account():
+    _account, gateway, _broker = _gateway()
+    ticket = gateway.place(OrderIntent(
+        symbol="BTCUSDT",
+        side="BUY",
+        type="MARKET",
+        quantity=1.0,
+        margin_mode="isolated",
+    ), now=0)
+
+    assert ticket.accepted is False
+    assert ticket.reject_reason == "margin-mode-mismatch"
 
 
 def test_limit_order_works_then_fills_when_crossed():

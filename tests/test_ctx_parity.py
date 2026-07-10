@@ -520,7 +520,6 @@ def test_gtx_is_a_shared_post_only_spelling_and_is_accepted_everywhere(
         price=99.0,
         time_in_force="gtx",
         position_side="both",
-        margin_mode="ISOLATED",
     )
     canonical = normalize_order_intent(raw)
     assert canonical.time_in_force == "GTX"

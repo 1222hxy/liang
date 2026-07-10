@@ -31,7 +31,7 @@ class FuturesEngineConfig:
     rules: ExchangeRules = field(default_factory=ExchangeRules)
     cost: CostModel = field(default_factory=CostModel)
     leverage: float = 1.0
-    margin_mode: str = "isolated"
+    margin_mode: str = "cross"
     max_position_fraction: float = 1.0
     max_total_exposure: float = 1.0
     max_hold_bars: int | None = None
@@ -130,7 +130,7 @@ def finalize_futures_result(
         "fundingIntervalHours": config.funding_metadata.get("settlementIntervalHours"),
         "liquidationCount": account.liquidation_count,
         "totalLiquidationFees": round(account.total_liquidation_fees, 8),
-        "liquidationModelled": bool(account.maintenance_brackets),
+        "liquidationModelled": bool(config.maintenance_brackets),
         "bracketSource": config.bracket_metadata.get("source", "engine-default"),
         "markPriceSource": config.mark_price_metadata.get("source", "ordinary-ohlc-fallback"),
         "markPriceFallback": mark_fallback,

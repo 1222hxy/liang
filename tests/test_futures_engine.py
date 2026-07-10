@@ -8,6 +8,7 @@ the additive futures report fields. Funding/liquidation are out of scope here.
 from __future__ import annotations
 
 from copy import deepcopy
+import json
 import math
 
 from liang.backtest.engine.broker import CostModel, ExchangeRules, Fill
@@ -273,13 +274,14 @@ def test_futures_report_has_additive_fields():
                                    source_mode="mock")
     assert report["strategy"]["market"] == "futures"
     assert report["strategy"]["leverage"] == 3.0
-    assert report["strategy"]["marginMode"] == "isolated"
+    assert report["strategy"]["marginMode"] == "cross"
     assert "longTrades" in report["summary"] and "shortTrades" in report["summary"]
     assert "leverage" in report["series"]
     assert report["configSnapshot"]["dataset"]["marketType"] == "futures"
     assert report["meta"]["engine"] == "futures-bar-engine"
     directions = {t["direction"] for t in report["trades"]}
     assert directions <= {"LONG", "SHORT"}
+    json.dumps(report, allow_nan=False)
 
 
 def test_spot_report_untouched_by_futures_fields():

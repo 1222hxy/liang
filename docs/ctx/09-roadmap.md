@@ -320,7 +320,7 @@ ctx.positions
 ## 13. 阶段 K：合约账务完整性
 
 **当前进度：funding、bracket、mark-price、maintenance margin 和 bar 级
-liquidation 已完成；完整 isolated/cross、ADL/force-order 仍待实现。**
+liquidation 已完成，bar 引擎当前明确为 cross；完整 isolated、ADL/force-order 仍待实现。**
 
 交付：
 

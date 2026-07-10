@@ -75,3 +75,13 @@ def test_weekly_and_monthly_schedules_use_utc_calendar():
     scheduler.advance(_ts(2023, 12, 31), _ts(2024, 1, 2), object())
 
     assert calls == ["weekly", "monthly"]
+
+
+def test_monthly_day_31_clamps_to_the_last_day_of_short_months():
+    scheduler = RuntimeScheduler()
+    calls: list[str] = []
+    scheduler.run_monthly(lambda _ctx: calls.append("monthly"), monthday=31)
+
+    scheduler.advance(_ts(2024, 2, 27), _ts(2024, 3, 1), object())
+
+    assert calls == ["monthly"]

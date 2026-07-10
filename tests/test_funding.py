@@ -344,7 +344,7 @@ def test_missing_funding_mark_price_stays_missing_and_uses_settlement_fallback(t
 
 
 def test_disjoint_funding_requests_do_not_claim_the_gap(tmp_path):
-    step = 8 * 60 * 60 * 1000
+    step = 4 * 60 * 60 * 1000
     january = 1_700_000_000_000
     june = january + 150 * 24 * 60 * 60 * 1000
     gateway = _FakeFundingGateway([
@@ -392,6 +392,23 @@ def test_empty_funding_tail_does_not_advance_cache_coverage(tmp_path):
 
     cached = json.loads((tmp_path / "BTCUSDT.json").read_text(encoding="utf-8"))
     assert cached["metadata"]["coverageRanges"] == [[start, start]]
+
+
+def test_funding_cache_rejects_missing_settlement_inside_returned_range(tmp_path):
+    start = 1_700_000_000_000
+    step = 4 * 60 * 60 * 1000
+    gateway = _FakeFundingGateway([
+        {"fundingTime": start, "fundingRate": "0.0001", "markPrice": "100"},
+        {"fundingTime": start + 2 * step, "fundingRate": "0.0001", "markPrice": "100"},
+    ])
+
+    with pytest.raises(FundingDataUnavailableError, match="settlement gap"):
+        fetch_funding_rates(
+            "BTCUSDT", start, start + 2 * step,
+            output_dir=tmp_path, gateway=gateway,
+        )
+
+    assert not (tmp_path / "BTCUSDT.json").exists()
 
 
 def test_enabled_funding_without_data_is_rejected():

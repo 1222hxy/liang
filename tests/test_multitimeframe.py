@@ -73,3 +73,27 @@ def test_single_timeframe_path_remains_visible_through_current_bar():
     provider = _provider(4)
     assert provider.bars(limit=2) == _bars()[3:5]
     assert provider.bars(timeframe="5m", limit=2) == _bars()[3:5]
+
+
+def test_multitimeframe_caches_do_not_grow_once_per_bar():
+    provider = _provider(0, count=120)
+    for index in range(120):
+        provider._advance(index, float(index + 1), 0.0)
+        provider.bars(timeframe="1h")
+        provider.indicator("sma", timeframe="1h", period=2)
+
+    assert len(getattr(provider, "_resample_cache", {})) <= 1
+    timeframe_keys = [
+        key for key in provider._indicator_cache if key[0] == "timeframe"
+    ]
+    assert len(timeframe_keys) == 1
+
+
+def test_facade_history_rejects_non_positive_count():
+    runtime = FacadeRuntime()
+    runtime.bind(SimpleNamespace(symbol="BTCUSDT", data=_provider(23)))
+
+    with pytest.raises(ValueError, match="count must be positive"):
+        runtime.history("BTCUSDT", 0)
+    with pytest.raises(ValueError, match="count must be positive"):
+        runtime.attribute_history("BTCUSDT", -1)

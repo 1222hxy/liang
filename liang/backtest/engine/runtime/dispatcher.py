@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+import traceback
 from typing import Any
 
 from .types import FillView, OrderEvent, OrderView, snapshot_order_view
@@ -57,7 +59,7 @@ class RuntimeEventDispatcher:
         ):
             for callback in self._ctx.callbacks(event_name):
                 try:
-                    callback(self._ctx, payload)
+                    callback(self._ctx, self._callback_payload(payload))
                 except Exception as exc:  # noqa: BLE001 - callback isolation is the contract
                     self.report_events.append({
                         "eventType": "CALLBACK_ERROR",
@@ -68,7 +70,14 @@ class RuntimeEventDispatcher:
                         "callback": getattr(callback, "__name__", type(callback).__name__),
                         "errorType": type(exc).__name__,
                         "error": str(exc),
+                        "traceback": traceback.format_exc(),
                     })
+
+    @staticmethod
+    def _callback_payload(payload: OrderView | FillView) -> OrderView | FillView:
+        if isinstance(payload, OrderView):
+            return snapshot_order_view(payload)
+        return replace(payload)
 
     def _order_view(self, event: OrderEvent) -> OrderView:
         if event.order_view is not None:

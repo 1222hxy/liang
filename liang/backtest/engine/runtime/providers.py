@@ -12,6 +12,7 @@ index only after ``on_bar`` returns).
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from typing import Any, Sequence
 
 from .. import indicators
@@ -42,8 +43,8 @@ class DataProvider(DataRead):
         self._indicator_cache_bars = bars
         self._indicator_cache_length = len(bars)
         self._base_timeframe = str(bars[0].get("interval") or "") if bars else ""
-        self._resample_cache: dict[tuple[str, int], list[dict[str, Any]]] = {}
         self._resample_full_cache: dict[str, list[dict[str, Any]]] = {}
+        self._resample_times_cache: dict[str, list[int]] = {}
 
     # The runner advances these each bar before calling the strategy.
     def _advance(self, index: int, mark_price: float, funding_rate: float) -> None:
@@ -80,24 +81,23 @@ class DataProvider(DataRead):
         if timeframe is not None and timeframe != self._base_timeframe:
             if not self._base_timeframe:
                 raise ValueError("base bar timeframe is unavailable")
-            cache_key = (str(timeframe), self._index)
-            if cache_key not in self._resample_cache:
-                target = str(timeframe)
-                if target not in self._resample_full_cache:
-                    self._resample_full_cache[target] = resample_complete_bars(
-                        self._bars,
-                        base_timeframe=self._base_timeframe,
-                        target_timeframe=target,
-                    )
-                visible_end = int(self._bars[self._index]["time"]) + timeframe_seconds(
-                    self._base_timeframe
+            target = str(timeframe)
+            if target not in self._resample_full_cache:
+                full = resample_complete_bars(
+                    self._bars,
+                    base_timeframe=self._base_timeframe,
+                    target_timeframe=target,
                 )
-                target_seconds = timeframe_seconds(target)
-                self._resample_cache[cache_key] = [
-                    bar for bar in self._resample_full_cache[target]
-                    if int(bar["time"]) + target_seconds <= visible_end
-                ]
-            visible = self._resample_cache[cache_key]
+                self._resample_full_cache[target] = full
+                self._resample_times_cache[target] = [int(bar["time"]) for bar in full]
+            visible_end = int(self._bars[self._index]["time"]) + timeframe_seconds(
+                self._base_timeframe
+            )
+            latest_complete_start = visible_end - timeframe_seconds(target)
+            count = bisect_right(
+                self._resample_times_cache[target], latest_complete_start
+            )
+            visible = self._resample_full_cache[target][:count]
         if limit is not None and limit > 0:
             return visible[-limit:]
         return visible
@@ -140,14 +140,15 @@ class DataProvider(DataRead):
                 aggregated = self.bars(timeframe=timeframe)
                 if not aggregated:
                     return None
-                cache_key = ("timeframe", timeframe, self._index, *_indicator_cache_key(key, kwargs))
+                cache_key = ("timeframe", timeframe, *_indicator_cache_key(key, kwargs))
                 if cache_key not in self._indicator_cache:
+                    full = self._resample_full_cache[str(timeframe)]
                     self._indicator_cache[cache_key] = _indicator_series(
                         key,
-                        [float(bar["close"]) for bar in aggregated],
+                        [float(bar["close"]) for bar in full],
                         kwargs,
                     )
-                return _last_value(self._indicator_cache[cache_key])
+                return _at(self._indicator_cache[cache_key], len(aggregated) - 1)
             self._refresh_indicator_cache()
             cache_key = _indicator_cache_key(key, kwargs)
             if cache_key not in self._indicator_cache:
@@ -167,8 +168,8 @@ class DataProvider(DataRead):
         ):
             return
         self._indicator_cache.clear()
-        self._resample_cache.clear()
         self._resample_full_cache.clear()
+        self._resample_times_cache.clear()
         self._indicator_cache_bars = self._bars
         self._indicator_cache_length = len(self._bars)
 

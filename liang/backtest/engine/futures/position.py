@@ -1,4 +1,4 @@
-"""Signed futures position + isolated-margin account accounting.
+"""Signed futures position + cross-margin account accounting.
 
 Mirrors the spot ``portfolio.py`` but for a single **signed** position (long =
 positive qty, short = negative qty) with leverage. PnL, equity and margin all
@@ -65,10 +65,10 @@ class FuturesPosition:
 
 @dataclass
 class FuturesAccount:
-    """Wallet + single signed position + closed-trade ledger (isolated margin)."""
+    """Wallet + single signed position + closed-trade ledger (cross margin)."""
     initial_capital: float
     leverage: float = 1.0
-    margin_mode: str = "isolated"
+    margin_mode: str = "cross"
     max_position_fraction: float = 1.0     # cap on |target_fraction| per entry
     max_total_exposure: float = 1.0        # cap on notional / equity
     wallet_balance: float = field(init=False)
@@ -88,6 +88,11 @@ class FuturesAccount:
     max_leverage_used: float = field(default=0.0, init=False)
 
     def __post_init__(self) -> None:
+        self.margin_mode = str(self.margin_mode).lower()
+        if self.margin_mode != "cross":
+            raise ValueError(
+                "bar futures liquidation currently supports cross margin only"
+            )
         self.wallet_balance = float(self.initial_capital)
 
     # --- valuation -------------------------------------------------------
@@ -112,6 +117,8 @@ class FuturesAccount:
         return self.exposure(mark_price)
 
     def maintenance_bracket(self, mark_price: float) -> dict[str, Any]:
+        if not self.maintenance_brackets:
+            raise ValueError("maintenance-margin brackets are unavailable")
         notional = self.position.notional(mark_price) if self.position else 0.0
         brackets = sorted(
             self.maintenance_brackets,
@@ -124,7 +131,7 @@ class FuturesAccount:
         return brackets[-1]
 
     def maint_margin(self, mark_price: float) -> float:
-        if self.position is None:
+        if self.position is None or not self.maintenance_brackets:
             return 0.0
         bracket = self.maintenance_bracket(mark_price)
         return max(
@@ -139,7 +146,7 @@ class FuturesAccount:
 
     def liquidation_price(self) -> float | None:
         pos = self.position
-        if pos is None or pos.quantity == 0:
+        if pos is None or pos.quantity == 0 or not self.maintenance_brackets:
             return None
         quantity = abs(pos.quantity)
         for bracket in sorted(
@@ -150,12 +157,14 @@ class FuturesAccount:
             cumulative = float(bracket.get("cum", 0.0))
             if pos.sign > 0:
                 denominator = quantity * (1.0 - rate)
+                if denominator <= 0:
+                    continue
                 price = (quantity * pos.entry_price - self.wallet_balance - cumulative) / denominator
             else:
                 denominator = quantity * (1.0 + rate)
+                if denominator <= 0:
+                    continue
                 price = (self.wallet_balance + quantity * pos.entry_price + cumulative) / denominator
-            if denominator <= 0:
-                continue
             floor = float(bracket.get("notionalFloor", 0.0))
             cap = float(bracket.get("notionalCap", float("inf")))
             notional = quantity * price

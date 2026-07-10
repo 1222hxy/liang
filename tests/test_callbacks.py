@@ -182,7 +182,37 @@ def test_callback_error_is_reported_without_rolling_back_fill_or_stopping_run():
     assert len(errors) == len(runtime.order_fills) == 2
     assert errors[0]["errorType"] == "RuntimeError"
     assert errors[0]["error"] == "callback exploded"
+    assert "in fail" in errors[0]["traceback"]
     assert len(runtime.result.equity_series) == len(_bars())
+
+
+def test_each_callback_receives_an_isolated_fill_payload():
+    class MutatingCallback:
+        params = {}
+
+        def __init__(self) -> None:
+            self.placed = False
+            self.observed: list[float] = []
+
+        def prepare(self, bars) -> None:
+            pass
+
+        def initialize(self, ctx) -> None:
+            ctx.on("fill", lambda _ctx, fill: setattr(fill, "quantity", 999.0))
+            ctx.on("fill", lambda _ctx, fill: self.observed.append(fill.quantity))
+
+        def on_bar(self, ctx) -> None:
+            if not self.placed:
+                self.placed = True
+                ctx.orders.place(OrderIntent(
+                    symbol=ctx.symbol, side="BUY", type="MARKET", quantity=1.0,
+                ))
+
+    strategy = MutatingCallback()
+    runtime = run_runtime_backtest(_bars(3), strategy, _config(), symbol="BTCUSDT")
+
+    assert strategy.observed == [1.0, 1.0]
+    assert [fill["quantity"] for fill in runtime.order_fills] == [1.0, 1.0]
 
 
 def test_callback_replay_is_deterministic():

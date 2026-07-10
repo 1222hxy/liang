@@ -12,19 +12,19 @@ from liang.backtest.binance_data import (
 from liang.backtest.engine.broker import CostModel, ExchangeRules, Fill
 from liang.backtest.engine.futures import FuturesEngineConfig, run_futures_backtest
 from liang.backtest.engine.futures.position import FuturesAccount
-from liang.backtest.engine.futures.risk import BUILTIN_LEVERAGE_BRACKETS
+from liang.backtest.engine.futures.risk import BUILTIN_LEVERAGE_BRACKETS, normalize_brackets
 from liang.backtest.engine.runtime import run_runtime_backtest
 from liang.backtest.engine.runtime.types import OrderIntent
 from liang.backtest.engine.strategy import Strategy, StrategyContext, TargetPosition
 
 
-def _bars(low: float = 95.0) -> list[dict]:
+def _bars(low: float = 99.0) -> list[dict]:
     return [
         {
             "time": index * 3600,
             "open": 100.0,
             "high": 101.0,
-            "low": 99.0,
+            "low": low,
             "close": 100.0,
             "volume": 1_000_000.0,
             "interval": "1h",
@@ -241,6 +241,58 @@ def test_runtime_runner_uses_same_liquidation_model():
     assert result.events[0]["eventType"] == "LIQUIDATION"
 
 
+def test_bar_liquidation_model_is_cross_margin_and_requires_real_brackets():
+    config = _fallback_config(20.0)
+    config.maintenance_brackets = []
+    bars = _bars()
+    bars[1]["low"] = 90.0
+
+    result = run_futures_backtest(
+        bars, _LeveragedLong({"leverage": 20.0}), config,
+    )
+
+    assert result.futures["marginMode"] == "cross"
+    assert result.futures["liquidationModelled"] is False
+    assert result.futures["liquidationCount"] == 0
+
+    config.margin_mode = "isolated"
+    with pytest.raises(ValueError, match="cross margin"):
+        run_futures_backtest(bars, _LeveragedLong({"leverage": 20.0}), config)
+
+
+def test_invalid_or_gapped_maintenance_brackets_are_rejected():
+    with pytest.raises(ValueError, match="less than 1"):
+        normalize_brackets([{
+            "notionalFloor": 0,
+            "notionalCap": 100,
+            "maintMarginRatio": 1,
+        }])
+    with pytest.raises(ValueError, match="contiguous"):
+        normalize_brackets([
+            {"notionalFloor": 0, "notionalCap": 100, "maintMarginRatio": 0.01},
+            {"notionalFloor": 200, "notionalCap": 300, "maintMarginRatio": 0.02},
+        ])
+
+
+def test_funding_is_recorded_before_liquidation_at_the_same_bar_open():
+    config = _config(20.0, mark_low=95.0)
+    config.funding_enabled = True
+    config.funding_metadata = {"settlementIntervalHours": 8}
+    config.funding_rates = [{
+        "fundingTime": 3600,
+        "fundingRate": 0.001,
+        "markPrice": 100.0,
+    }]
+
+    result = run_futures_backtest(
+        _bars(), _LeveragedLong({"leverage": 20.0}), config,
+    )
+
+    assert [event["eventType"] for event in result.events] == [
+        "FUNDING", "LIQUIDATION",
+    ]
+
+
 class _MarkGateway:
     def __init__(self, rows):
         self.rows = rows
@@ -322,6 +374,17 @@ def test_empty_mark_tail_does_not_advance_cache_coverage(tmp_path):
         (tmp_path / "BTCUSDT-5m.json").read_text(encoding="utf-8")
     )
     assert cached["metadata"]["coverageRanges"] == [[0, 300_000]]
+
+
+def test_mark_cache_rejects_missing_bar_inside_returned_range(tmp_path):
+    gateway = _MarkGateway([_mark_row(0, 100.0), _mark_row(600_000, 102.0)])
+
+    with pytest.raises(MarkPriceDataUnavailableError, match="not continuous"):
+        fetch_mark_price_klines(
+            "BTCUSDT", "5m", 0, 600, output_dir=tmp_path, gateway=gateway,
+        )
+
+    assert not (tmp_path / "BTCUSDT-5m.json").exists()
 
 
 class _BracketAdapter:

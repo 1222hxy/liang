@@ -310,6 +310,32 @@ def _normalize_funding_rows(rows: list[Any]) -> list[dict[str, Any]]:
     return sorted(normalized, key=lambda item: item["fundingTime"])
 
 
+def _validate_funding_range(
+    rows: list[dict[str, Any]],
+    start: int,
+    end: int,
+    interval_hours: int,
+) -> None:
+    interval_ms = int(interval_hours) * 60 * 60 * 1000
+    tolerance_ms = 60_000
+    times = sorted({int(row["fundingTime"]) for row in rows})
+    if not times:
+        raise FundingDataUnavailableError("funding range is empty")
+    if times[0] - start > interval_ms + tolerance_ms:
+        raise FundingDataUnavailableError(
+            f"Funding data does not cover requested start {start}."
+        )
+    if end - times[-1] > interval_ms + tolerance_ms:
+        raise FundingDataUnavailableError(
+            f"Funding data does not cover requested end {end}."
+        )
+    for previous, current in zip(times, times[1:]):
+        if current - previous > interval_ms + tolerance_ms:
+            raise FundingDataUnavailableError(
+                f"Funding settlement gap from {previous} to {current}."
+            )
+
+
 def fetch_funding_rates(
     symbol: str,
     start: int | float | str | date | datetime,
@@ -387,6 +413,14 @@ def fetch_funding_rates(
                     f"No funding rates returned for {normalized_symbol} "
                     f"from {missing_start} to {missing_end}."
                 )
+            _validate_funding_range(
+                range_rows,
+                missing_start,
+                missing_end,
+                int(metadata.get(
+                    "settlementIntervalHours", FUNDING_DEFAULT_INTERVAL_HOURS
+                )),
+            )
             fetched.extend(range_rows)
             completed_ranges.append([missing_start, missing_end])
 
@@ -448,6 +482,30 @@ def _mark_interval_ms(interval: str) -> int:
         return int(interval[:-1]) * unit_ms[interval[-1]]
     except KeyError as exc:
         raise ValueError(f"unsupported mark-price interval: {interval}") from exc
+
+
+def _validate_mark_range(
+    rows: list[dict[str, Any]],
+    start: int,
+    end: int,
+    interval: str,
+) -> None:
+    interval_ms = _mark_interval_ms(interval)
+    expected_first = ((start + interval_ms - 1) // interval_ms) * interval_ms
+    expected_last = (end // interval_ms) * interval_ms
+    times = sorted({int(row["time"]) * 1000 for row in rows})
+    expected_count = (
+        ((expected_last - expected_first) // interval_ms) + 1
+        if expected_first <= expected_last else 0
+    )
+    if (
+        len(times) != expected_count
+        or (times and (times[0] != expected_first or times[-1] != expected_last))
+        or any(current - previous != interval_ms for previous, current in zip(times, times[1:]))
+    ):
+        raise MarkPriceDataUnavailableError(
+            f"Mark-price bars are not continuous from {start} to {end}."
+        )
 
 
 def fetch_mark_price_klines(
@@ -551,6 +609,9 @@ def fetch_mark_price_klines(
                         f"No mark-price bars returned for {normalized_symbol} {interval} "
                         f"from {missing_start} to {missing_end}."
                     )
+                _validate_mark_range(
+                    range_rows, missing_start, missing_end, interval
+                )
                 fetched.extend(range_rows)
                 completed_ranges.append([missing_start, missing_end])
             merged = {int(row["time"]): row for row in [*payload["bars"], *fetched]}

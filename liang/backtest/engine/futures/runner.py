@@ -21,8 +21,8 @@ from ..broker import Broker, Side
 from ..strategy import Strategy, StrategyContext, TargetPosition
 from .common import FuturesEngineConfig, FuturesEngineResult, finalize_futures_result
 from .funding import FundingSchedule, settle_funding_points
-from .position import DEFAULT_MAINTENANCE_BRACKETS, FuturesAccount
-from .risk import MarkPriceSchedule, liquidate_if_needed
+from .position import FuturesAccount
+from .risk import MarkPriceSchedule, liquidate_if_needed, normalize_brackets
 
 _EPS = 1e-9
 
@@ -42,9 +42,10 @@ def run_futures_backtest(bars: list[dict[str, Any]], strategy: Strategy,
         margin_mode=config.margin_mode,
         max_position_fraction=config.max_position_fraction,
         max_total_exposure=config.max_total_exposure,
-        maintenance_brackets=config.maintenance_brackets or [
-            dict(row) for row in DEFAULT_MAINTENANCE_BRACKETS
-        ],
+        maintenance_brackets=(
+            normalize_brackets(config.maintenance_brackets)
+            if config.maintenance_brackets else []
+        ),
     )
 
     equity_series: list[dict[str, Any]] = []

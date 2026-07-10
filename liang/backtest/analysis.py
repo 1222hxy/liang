@@ -135,7 +135,7 @@ STRATEGY_PRESETS: list[dict[str, Any]] = [
         "parameters": {
             "market": "futures",
             "leverage": 3.0,
-            "marginMode": "isolated",
+            "marginMode": "cross",
             "emaFast": 12,
             "emaSlow": 26,
             "capitalFraction": 0.50,
@@ -158,7 +158,7 @@ STRATEGY_PRESETS: list[dict[str, Any]] = [
         "parameters": {
             "market": "futures",
             "leverage": 2.0,
-            "marginMode": "isolated",
+            "marginMode": "cross",
             "donchianLen": 20,
             "capitalFraction": 0.40,
             "maxTotalExposure": 1.0,
@@ -183,7 +183,7 @@ STRATEGY_PRESETS: list[dict[str, Any]] = [
             "market": "futures",
             "interface": "runtime",
             "leverage": 3.0,
-            "marginMode": "isolated",
+            "marginMode": "cross",
             "emaFast": 12,
             "emaSlow": 26,
             "capitalFraction": 0.50,
@@ -1877,7 +1877,7 @@ def _augment_futures_report(
     futures_summary = simulation.get("futuresSummary", {})
     report["strategy"]["market"] = "futures"
     report["strategy"]["leverage"] = futures_summary.get("leverage", strategy["parameters"].get("leverage", 1.0))
-    report["strategy"]["marginMode"] = futures_summary.get("marginMode", strategy["parameters"].get("marginMode", "isolated"))
+    report["strategy"]["marginMode"] = futures_summary.get("marginMode", strategy["parameters"].get("marginMode", "cross"))
     report["summary"].update({
         "longTrades": futures_summary.get("longTrades", 0),
         "shortTrades": futures_summary.get("shortTrades", 0),
@@ -1925,7 +1925,7 @@ def _augment_futures_report(
     report["meta"]["engine"] = "futures-bar-engine"
     report["meta"]["engineFeatures"] = [
         "signed-position-long-short",
-        "leverage-isolated-margin",
+        "leverage-cross-margin",
         "mark-price-valuation",
         "next-open-execution",
         "intrabar-stop-take-trail",
@@ -1941,7 +1941,7 @@ def _augment_futures_report(
         report["meta"]["engine"] = "futures-runtime-engine"
         report["meta"]["engineFeatures"] = [
             "signed-position-long-short",
-            "leverage-isolated-margin",
+            "leverage-cross-margin",
             "mark-price-valuation",
             "next-open-execution",
             "imperative-ctx-orders",
@@ -2624,7 +2624,7 @@ def _simulate_futures_strategy(
         rules=rules,
         cost=cost,
         leverage=float(params.get("leverage", 1.0)),
-        margin_mode=str(params.get("marginMode", "isolated")),
+        margin_mode=str(params.get("marginMode", "cross")),
         max_position_fraction=float(params.get("capitalFraction", 1.0)),
         max_total_exposure=float(params.get("maxTotalExposure", float(params.get("leverage", 1.0)))),
         max_hold_bars=params.get("maxHoldBars"),
@@ -2695,7 +2695,7 @@ def _simulate_runtime_strategy(
         rules=rules,
         cost=cost,
         leverage=float(params.get("leverage", 1.0)),
-        margin_mode=str(params.get("marginMode", "isolated")),
+        margin_mode=str(params.get("marginMode", "cross")),
         max_position_fraction=float(params.get("capitalFraction", 1.0)),
         max_total_exposure=float(params.get("maxTotalExposure", float(params.get("leverage", 1.0)))),
         max_hold_bars=params.get("maxHoldBars"),
@@ -2790,7 +2790,7 @@ def _simulate_script_strategy(
         rules=rules,
         cost=cost,
         leverage=float(params.get("leverage", 1.0)),
-        margin_mode=str(params.get("marginMode", "isolated")),
+        margin_mode=str(params.get("marginMode", "cross")),
         max_position_fraction=float(params.get("capitalFraction", 1.0)),
         max_total_exposure=float(params.get("maxTotalExposure", float(params.get("leverage", 1.0)))),
         max_hold_bars=params.get("maxHoldBars"),

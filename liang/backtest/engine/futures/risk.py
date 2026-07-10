@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any, Iterable
 
 from ..broker import CostModel
@@ -42,7 +43,30 @@ def normalize_brackets(rows: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
     ]
     if not normalized:
         raise ValueError("at least one maintenance-margin bracket is required")
-    return sorted(normalized, key=lambda row: row["notionalFloor"])
+    normalized.sort(key=lambda row: row["notionalFloor"])
+    previous_cap: float | None = None
+    for index, row in enumerate(normalized):
+        floor = row["notionalFloor"]
+        cap = row["notionalCap"]
+        ratio = row["maintMarginRatio"]
+        if not math.isfinite(floor) or floor < 0:
+            raise ValueError("bracket notionalFloor must be finite and non-negative")
+        if math.isnan(cap) or cap <= floor:
+            raise ValueError("bracket notionalCap must be greater than notionalFloor")
+        if not math.isfinite(ratio) or not 0 <= ratio < 1:
+            raise ValueError("bracket maintMarginRatio must be finite and less than 1")
+        if row["initialLeverage"] <= 0:
+            raise ValueError("bracket initialLeverage must be positive")
+        if not math.isfinite(row["cum"]) or row["cum"] < 0:
+            raise ValueError("bracket cum must be finite and non-negative")
+        if index == 0 and floor != 0:
+            raise ValueError("maintenance-margin brackets must start at notional 0")
+        if previous_cap is not None and not math.isclose(
+            floor, previous_cap, rel_tol=0.0, abs_tol=1e-9
+        ):
+            raise ValueError("maintenance-margin brackets must be contiguous")
+        previous_cap = cap
+    return normalized
 
 
 class MarkPriceSchedule:

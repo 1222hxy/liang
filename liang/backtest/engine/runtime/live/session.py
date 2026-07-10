@@ -80,6 +80,7 @@ class LiveRuntimeSession:
         )
         self._dispatcher = RuntimeEventDispatcher(self._gateway, self._ctx)
         self._last_bar_time: int | None = None
+        self._last_time_regression: tuple[int, int] | None = None
         self._initialized_strategies: set[int] = set()
         self.safety_events: list[dict[str, Any]] = []
         self.runtime_events = self._dispatcher.report_events
@@ -179,8 +180,32 @@ class LiveRuntimeSession:
                 initialize(self._ctx)
             self._initialized_strategies.add(strategy_key)
         self._dispatcher.dispatch_once()
-        self._ctx.scheduler.advance(self._last_bar_time, self._data.now, self._ctx)
+        scheduler_previous = (
+            self._data.now if self._last_bar_time is None else self._last_bar_time
+        )
+        self._ctx.scheduler.advance(scheduler_previous, self._data.now, self._ctx)
         strategy.on_bar(self._ctx)
+
+    def _should_dispatch_bar(self, bar_time: int) -> bool:
+        if self._last_bar_time is None:
+            self._last_time_regression = None
+            return True
+        if bar_time == self._last_bar_time:
+            return False
+        if bar_time < self._last_bar_time:
+            regression = (bar_time, self._last_bar_time)
+            if regression != self._last_time_regression:
+                self.safety_events.append({
+                    "time": bar_time,
+                    "event": "bar-time-regression-ignored",
+                    "observedBarTime": bar_time,
+                    "lastBarTime": self._last_bar_time,
+                    "action": "ignored",
+                })
+                self._last_time_regression = regression
+            return False
+        self._last_time_regression = None
+        return True
 
     async def step(self, strategy: Any) -> int | None:
         """``sync()`` then run the strategy once on the current bar. Returns the bar time."""
@@ -188,7 +213,7 @@ class LiveRuntimeSession:
         bar_time = await self.sync()
         if bar_time is None:
             return None
-        if bar_time == self._last_bar_time:
+        if not self._should_dispatch_bar(bar_time):
             return bar_time
         try:
             await asyncio.to_thread(self._dispatch, strategy)
@@ -214,7 +239,7 @@ class LiveRuntimeSession:
             if max_steps is not None and steps >= max_steps:
                 break
             bar_time = await self.sync()
-            if bar_time is not None and bar_time != self._last_bar_time:
+            if bar_time is not None and self._should_dispatch_bar(bar_time):
                 try:
                     await asyncio.to_thread(self._dispatch, strategy)
                 except BaseException as exc:

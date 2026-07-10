@@ -128,7 +128,7 @@ PositionView(
     notional=605.0,
     unrealized_pnl=5.0,
     leverage=5.0,
-    margin_mode="isolated",
+    margin_mode="cross",
     initial_margin=121.0,
     maint_margin=242.0,
     break_even_price=60000.0,
@@ -138,6 +138,9 @@ PositionView(
 ```
 
 当前回测只有一个 signed futures position：
+
+bar 级 funding/liquidation 引擎当前仅实现 cross margin；显式请求 isolated 会被拒绝，
+不会用全钱包公式冒充 isolated。L1 observed replay 仍使用其独立的 isolated 账户模型。
 
 - 多头 `qty > 0`；
 - 空头 `qty < 0`；

@@ -21,8 +21,8 @@ from ..futures.common import (
     finalize_futures_result,
 )
 from ..futures.funding import FundingSchedule, settle_funding_points
-from ..futures.position import DEFAULT_MAINTENANCE_BRACKETS, FuturesAccount
-from ..futures.risk import MarkPriceSchedule, liquidate_if_needed
+from ..futures.position import FuturesAccount
+from ..futures.risk import MarkPriceSchedule, liquidate_if_needed, normalize_brackets
 from .context import OrdersFacade, RuntimeContext
 from .dispatcher import RuntimeEventDispatcher
 from .latency import BarLatencyEngine
@@ -60,9 +60,10 @@ def run_runtime_backtest(bars: list[dict[str, Any]], strategy: Any, config: Futu
         margin_mode=config.margin_mode,
         max_position_fraction=config.max_position_fraction,
         max_total_exposure=config.max_total_exposure,
-        maintenance_brackets=config.maintenance_brackets or [
-            dict(row) for row in DEFAULT_MAINTENANCE_BRACKETS
-        ],
+        maintenance_brackets=(
+            normalize_brackets(config.maintenance_brackets)
+            if config.maintenance_brackets else []
+        ),
     )
     matcher = BarMatcher(
         max_participation=config.max_participation,

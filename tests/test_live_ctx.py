@@ -707,6 +707,65 @@ def test_session_step_deduplicates_same_closed_bar():
     assert strat.calls == 1
 
 
+def test_session_first_bar_does_not_catch_up_earlier_daily_schedule():
+    _, session = _session()
+
+    class Strat:
+        def __init__(self):
+            self.scheduled_calls = 0
+
+        def initialize(self, ctx):
+            ctx.scheduler.run_daily(
+                lambda _ctx: setattr(
+                    self, "scheduled_calls", self.scheduled_calls + 1
+                ),
+                time="09:30",
+            )
+
+        def on_bar(self, ctx):
+            pass
+
+    strategy = Strat()
+    asyncio.run(session.step(strategy))
+
+    assert strategy.scheduled_calls == 0
+
+
+def test_session_ignores_bar_time_regression_without_canceling_orders():
+    adapter, session = _session(allow_orders=True)
+
+    class Strat:
+        def __init__(self):
+            self.calls = 0
+
+        def on_bar(self, ctx):
+            self.calls += 1
+            if self.calls == 1:
+                ctx.orders.place(OrderIntent(
+                    symbol=ctx.symbol,
+                    side="BUY",
+                    type="LIMIT",
+                    quantity=0.1,
+                    price=90.0,
+                ))
+
+    strategy = Strat()
+    newest = asyncio.run(session.step(strategy))
+    adapter._bars = adapter._bars[:-1]
+    regressed = asyncio.run(session.step(strategy))
+
+    assert regressed < newest
+    assert strategy.calls == 1
+    assert adapter.cancel_all_calls == []
+    assert session.safety_events[-1] == {
+        "time": regressed,
+        "event": "bar-time-regression-ignored",
+        "observedBarTime": regressed,
+        "lastBarTime": newest,
+        "action": "ignored",
+    }
+
+
 def test_session_dispatches_order_callbacks_before_next_bar_on_bar():
     from liang.futures_adapter import normalize_futures_kline_bar
 

@@ -165,6 +165,11 @@ class BacktestOrderGateway(OrderGatewayLike):
         )
         if reason:
             return RiskDecision(False, reason)
+        if (
+            intent.margin_mode is not None
+            and intent.margin_mode.lower() != self._account.margin_mode
+        ):
+            return RiskDecision(False, "margin-mode-mismatch")
         try:
             decision = self._risk.evaluate(
                 intent,

@@ -181,7 +181,7 @@ OrderIntent(
 | `close_position` | 平掉当前反向持仓；不能同时 `reduce_only` |
 | `position_side` | 校验 `BOTH/LONG/SHORT`；回测账本仍是单净仓 |
 | `leverage` | 风险校验使用；当前执行杠杆仍主要来自 engine config |
-| `margin_mode` | 校验 `isolated/cross`；当前不会按单切换账户模式 |
+| `margin_mode` | 校验 `isolated/cross`；与当前账户模式不一致时拒单，不按单切换 |
 | `client_order_id` | 可自定义；调用方负责唯一性 |
 | `tags` | 进入订单 view 和审计记录 |
 
