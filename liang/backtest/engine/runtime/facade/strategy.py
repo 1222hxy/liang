@@ -3,8 +3,9 @@
 Implements the existing ``RuntimeStrategy`` contract (``prepare`` + ``on_bar``)
 so it plugs into ``run_runtime_backtest`` unchanged. ``initialize`` runs once on
 the first bar (the runner has no context before the loop starts); ``handle_data``
-runs every bar; ``run_daily`` callbacks fire on a UTC day boundary (or every bar
-when registered with ``time="every_bar"``).
+runs every bar; timed ``run_daily`` callbacks fire on the first bar at or after
+their UTC ``HH:MM`` each day (or every bar when registered with
+``time="every_bar"``).
 """
 
 from __future__ import annotations

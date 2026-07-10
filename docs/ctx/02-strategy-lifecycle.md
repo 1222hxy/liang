@@ -15,7 +15,7 @@ class Strategy:
         ...
 ```
 
-执行顺序：
+bar 回测执行顺序：
 
 ```text
 strategy.prepare(all_bars)                  # 一次
@@ -36,8 +36,33 @@ for each bar:
 
 ### `prepare(bars)` 的边界
 
-`prepare()` 当前会收到完整回测 bar 数组，主要用于现有内置策略预计算指标。
-它不具备未来函数隔离能力，不应成为长期面向普通策略作者的稳定接口。
+`prepare()` 的调用频率和输入窗口当前取决于后端：
+
+| 后端 | 调用频率 | `bars` 内容 |
+|---|---|---|
+| bar 回测 | 事件循环前一次 | 完整回测 bar 数组 |
+| L1 observed-liquidity 回测 | 事件循环前一次 | 输入事件中的全部 `BarClose` |
+| demo/live pull session | 每根新的已关闭 bar 一次 | 本次轮询可见的滚动窗口 |
+
+demo/live 重复轮询同一根已关闭 bar 时不会再次调用；检测到下一根已关闭 bar 后，
+会先用更新后的窗口再次调用 `prepare()`，再调用 `on_bar()`。
+
+因此 `prepare()` 不具备跨后端统一的“一次性初始化”语义，也不具备未来函数
+隔离能力。demo/live 策略中的实现必须可重复调用、结果幂等，并避免下单、外部
+写入、计数累加或重置策略运行状态等一次性副作用。需要只执行一次的状态初始化
+应放在策略构造、脚本 façade 的 `initialize()`，或未来统一生命周期接口中。
+该方法不应成为长期面向普通策略作者的稳定接口。
+
+特别不要这样写跨环境策略：
+
+```python
+def prepare(self, bars):
+    self.counter = 0
+    self.pending_order_id = None
+```
+
+它在 bar/L1 回测中只重置一次，在 demo/live 中却会每根新关闭 bar 重置一次。
+跨后端策略应把运行状态初始化与批量指标准备分开。
 
 允许的当前用法：
 
@@ -59,6 +84,14 @@ def prepare(self, bars):
 
 新策略优先在 `on_bar()` 中使用 `ctx.data.bars()` 和
 `ctx.data.indicator()`，避免依赖完整数据集。
+
+长期职责拆分为：
+
+```text
+initialize(ctx)  # 每次策略运行严格一次
+on_bar(ctx)      # 每根可决策 bar
+prepare(bars)    # 仅兼容旧策略和高级批量预计算
+```
 
 ### `on_bar(ctx)`
 
@@ -108,7 +141,7 @@ def after_trading_end(context):
 | `initialize(context)` | 第一根可决策 bar 上执行一次，不是在 runner 构造阶段 |
 | `before_trading_start(context)` | 每个新的 UTC 日期第一次进入策略时执行 |
 | `run_daily(func, "every_bar")` | 每根可决策 bar 执行 |
-| `run_daily(func, other_time)` | 当前只在 UTC 日期变化时执行一次，尚未精确匹配时刻 |
+| `run_daily(func, "HH:MM")` | 严格按 UTC 解析；每天第一根事件时间达到或越过目标分钟的可决策 bar 执行一次 |
 | `handle_data(context, data)` | 每根可决策 bar 执行 |
 | `after_trading_end(context)` | 当前 loader 会读取，但 runner 尚未分发，不应依赖 |
 | `run_weekly` / `run_monthly` | 当前明确抛出 `NotImplementedError` |

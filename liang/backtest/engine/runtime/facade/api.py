@@ -228,7 +228,8 @@ class FacadeRuntime:
         self.log = _Log()
         self._ctx: Any = None
         self._context = _Context(self)
-        # (callback, when) — when == "every_bar" fires each bar, else once/day.
+        # (callback, when) — "every_bar" fires each bar; HH:MM fires at/after
+        # that UTC minute once per day.
         self.scheduled: list[tuple[Callable[[Any], None], str]] = []
 
     # --- runner glue -----------------------------------------------------

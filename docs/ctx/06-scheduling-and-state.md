@@ -202,8 +202,11 @@ run_daily(func, time="every_bar")
 当前行为：
 
 - `time="every_bar"`：每根 bar 调用；
-- 其他字符串：只在新的 UTC 日期第一次处理 bar 时调用；
-- 当前不解析 `"00:00"` 等精确时刻；
+- `time="HH:MM"`：严格校验 24 小时制 UTC 时刻；
+- 每天在第一根事件时间达到或越过目标分钟的可决策 bar 上调用一次；
+- 若当天没有达到目标时刻的 bar，则当天不调用；
+- `"HH:MM"` 必须带前导零；`"9:30"`、`"24:00"`、`"12:60"`、`"noon"`
+  等输入会被拒绝；
 - `run_weekly` 和 `run_monthly` 明确不支持。
 
 因此：
@@ -212,7 +215,12 @@ run_daily(func, time="every_bar")
 run_daily(rebalance, time="08:30")
 ```
 
-当前不保证在 08:30 触发，只表示每日一次兼容路径。
+这不是 wall-clock timer。若 bar 时间依次为 08:25、08:35，则回调在 08:35
+处理该 bar 时执行；不会在没有市场事件的 08:30 单独唤醒进程。所有时刻均为
+UTC，当前 façade 不接受其他时区。
+
+同一根 bar 内，调度回调发生在 `initialize`（仅首次）和当天的
+`before_trading_start` 之后、`handle_data` 之前。
 
 ## 8. 长期 `ctx.scheduler`
 
