@@ -13,7 +13,7 @@ import time
 import uuid
 from typing import Any
 
-from .binance_usdm import BinanceUsdmL1Adapter, DepthBook, SequenceGap
+from .binance_usdm import BinanceUsdmL1Adapter, DepthBook
 from .storage import ParquetEventWriter
 
 
@@ -74,8 +74,8 @@ class L1CollectorService:
         self._last_bar_close_ms: dict[str, int] = {}
         self._last_depth_update_id: dict[str, int] = {}
         self._last_book_ticker_update_id: dict[str, int] = {}
-        self._write_queue: asyncio.Queue[tuple[str, dict[str, Any] | None]] = asyncio.Queue(
-            maxsize=max(1, config.writer_queue_size)
+        self._write_queue: asyncio.Queue[tuple[str, dict[str, Any] | None]] = (
+            asyncio.Queue(maxsize=max(1, config.writer_queue_size))
         )
         self._writer_task: asyncio.Task[None] | None = None
         self._bar_poll_task: asyncio.Task[None] | None = None
@@ -111,7 +111,9 @@ class L1CollectorService:
 
     async def remove_symbol(self, symbol: str) -> list[str]:
         normalized = _normalize_symbol(symbol)
-        return await self.set_watchlist([item for item in self._watchlist if item != normalized])
+        return await self.set_watchlist(
+            [item for item in self._watchlist if item != normalized]
+        )
 
     async def stop(self) -> None:
         self._stop.set()
@@ -159,99 +161,138 @@ class L1CollectorService:
         import websockets
 
         self._segment_id = uuid.uuid4().hex
-        url = self.adapter.stream_url(symbols, self.config.interval)
+        urls = self.adapter.stream_urls(symbols, self.config.interval)
         self._status = "connecting"
-        async with websockets.connect(
-            url,
-            ping_interval=20,
-            ping_timeout=20,
-            proxy=self.config.proxy_url,
-            max_queue=100_000,
-        ) as websocket:
-            precision_rows = await asyncio.gather(
-                *(self.adapter.precision(symbol) for symbol in symbols)
+        async with (
+            websockets.connect(
+                urls["public"],
+                ping_interval=20,
+                ping_timeout=20,
+                proxy=self.config.proxy_url,
+                max_queue=100_000,
+            ) as public_websocket,
+            websockets.connect(
+                urls["market"],
+                ping_interval=20,
+                ping_timeout=20,
+                proxy=self.config.proxy_url,
+                max_queue=100_000,
+            ) as market_websocket,
+        ):
+            receive_queue: asyncio.Queue[tuple[int, str | BaseException]] = (
+                asyncio.Queue(maxsize=100_000)
             )
-            snapshots = await asyncio.gather(
-                *(self.adapter.depth_snapshot(symbol, self.config.snapshot_limit) for symbol in symbols)
-            )
-            books: dict[str, DepthBook] = {}
-            precisions: dict[str, Any] = {}
-            rule_versions: dict[str, str] = {}
-            for symbol, (precision, rules), snapshot in zip(symbols, precision_rows, snapshots):
-                rule_version = hashlib.sha256(
-                    json.dumps(rules, sort_keys=True).encode("utf-8")
-                ).hexdigest()[:16]
-                rules["ruleVersion"] = rule_version
-                self.writer.set_rules(symbol, rules)
-                rule_versions[symbol] = rule_version
-                precisions[symbol] = precision
-                book = DepthBook(symbol, precision)
-                book.apply_snapshot(snapshot)
-                books[symbol] = book
-                self._write_control(
-                    symbol,
-                    "snapshot",
-                    f"lastUpdateId={snapshot['lastUpdateId']}",
-                    quality="syncing",
-                    rule_version=rule_version,
+            receiver_tasks = [
+                asyncio.create_task(_receive_stream(public_websocket, receive_queue)),
+                asyncio.create_task(_receive_stream(market_websocket, receive_queue)),
+            ]
+            try:
+                await self._collect_streams(
+                    symbols,
+                    receive_queue,
                 )
-            self._last_error = ""
-            self._status = "collecting"
-            self._bar_poll_task = asyncio.create_task(
-                self._bar_poll_loop(symbols, precisions, rule_versions)
-            )
-            direct_bbo: dict[str, tuple[int, int, int, int]] = {}
-            next_time_sync = time.monotonic()
-            next_compaction = time.monotonic() + self.config.compaction_seconds
-            while not self._stop.is_set() and not self._watchlist_changed.is_set():
-                receive_task = asyncio.create_task(websocket.recv())
-                changed_task = asyncio.create_task(self._watchlist_changed.wait())
-                done, pending = await asyncio.wait(
-                    {receive_task, changed_task},
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-                for task in pending:
+            finally:
+                for task in receiver_tasks:
                     task.cancel()
-                if changed_task in done and changed_task.result():
-                    return
-                raw = receive_task.result()
-                receive_ns = time.time_ns()
-                self._last_event_ns = receive_ns
-                self._receive_seq += 1
-                envelope = json.loads(raw)
-                payload = envelope.get("data", envelope)
-                event_type = payload.get("e")
-                symbol = str(payload.get("s") or "").upper()
-                if event_type == "serverShutdown":
-                    raise ConnectionError("Binance server shutdown")
-                if symbol not in books:
-                    continue
-                exchange_ts_ms = int(payload.get("E") or payload.get("T") or 0)
-                if event_type in {"aggTrade", "trade"}:
-                    exchange_ts_ms = int(payload.get("T") or payload.get("E") or 0)
-                elif event_type == "kline" and payload.get("k", {}).get("x"):
-                    exchange_ts_ms = int(payload["k"].get("T") or payload.get("E") or 0)
-                common = self._common(
-                    symbol,
-                    event_type=_event_kind(event_type),
-                    receive_ns=receive_ns,
-                    exchange_ts_ns=exchange_ts_ms * 1_000_000,
-                    source="binance_ws",
-                    rule_version=rule_versions[symbol],
-                )
-                precision = precisions[symbol]
-                if event_type == "depthUpdate":
-                    bbo = books[symbol].apply_depth(payload)
-                    update_id = int(payload["u"])
-                    if (
-                        bbo is not None
-                        and update_id > self._last_depth_update_id.get(symbol, -1)
-                    ):
-                        self._last_depth_update_id[symbol] = update_id
-                        quality = "unchecked"
-                        if symbol in direct_bbo:
-                            quality = "match" if direct_bbo[symbol] == bbo else "mismatch"
-                        self._write({
+                await asyncio.gather(*receiver_tasks, return_exceptions=True)
+
+    async def _collect_streams(
+        self,
+        symbols: list[str],
+        receive_queue: asyncio.Queue[tuple[int, str | BaseException]],
+    ) -> None:
+        precision_rows = await asyncio.gather(
+            *(self.adapter.precision(symbol) for symbol in symbols)
+        )
+        snapshots = await asyncio.gather(
+            *(
+                self.adapter.depth_snapshot(symbol, self.config.snapshot_limit)
+                for symbol in symbols
+            )
+        )
+        books: dict[str, DepthBook] = {}
+        precisions: dict[str, Any] = {}
+        rule_versions: dict[str, str] = {}
+        for symbol, (precision, rules), snapshot in zip(
+            symbols, precision_rows, snapshots
+        ):
+            rule_version = hashlib.sha256(
+                json.dumps(rules, sort_keys=True).encode("utf-8")
+            ).hexdigest()[:16]
+            rules["ruleVersion"] = rule_version
+            self.writer.set_rules(symbol, rules)
+            rule_versions[symbol] = rule_version
+            precisions[symbol] = precision
+            book = DepthBook(symbol, precision)
+            book.apply_snapshot(snapshot)
+            books[symbol] = book
+            self._write_control(
+                symbol,
+                "snapshot",
+                f"lastUpdateId={snapshot['lastUpdateId']}",
+                quality="syncing",
+                rule_version=rule_version,
+            )
+        self._last_error = ""
+        self._status = "collecting"
+        self._bar_poll_task = asyncio.create_task(
+            self._bar_poll_loop(symbols, precisions, rule_versions)
+        )
+        direct_bbo: dict[str, tuple[int, int, int, int]] = {}
+        next_time_sync = time.monotonic()
+        next_compaction = time.monotonic() + self.config.compaction_seconds
+        while not self._stop.is_set() and not self._watchlist_changed.is_set():
+            receive_task = asyncio.create_task(receive_queue.get())
+            changed_task = asyncio.create_task(self._watchlist_changed.wait())
+            done, pending = await asyncio.wait(
+                {receive_task, changed_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+            if changed_task in done and changed_task.result():
+                return
+            receive_ns, raw_or_error = receive_task.result()
+            if isinstance(raw_or_error, BaseException):
+                raise raw_or_error
+            raw = raw_or_error
+            self._last_event_ns = receive_ns
+            self._receive_seq += 1
+            envelope = json.loads(raw)
+            payload = envelope.get("data", envelope)
+            event_type = payload.get("e")
+            symbol = str(payload.get("s") or "").upper()
+            if event_type == "serverShutdown":
+                raise ConnectionError("Binance server shutdown")
+            if symbol not in books:
+                continue
+            exchange_ts_ms = int(payload.get("E") or payload.get("T") or 0)
+            if event_type in {"aggTrade", "trade"}:
+                exchange_ts_ms = int(payload.get("T") or payload.get("E") or 0)
+            elif event_type == "kline" and payload.get("k", {}).get("x"):
+                exchange_ts_ms = int(payload["k"].get("T") or payload.get("E") or 0)
+            common = self._common(
+                symbol,
+                event_type=_event_kind(event_type),
+                receive_ns=receive_ns,
+                exchange_ts_ns=exchange_ts_ms * 1_000_000,
+                source="binance_ws",
+                rule_version=rule_versions[symbol],
+            )
+            precision = precisions[symbol]
+            if event_type == "depthUpdate":
+                bbo = books[symbol].apply_depth(payload)
+                update_id = int(payload["u"])
+                if bbo is not None and update_id > self._last_depth_update_id.get(
+                    symbol, -1
+                ):
+                    self._last_depth_update_id[symbol] = update_id
+                    quality = "unchecked"
+                    if symbol in direct_bbo:
+                        quality = "match" if direct_bbo[symbol] == bbo else "mismatch"
+                    self._write(
+                        {
                             **common,
                             "event_type": "bbo",
                             "event_id": f"{self._session_id}:{self._receive_seq}",
@@ -264,20 +305,22 @@ class L1CollectorService:
                             "ask_price_ticks": bbo[2],
                             "ask_quantity_lots": bbo[3],
                             "quality": quality,
-                        })
-                elif event_type == "bookTicker":
-                    update_id = int(payload.get("u", 0))
-                    if update_id <= self._last_book_ticker_update_id.get(symbol, -1):
-                        continue
-                    self._last_book_ticker_update_id[symbol] = update_id
-                    bbo = (
-                        precision.price_to_ticks(payload["b"]),
-                        precision.quantity_to_lots(payload["B"]),
-                        precision.price_to_ticks(payload["a"]),
-                        precision.quantity_to_lots(payload["A"]),
+                        }
                     )
-                    direct_bbo[symbol] = bbo
-                    self._write({
+            elif event_type == "bookTicker":
+                update_id = int(payload.get("u", 0))
+                if update_id <= self._last_book_ticker_update_id.get(symbol, -1):
+                    continue
+                self._last_book_ticker_update_id[symbol] = update_id
+                bbo = (
+                    precision.price_to_ticks(payload["b"]),
+                    precision.quantity_to_lots(payload["B"]),
+                    precision.price_to_ticks(payload["a"]),
+                    precision.quantity_to_lots(payload["A"]),
+                )
+                direct_bbo[symbol] = bbo
+                self._write(
+                    {
                         **common,
                         "event_type": "book_ticker",
                         "event_id": f"{self._session_id}:{self._receive_seq}",
@@ -288,15 +331,17 @@ class L1CollectorService:
                         "ask_price_ticks": bbo[2],
                         "ask_quantity_lots": bbo[3],
                         "quality": "diagnostic",
-                    })
-                elif event_type in {"aggTrade", "trade"}:
-                    trade_id = int(
-                        payload["a"] if event_type == "aggTrade" else payload["t"]
-                    )
-                    if trade_id <= self._last_trade_id.get(symbol, -1):
-                        continue
-                    self._last_trade_id[symbol] = trade_id
-                    self._write({
+                    }
+                )
+            elif event_type in {"aggTrade", "trade"}:
+                trade_id = int(
+                    payload["a"] if event_type == "aggTrade" else payload["t"]
+                )
+                if trade_id <= self._last_trade_id.get(symbol, -1):
+                    continue
+                self._last_trade_id[symbol] = trade_id
+                self._write(
+                    {
                         **common,
                         "event_type": "trade",
                         "event_id": f"{self._session_id}:{self._receive_seq}",
@@ -305,22 +350,26 @@ class L1CollectorService:
                         "trade_quantity_lots": precision.quantity_to_lots(payload["q"]),
                         "aggressor_side": "SELL" if payload.get("m") else "BUY",
                         "quality": "accepted",
-                    })
-                elif event_type == "markPriceUpdate":
-                    self._write({
+                    }
+                )
+            elif event_type == "markPriceUpdate":
+                self._write(
+                    {
                         **common,
                         "event_type": "mark_price",
                         "event_id": f"{self._session_id}:{self._receive_seq}",
                         "mark_price_ticks": precision.price_to_ticks(payload["p"]),
                         "quality": "accepted",
-                    })
-                elif event_type == "kline" and payload.get("k", {}).get("x"):
-                    kline = payload["k"]
-                    close_time = int(kline["T"])
-                    if close_time <= self._last_bar_close_ms.get(symbol, -1):
-                        continue
-                    self._last_bar_close_ms[symbol] = close_time
-                    self._write({
+                    }
+                )
+            elif event_type == "kline" and payload.get("k", {}).get("x"):
+                kline = payload["k"]
+                close_time = int(kline["T"])
+                if close_time <= self._last_bar_close_ms.get(symbol, -1):
+                    continue
+                self._last_bar_close_ms[symbol] = close_time
+                self._write(
+                    {
                         **common,
                         "event_type": "bar_close",
                         "event_id": f"{self._session_id}:{self._receive_seq}",
@@ -331,13 +380,14 @@ class L1CollectorService:
                         "bar_close_ticks": precision.price_to_ticks(kline["c"]),
                         "bar_volume_lots": precision.quantity_to_lots(kline["v"]),
                         "quality": "accepted",
-                    })
-                if time.monotonic() >= next_time_sync:
-                    await self._record_time_sync(symbols, rule_versions)
-                    next_time_sync = time.monotonic() + self.config.time_sync_seconds
-                if time.monotonic() >= next_compaction:
-                    self._enqueue_maintenance("compact")
-                    next_compaction = time.monotonic() + self.config.compaction_seconds
+                    }
+                )
+            if time.monotonic() >= next_time_sync:
+                await self._record_time_sync(symbols, rule_versions)
+                next_time_sync = time.monotonic() + self.config.time_sync_seconds
+            if time.monotonic() >= next_compaction:
+                self._enqueue_maintenance("compact")
+                next_compaction = time.monotonic() + self.config.compaction_seconds
 
     async def _bar_poll_loop(
         self,
@@ -347,7 +397,9 @@ class L1CollectorService:
     ) -> None:
         while not self._stop.is_set() and not self._watchlist_changed.is_set():
             try:
-                await self._record_latest_closed_bars(symbols, precisions, rule_versions)
+                await self._record_latest_closed_bars(
+                    symbols, precisions, rule_versions
+                )
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 - WS remains authoritative while REST recovers
@@ -384,9 +436,7 @@ class L1CollectorService:
         server_time_ms = int(results[0])
         for symbol, rows in zip(symbols, results[1:]):
             closed_rows = [
-                row
-                for row in rows
-                if len(row) >= 7 and int(row[6]) <= server_time_ms
+                row for row in rows if len(row) >= 7 and int(row[6]) <= server_time_ms
             ]
             if not closed_rows:
                 continue
@@ -398,24 +448,26 @@ class L1CollectorService:
             self._receive_seq += 1
             receive_ns = time.time_ns()
             precision = precisions[symbol]
-            self._write({
-                **self._common(
-                    symbol,
-                    event_type="bar_close",
-                    receive_ns=receive_ns,
-                    exchange_ts_ns=close_time_ms * 1_000_000,
-                    source="rest_kline",
-                    rule_version=rule_versions[symbol],
-                ),
-                "event_id": f"{self._session_id}:{self._receive_seq}",
-                "interval": self.config.interval,
-                "bar_open_ticks": precision.price_to_ticks(row[1]),
-                "bar_high_ticks": precision.price_to_ticks(row[2]),
-                "bar_low_ticks": precision.price_to_ticks(row[3]),
-                "bar_close_ticks": precision.price_to_ticks(row[4]),
-                "bar_volume_lots": precision.quantity_to_lots(row[5]),
-                "quality": "accepted",
-            })
+            self._write(
+                {
+                    **self._common(
+                        symbol,
+                        event_type="bar_close",
+                        receive_ns=receive_ns,
+                        exchange_ts_ns=close_time_ms * 1_000_000,
+                        source="rest_kline",
+                        rule_version=rule_versions[symbol],
+                    ),
+                    "event_id": f"{self._session_id}:{self._receive_seq}",
+                    "interval": self.config.interval,
+                    "bar_open_ticks": precision.price_to_ticks(row[1]),
+                    "bar_high_ticks": precision.price_to_ticks(row[2]),
+                    "bar_low_ticks": precision.price_to_ticks(row[3]),
+                    "bar_close_ticks": precision.price_to_ticks(row[4]),
+                    "bar_volume_lots": precision.quantity_to_lots(row[5]),
+                    "quality": "accepted",
+                }
+            )
 
     async def _stop_bar_poll(self) -> None:
         task = self._bar_poll_task
@@ -439,21 +491,23 @@ class L1CollectorService:
         midpoint = started + (ended - started) // 2
         for symbol in symbols:
             self._receive_seq += 1
-            self._write({
-                **self._common(
-                    symbol,
-                    event_type="control",
-                    receive_ns=ended,
-                    exchange_ts_ns=server_ns,
-                    source="rest_time",
-                    rule_version=rule_versions[symbol],
-                ),
-                "event_id": f"{self._session_id}:{self._receive_seq}",
-                "quality": "time_sync",
-                "clock_offset_ns": server_ns - midpoint,
-                "clock_rtt_ns": ended - started,
-                "message": "time synchronization sample",
-            })
+            self._write(
+                {
+                    **self._common(
+                        symbol,
+                        event_type="control",
+                        receive_ns=ended,
+                        exchange_ts_ns=server_ns,
+                        source="rest_time",
+                        rule_version=rule_versions[symbol],
+                    ),
+                    "event_id": f"{self._session_id}:{self._receive_seq}",
+                    "quality": "time_sync",
+                    "clock_offset_ns": server_ns - midpoint,
+                    "clock_rtt_ns": ended - started,
+                    "message": "time synchronization sample",
+                }
+            )
 
     async def _wait_for_change(self) -> None:
         self._watchlist_changed.clear()
@@ -490,7 +544,9 @@ class L1CollectorService:
             "rule_version": rule_version,
         }
 
-    def _write_control_all(self, symbols: list[str], quality: str, message: str) -> None:
+    def _write_control_all(
+        self, symbols: list[str], quality: str, message: str
+    ) -> None:
         for symbol in symbols:
             self._write_control(symbol, quality, message, quality=quality)
 
@@ -505,20 +561,22 @@ class L1CollectorService:
     ) -> None:
         self._receive_seq += 1
         now = time.time_ns()
-        self._write({
-            **self._common(
-                symbol,
-                event_type="control",
-                receive_ns=now,
-                exchange_ts_ns=0,
-                source="collector",
-                rule_version=rule_version,
-            ),
-            "event_id": f"{self._session_id}:{self._receive_seq}",
-            "quality": quality,
-            "message": message,
-            "payload_json": json.dumps({"kind": kind}),
-        })
+        self._write(
+            {
+                **self._common(
+                    symbol,
+                    event_type="control",
+                    receive_ns=now,
+                    exchange_ts_ns=0,
+                    source="collector",
+                    rule_version=rule_version,
+                ),
+                "event_id": f"{self._session_id}:{self._receive_seq}",
+                "quality": quality,
+                "message": message,
+                "payload_json": json.dumps({"kind": kind}),
+            }
+        )
 
     def _write(self, row: dict[str, Any]) -> None:
         if self._writer_task is None:
@@ -528,7 +586,9 @@ class L1CollectorService:
         try:
             self._write_queue.put_nowait(("write", row))
         except asyncio.QueueFull as exc:
-            raise RuntimeError("L1 storage queue is full; collection cannot remain lossless") from exc
+            raise RuntimeError(
+                "L1 storage queue is full; collection cannot remain lossless"
+            ) from exc
 
     def _enqueue_maintenance(self, command: str) -> None:
         if self._writer_task is None:
@@ -572,7 +632,9 @@ class L1CollectorService:
 
     def _check_writer(self) -> None:
         if self._writer_error is not None:
-            raise RuntimeError(f"L1 storage writer failed: {self._writer_error}") from self._writer_error
+            raise RuntimeError(
+                f"L1 storage writer failed: {self._writer_error}"
+            ) from self._writer_error
         if self._writer_task is not None and self._writer_task.done():
             error = self._writer_task.exception()
             if error is not None:
@@ -605,7 +667,9 @@ class L1CollectorService:
     def _load_watchlist(self) -> None:
         try:
             payload = json.loads(self.config.watchlist_path.read_text(encoding="utf-8"))
-            self._watchlist = {_normalize_symbol(item) for item in payload.get("symbols", [])}
+            self._watchlist = {
+                _normalize_symbol(item) for item in payload.get("symbols", [])
+            }
         except (FileNotFoundError, json.JSONDecodeError, ValueError):
             return
 
@@ -625,6 +689,20 @@ def _normalize_symbol(symbol: str) -> str:
     if not _SYMBOL_RE.fullmatch(normalized):
         raise ValueError(f"Invalid market-data symbol: {symbol!r}")
     return normalized
+
+
+async def _receive_stream(
+    websocket: Any,
+    queue: asyncio.Queue[tuple[int, str | BaseException]],
+) -> None:
+    try:
+        while True:
+            raw = await websocket.recv()
+            await queue.put((time.time_ns(), raw))
+    except asyncio.CancelledError:
+        raise
+    except BaseException as exc:  # noqa: BLE001 - forward connection failure to supervisor
+        await queue.put((time.time_ns(), exc))
 
 
 def _event_kind(event_type: str | None) -> str:

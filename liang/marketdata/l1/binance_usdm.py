@@ -13,7 +13,7 @@ from liang.network import ensure_binance_no_proxy
 
 
 FUTURES_REST_URL = "https://fapi.binance.com"
-FUTURES_WS_URL = "wss://fstream.binance.com/stream"
+FUTURES_WS_URL = "wss://fstream.binance.com"
 
 
 class SequenceGap(RuntimeError):
@@ -90,7 +90,9 @@ class DepthBook:
 
     def _validate_book(self, source: str) -> None:
         if not self.bids or not self.asks:
-            raise SequenceGap(f"{self.symbol}: {source} left one side of the book empty")
+            raise SequenceGap(
+                f"{self.symbol}: {source} left one side of the book empty"
+            )
         best_bid = max(self.bids)
         best_ask = min(self.asks)
         if best_bid >= best_ask:
@@ -131,7 +133,9 @@ class BinanceUsdmL1Adapter:
             raise ValueError("Unexpected Binance response for /fapi/v1/klines")
         return payload
 
-    async def precision(self, symbol: str) -> tuple[InstrumentPrecision, dict[str, Any]]:
+    async def precision(
+        self, symbol: str
+    ) -> tuple[InstrumentPrecision, dict[str, Any]]:
         payload = await self.exchange_info(symbol)
         symbols = payload.get("symbols") or []
         if not symbols:
@@ -145,24 +149,37 @@ class BinanceUsdmL1Adapter:
             "tickSize": str(Decimal(tick).normalize()),
             "stepSize": str(Decimal(lot).normalize()),
             "minNotional": str(
-                Decimal((filters.get("MIN_NOTIONAL") or {}).get("notional", "0")).normalize()
+                Decimal(
+                    (filters.get("MIN_NOTIONAL") or {}).get("notional", "0")
+                ).normalize()
             ),
             "pricePrecision": row.get("pricePrecision"),
             "quantityPrecision": row.get("quantityPrecision"),
         }
         return precision, rules
 
-    def stream_url(self, symbols: list[str], interval: str) -> str:
-        streams: list[str] = []
+    def stream_urls(self, symbols: list[str], interval: str) -> dict[str, str]:
+        public_streams: list[str] = []
+        market_streams: list[str] = []
         for symbol in sorted({item.lower() for item in symbols}):
-            streams.extend([
-                f"{symbol}@depth@100ms",
-                f"{symbol}@bookTicker",
-                f"{symbol}@trade",
-                f"{symbol}@markPrice@1s",
-                f"{symbol}@kline_{interval}",
-            ])
-        return f"{self.ws_url}?streams={'/'.join(streams)}"
+            public_streams.extend(
+                [
+                    f"{symbol}@depth@100ms",
+                    f"{symbol}@bookTicker",
+                ]
+            )
+            market_streams.extend(
+                [
+                    f"{symbol}@aggTrade",
+                    f"{symbol}@markPrice@1s",
+                    f"{symbol}@kline_{interval}",
+                ]
+            )
+        base_url = self.ws_url.removesuffix("/stream").rstrip("/")
+        return {
+            "public": f"{base_url}/public/stream?streams={'/'.join(public_streams)}",
+            "market": f"{base_url}/market/stream?streams={'/'.join(market_streams)}",
+        }
 
     async def _get(self, path: str, params: dict[str, Any] | None) -> dict[str, Any]:
         payload = await self._request(path, params)

@@ -19,7 +19,8 @@ must never overwrite exchange order or position state.
 ```text
 Binance USD-M REST depth snapshot + once-per-bar closed-kline reconcile
           +
-diff-depth / bookTicker / raw trade / optional markPrice and kline WS
+/public/stream: diff-depth + bookTicker
+/market/stream: aggTrade + markPrice + kline
           |
           v
 sequence check -> local receive timestamp -> bounded writer queue
@@ -32,12 +33,12 @@ validated MarketEvent replay -> L1ObservedLiquidityMatcher -> standard report
 ```
 
 Diff-depth-derived BBO is authoritative. `bookTicker` is stored only as a diagnostic
-comparison stream. Raw `trade` is used instead of relying on aggregate-trade delivery;
-it preserves a stable exchange trade ID and is the observed input for passive fills.
-Closed bars are reconciled from REST once per configured bar interval, off the WS
-receive path, and deduplicated against any kline WS close. Each persisted row includes
-exchange time, local receive time, local receive sequence, collection session/segment,
-exchange update/trade ID, and integer tick/lot values.
+comparison stream. The documented USD-M `aggTrade` stream supplies observed trades
+and a stable aggregate-trade ID for passive fills. Closed bars are reconciled from
+REST once per configured bar interval, off the WS receive path, and deduplicated
+against any kline WS close. Each persisted row includes exchange time, local receive
+time, local receive sequence, collection session/segment, exchange update/trade ID,
+and integer tick/lot values.
 
 ## Storage
 
@@ -93,6 +94,11 @@ Direct exchange connectivity remains the default. In a network that requires an
 explicit proxy, set `LIANG_MARKETDATA_PROXY=http://127.0.0.1:7897` or pass
 `l1 collect --proxy-url ...`; REST snapshots and WebSocket streams then use the same
 proxy. Proxy credentials must remain outside the repository.
+
+Binance USD-M separates streams by path. Depth and book ticker subscriptions use
+`/public/stream`; aggregate trade, mark price, and kline subscriptions use
+`/market/stream`. Combining both groups on the legacy `/stream` path can acknowledge
+the subscriptions while leaving the market-derived streams silent.
 
 The same status and watchlist controls are available in the backtest data center.
 
