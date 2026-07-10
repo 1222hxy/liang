@@ -24,6 +24,7 @@ from ..types import (
     PositionView,
     normalize_order_intent,
     order_ticket_accepted,
+    snapshot_order_view,
 )
 from ..validation import (
     L1_ORDER_CAPABILITIES,
@@ -395,6 +396,7 @@ class EventOrderGateway(OrderGatewayLike):
                 event_type="REJECTED", status=OrderStatus.REJECTED,
                 symbol=view.symbol, side=view.side, order_type=view.type,
                 price=view.price, quantity=view.orig_qty, reason=reason,
+                order_view=snapshot_order_view(view),
             ))
             return self._ticket(view)
         self._sequence += 1
@@ -426,6 +428,7 @@ class EventOrderGateway(OrderGatewayLike):
             event_type="SUBMITTED", status=OrderStatus.SUBMITTING,
             symbol=view.symbol, side=view.side, order_type=view.type,
             price=view.price, quantity=view.orig_qty, reason="place",
+            order_view=snapshot_order_view(view),
         ))
         return self._ticket(view)
 
@@ -509,6 +512,7 @@ class EventOrderGateway(OrderGatewayLike):
                     status=OrderStatus.EXPIRED, symbol=view.symbol, side=view.side,
                     order_type=view.type, price=view.price,
                     quantity=view.executed_qty or view.orig_qty, reason="end-of-data",
+                    order_view=snapshot_order_view(view),
                 ))
 
     def _validate_backend_intent(
@@ -728,6 +732,7 @@ class EventOrderGateway(OrderGatewayLike):
             status=view.status, symbol=view.symbol, side=view.side,
             order_type=view.type, price=view.price,
             quantity=view.executed_qty or view.orig_qty, reason=reason,
+            order_view=snapshot_order_view(view),
         ))
 
     @staticmethod
@@ -831,6 +836,7 @@ def run_l1_backtest(
             on_progress(index + 1, total)
 
     gateway.expire_all(data.now)
+    dispatcher.dispatch_once()
     return L1RuntimeResult(
         final_capital=account.equity(last_mark),
         equity_series=equity_series,

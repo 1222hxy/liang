@@ -80,6 +80,8 @@ def finalize_futures_result(
     markers: list[dict[str, Any]],
     orders: list[dict[str, Any]],
     indicator_accum: dict[str, list[dict[str, Any]]],
+    *,
+    mark_price_audit: dict[str, Any] | None = None,
 ) -> FuturesEngineResult:
     """Build the normalized futures result without owning an execution loop."""
     initial = config.initial_capital
@@ -106,6 +108,17 @@ def finalize_futures_result(
         "totalReturn": round(total_return, 6),
         **stats,
     }
+    mark_audit = dict(mark_price_audit or {})
+    mark_bar_count = int(mark_audit.get("barCount", 0))
+    mark_fallback_count = int(mark_audit.get("fallbackBarCount", 0))
+    mark_fallback_ratio = (
+        float(mark_audit.get("fallbackRatio", 0.0))
+        if mark_bar_count else 0.0
+    )
+    mark_fallback = bool(
+        mark_fallback_count
+        or config.mark_price_metadata.get("fallback", not config.mark_price_bars)
+    )
     futures = {
         "market": "futures",
         "leverage": round(config.leverage, 4),
@@ -119,8 +132,11 @@ def finalize_futures_result(
         "totalLiquidationFees": round(account.total_liquidation_fees, 8),
         "liquidationModelled": bool(account.maintenance_brackets),
         "bracketSource": config.bracket_metadata.get("source", "engine-default"),
-        "markPriceSource": config.mark_price_metadata.get("source", "ordinary-close-fallback"),
-        "markPriceFallback": bool(config.mark_price_metadata.get("fallback", not config.mark_price_bars)),
+        "markPriceSource": config.mark_price_metadata.get("source", "ordinary-ohlc-fallback"),
+        "markPriceFallback": mark_fallback,
+        "markPriceBarCount": mark_bar_count,
+        "markPriceFallbackBarCount": mark_fallback_count,
+        "markPriceFallbackRatio": round(mark_fallback_ratio, 8),
         "maxLeverageUsed": round(account.max_leverage_used, 6),
     }
     return FuturesEngineResult(

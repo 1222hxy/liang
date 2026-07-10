@@ -48,17 +48,36 @@ def normalize_brackets(rows: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
 class MarkPriceSchedule:
     def __init__(self, bars: Iterable[dict[str, Any]] = ()) -> None:
         self._bars = {int(row["time"]): row for row in bars}
+        self._bar_count = 0
+        self._fallback_bar_count = 0
 
     def at(self, ordinary_bar: dict[str, Any]) -> dict[str, float]:
+        self._bar_count += 1
         row = self._bars.get(int(ordinary_bar["time"]))
         if row is None:
-            close = float(ordinary_bar["close"])
-            return {"open": close, "high": close, "low": close, "close": close}
+            self._fallback_bar_count += 1
+            return {
+                "open": float(ordinary_bar["open"]),
+                "high": float(ordinary_bar["high"]),
+                "low": float(ordinary_bar["low"]),
+                "close": float(ordinary_bar["close"]),
+            }
         return {
             "open": float(row["open"]),
             "high": float(row["high"]),
             "low": float(row["low"]),
             "close": float(row["close"]),
+        }
+
+    def audit(self) -> dict[str, int | float]:
+        ratio = (
+            self._fallback_bar_count / self._bar_count
+            if self._bar_count else 0.0
+        )
+        return {
+            "barCount": self._bar_count,
+            "fallbackBarCount": self._fallback_bar_count,
+            "fallbackRatio": ratio,
         }
 
 

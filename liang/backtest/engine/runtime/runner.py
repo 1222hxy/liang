@@ -149,6 +149,8 @@ def run_runtime_backtest(bars: list[dict[str, Any]], strategy: Any, config: Futu
             gateway.expire_all(now=time)
             if account.position is not None:
                 gateway.force_close(bar, broker, close, "end-of-range", volume, index)
+            dispatcher.dispatch_once()
+            gateway.expire_all(now=time)
         else:
             if not initialized:
                 initialize = getattr(strategy, "initialize_context", None)
@@ -180,6 +182,7 @@ def run_runtime_backtest(bars: list[dict[str, Any]], strategy: Any, config: Futu
     result = finalize_futures_result(
         account, config, equity_series, drawdown_series, exposure_series,
         leverage_series, gateway.markers, gateway.order_records, indicator_accum,
+        mark_price_audit=marks.audit(),
     )
     result.events.extend(dispatcher.report_events)
     result.events.sort(key=lambda event: int(event.get("time", 0)))

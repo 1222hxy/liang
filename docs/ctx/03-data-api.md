@@ -123,7 +123,7 @@ funding = ctx.data.funding_rate()
 - 配置历史 mark-price K 线时，回测 `mark_price()` 返回与普通 bar 开盘时间对齐的
   mark close；
 - mark K 线缺失时退化为普通 close，报告用 `markPriceFallback=true` 和
-  `markPriceSource="ordinary-close-fallback"` 明确标注；
+  `markPriceSource="ordinary-ohlc-fallback"` 明确标注，并报告 fallback bar 数量与比例；
 - 开启历史 funding 模型时，回测 `funding_rate()` 返回当前决策点最近已生效的
   结算费率，不暴露未来费率；
 - Binance 历史回测会加载并缓存 funding；缓存缺失且网络失败时明确报错；

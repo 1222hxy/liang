@@ -192,6 +192,11 @@ class OrderView:
     tags: list[str] = field(default_factory=list)
 
 
+def snapshot_order_view(view: OrderView) -> OrderView:
+    """Copy an order state for an event without sharing mutable tag storage."""
+    return replace(view, tags=list(view.tags))
+
+
 @dataclass
 class OrderTicket:
     """Returned the instant an order is submitted — a *tracking handle*, not a fill.
@@ -320,6 +325,7 @@ class OrderEvent:
     quantity: float = 0.0
     reason: str = ""
     engine_order_id: str = ""                   # internal primary key (event-log / recovery)
+    order_view: OrderView | None = field(default=None, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
         return {

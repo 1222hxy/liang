@@ -30,6 +30,7 @@ from ..types import (
     OrderView,
     normalize_order_intent,
     order_ticket_accepted,
+    snapshot_order_view,
 )
 from ..validation import (
     LIVE_ORDER_CAPABILITIES,
@@ -441,6 +442,7 @@ class LiveOrderGateway(OrderGatewayLike):
             price=view.price,
             quantity=view.executed_qty or view.orig_qty,
             reason=reason,
+            order_view=snapshot_order_view(view),
         ))
 
     def _apply_response_quantities(

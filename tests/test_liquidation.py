@@ -1,8 +1,14 @@
 from __future__ import annotations
 
+import json
+
 import pytest
 
-from liang.backtest.binance_data import fetch_leverage_brackets, fetch_mark_price_klines
+from liang.backtest.binance_data import (
+    MarkPriceDataUnavailableError,
+    fetch_leverage_brackets,
+    fetch_mark_price_klines,
+)
 from liang.backtest.engine.broker import CostModel, ExchangeRules, Fill
 from liang.backtest.engine.futures import FuturesEngineConfig, run_futures_backtest
 from liang.backtest.engine.futures.position import FuturesAccount
@@ -138,6 +144,68 @@ def test_mark_price_not_last_price_drives_liquidation():
     assert result.futures["liquidationCount"] == 1
 
 
+def _fallback_config(leverage: float) -> FuturesEngineConfig:
+    config = _config(leverage)
+    config.mark_price_bars = []
+    config.mark_price_metadata = {
+        "source": "ordinary-ohlc-fallback",
+        "fallback": True,
+    }
+    return config
+
+
+def test_ordinary_ohlc_fallback_detects_intrabar_liquidation():
+    bars = _bars()
+    bars[1].update({"open": 100.0, "high": 101.0, "low": 95.0, "close": 100.0})
+
+    result = run_futures_backtest(
+        bars, _LeveragedLong({"leverage": 20.0}), _fallback_config(20.0),
+    )
+
+    assert result.futures["liquidationCount"] == 1
+    assert result.futures["markPriceFallbackBarCount"] == len(bars)
+    assert result.futures["markPriceFallbackRatio"] == 1.0
+
+
+class _OpenThenFlatten(Strategy):
+    market = "futures"
+
+    def prepare(self, bars):
+        return None
+
+    def decide(self, ctx: StrategyContext) -> TargetPosition:
+        return TargetPosition(
+            target_fraction=20.0 if ctx.index == 0 else 0.0,
+            reason="target-flat" if ctx.index > 0 else "open",
+        )
+
+
+def test_ordinary_ohlc_fallback_does_not_use_current_close_as_open():
+    bars = _bars()
+    bars[2].update({"open": 100.0, "high": 101.0, "low": 99.0, "close": 94.0})
+
+    result = run_futures_backtest(
+        bars, _OpenThenFlatten({}), _fallback_config(20.0),
+    )
+
+    assert result.futures["liquidationCount"] == 0
+    assert result.trades[0]["exitReason"] == "target-flat"
+    assert result.trades[0]["exitPrice"] == 100.0
+
+
+def test_partial_mark_data_reports_fallback_bar_ratio():
+    config = _config(3.0)
+    config.mark_price_bars = [_marks(95.0)[0], _marks(95.0)[2]]
+    result = run_futures_backtest(
+        _bars(), _LeveragedLong({"leverage": 3.0}), config,
+    )
+
+    assert result.futures["markPriceFallback"] is True
+    assert result.futures["markPriceBarCount"] == 3
+    assert result.futures["markPriceFallbackBarCount"] == 1
+    assert result.futures["markPriceFallbackRatio"] == pytest.approx(1 / 3)
+
+
 def test_liquidation_price_matches_demo_formula_fixture_within_one_percent():
     account = FuturesAccount(
         initial_capital=10_000.0,
@@ -203,6 +271,57 @@ def test_mark_price_cache_updates_only_the_tail(tmp_path):
     )
     assert gateway.calls[-1]["start_time"] == 300_001
     assert [bar["time"] for bar in second["bars"]] == [0, 300, 600]
+
+
+def test_disjoint_mark_requests_do_not_claim_the_gap(tmp_path):
+    june = 150 * 24 * 60 * 60 * 1000
+    gateway = _MarkGateway([
+        _mark_row(0, 100.0),
+        _mark_row(300_000, 101.0),
+        _mark_row(june, 110.0),
+        _mark_row(june + 300_000, 111.0),
+    ])
+    fetch_mark_price_klines(
+        "BTCUSDT", "5m", 0, 300, output_dir=tmp_path, gateway=gateway,
+    )
+    fetch_mark_price_klines(
+        "BTCUSDT", "5m", june, june + 300_000,
+        output_dir=tmp_path, gateway=gateway,
+    )
+
+    cached = json.loads(
+        (tmp_path / "BTCUSDT-5m.json").read_text(encoding="utf-8")
+    )
+    assert cached["metadata"]["coverageRanges"] == [
+        [0, 300_000],
+        [june, june + 300_000],
+    ]
+
+    gateway.rows = []
+    march = 60 * 24 * 60 * 60 * 1000
+    with pytest.raises(MarkPriceDataUnavailableError, match="No mark-price bars returned"):
+        fetch_mark_price_klines(
+            "BTCUSDT", "5m", march, march + 300,
+            output_dir=tmp_path, gateway=gateway,
+        )
+
+
+def test_empty_mark_tail_does_not_advance_cache_coverage(tmp_path):
+    gateway = _MarkGateway([_mark_row(0, 100.0), _mark_row(300_000, 101.0)])
+    fetch_mark_price_klines(
+        "BTCUSDT", "5m", 0, 300, output_dir=tmp_path, gateway=gateway,
+    )
+    gateway.rows = []
+
+    with pytest.raises(MarkPriceDataUnavailableError, match="No mark-price bars returned"):
+        fetch_mark_price_klines(
+            "BTCUSDT", "5m", 0, 600, output_dir=tmp_path, gateway=gateway,
+        )
+
+    cached = json.loads(
+        (tmp_path / "BTCUSDT-5m.json").read_text(encoding="utf-8")
+    )
+    assert cached["metadata"]["coverageRanges"] == [[0, 300_000]]
 
 
 class _BracketAdapter:

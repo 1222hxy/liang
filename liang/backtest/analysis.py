@@ -423,7 +423,7 @@ def _load_futures_risk_data(
         mark_bars = marks["bars"]
     except MarkPriceDataUnavailableError as exc:
         mark_metadata = {
-            "source": "ordinary-close-fallback",
+            "source": "ordinary-ohlc-fallback",
             "fallback": True,
             "reason": str(exc),
         }
@@ -1636,7 +1636,7 @@ def build_analysis_report(
             },
             "markBars": [],
             "markMetadata": {
-                "source": "ordinary-close-fallback",
+                "source": "ordinary-ohlc-fallback",
                 "fallback": True,
                 "reason": "historical mark-price bars were not supplied",
             },
@@ -1916,6 +1916,9 @@ def _augment_futures_report(
         "bracketSource": futures_summary.get("bracketSource"),
         "markPriceSource": futures_summary.get("markPriceSource"),
         "markPriceFallback": futures_summary.get("markPriceFallback", True),
+        "markPriceBarCount": futures_summary.get("markPriceBarCount", 0),
+        "markPriceFallbackBarCount": futures_summary.get("markPriceFallbackBarCount", 0),
+        "markPriceFallbackRatio": futures_summary.get("markPriceFallbackRatio", 0.0),
     })
     report["costAudit"]["totalFunding"] = futures_summary.get("totalFunding", 0.0)
     report["costAudit"]["totalLiquidationFees"] = futures_summary.get("totalLiquidationFees", 0.0)

@@ -256,6 +256,34 @@ def test_callback_registration_and_order_dispatch_contract_is_shared(backend):
     assert all(item[2] == ticket.engine_order_id for item in observed)
 
 
+def test_duplicate_client_order_id_rejection_callback_uses_rejected_order_snapshot(backend):
+    observed = []
+    backend.ctx.on("order_update", lambda _ctx, order: observed.append(order))
+    intent = OrderIntent(
+        symbol=_SYMBOL,
+        side="BUY",
+        type="LIMIT",
+        quantity=1.0,
+        price=90.0,
+        client_order_id="same-id",
+    )
+    original = backend.ctx.orders.place(intent)
+    duplicate = backend.ctx.orders.place(intent)
+
+    RuntimeEventDispatcher(backend.gateway, backend.ctx).dispatch_once()
+
+    rejected = [item for item in observed if item.status is OrderStatus.REJECTED]
+    assert duplicate.accepted is False
+    assert len(rejected) == 1
+    assert rejected[0].engine_order_id == duplicate.engine_order_id
+    assert rejected[0].engine_order_id != original.engine_order_id
+    assert rejected[0].reject_reason == "duplicate-client-order-id"
+    canonical = backend.gateway.get("same-id")
+    assert canonical is not None
+    assert canonical.engine_order_id == original.engine_order_id
+    assert canonical.status is not OrderStatus.REJECTED
+
+
 def test_callback_registration_rejects_unknown_event(backend):
     with pytest.raises(ValueError, match="fill.*order_update"):
         backend.ctx.on("trade", lambda ctx, event: None)

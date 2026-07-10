@@ -60,6 +60,8 @@ class _ProtectAfterFill:
 
     def on_fill(self, ctx, fill) -> None:
         self.observed.append(("fill", fill.fill_id))
+        if fill.role != "open":
+            return
         ctx.orders.place(OrderIntent(
             symbol=ctx.symbol,
             side="SELL",
@@ -94,7 +96,7 @@ def test_fill_callback_places_protective_order_without_recursive_dispatch():
         event for event in runtime.order_events
         if event["eventType"] == "SUBMITTED"
     ]
-    assert len(fills) == 1
+    assert len(fills) == 2
     assert len(submitted) == 2
     assert submitted[1]["time"] > submitted[0]["time"]
     assert any(
@@ -177,7 +179,7 @@ def test_callback_error_is_reported_without_rolling_back_fill_or_stopping_run():
         event for event in runtime.result.events
         if event["eventType"] == "CALLBACK_ERROR"
     ]
-    assert len(errors) == 1
+    assert len(errors) == len(runtime.order_fills) == 2
     assert errors[0]["errorType"] == "RuntimeError"
     assert errors[0]["error"] == "callback exploded"
     assert len(runtime.result.equity_series) == len(_bars())
@@ -197,6 +199,37 @@ def test_callback_replay_is_deterministic():
     assert first.order_fills == second.order_fills
     assert first.result.events == second.result.events
     assert first_strategy.observed == second_strategy.observed
+
+
+def test_last_bar_forced_close_fill_is_dispatched_before_runtime_returns():
+    class HoldThroughEnd:
+        params = {}
+
+        def __init__(self) -> None:
+            self.fill_roles: list[str] = []
+            self.placed = False
+
+        def prepare(self, bars) -> None:
+            pass
+
+        def initialize(self, ctx) -> None:
+            ctx.on("fill", lambda _ctx, fill: self.fill_roles.append(fill.role))
+
+        def on_bar(self, ctx) -> None:
+            if not self.placed:
+                self.placed = True
+                ctx.orders.place(OrderIntent(
+                    symbol=ctx.symbol,
+                    side="BUY",
+                    type="MARKET",
+                    quantity=1.0,
+                ))
+
+    strategy = HoldThroughEnd()
+    runtime = run_runtime_backtest(_bars(3), strategy, _config(), symbol="BTCUSDT")
+
+    assert len(runtime.order_fills) == 2
+    assert strategy.fill_roles == ["open", "close"]
 
 
 def test_dispatcher_skips_old_events_registered_after_no_callback_fast_path():

@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
 from typing import Any
 
-from .types import FillView, OrderEvent, OrderView
+from .types import FillView, OrderEvent, OrderView, snapshot_order_view
 
 
 class RuntimeEventDispatcher:
@@ -72,14 +71,8 @@ class RuntimeEventDispatcher:
                     })
 
     def _order_view(self, event: OrderEvent) -> OrderView:
-        current = self._gateway.get(event.client_order_id)
-        if current is not None:
-            return replace(
-                current,
-                status=event.status,
-                updated_at=event.time,
-                price=event.price if event.price is not None else current.price,
-            )
+        if event.order_view is not None:
+            return snapshot_order_view(event.order_view)
         return OrderView(
             client_order_id=event.client_order_id,
             engine_order_id=event.engine_order_id,

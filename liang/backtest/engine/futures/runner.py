@@ -158,6 +158,7 @@ def run_futures_backtest(bars: list[dict[str, Any]], strategy: Strategy,
     return finalize_futures_result(
         account, config, equity_series, drawdown_series, exposure_series,
         leverage_series, markers, orders, indicator_accum,
+        mark_price_audit=marks.audit(),
     )
 
 

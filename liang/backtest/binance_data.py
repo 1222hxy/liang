@@ -144,6 +144,77 @@ def _run_async(factory: Callable[[], Awaitable[_T]]) -> _T:
     return result[0]
 
 
+def _merge_coverage_ranges(ranges: list[list[int]]) -> list[list[int]]:
+    normalized = sorted(
+        ([int(item[0]), int(item[1])] for item in ranges if len(item) == 2),
+        key=lambda item: item[0],
+    )
+    merged: list[list[int]] = []
+    for start, end in normalized:
+        if end < start:
+            raise ValueError(f"invalid coverage range [{start}, {end}]")
+        if merged and start <= merged[-1][1] + 1:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([start, end])
+    return merged
+
+
+def _uncovered_ranges(
+    ranges: list[list[int]],
+    start: int,
+    end: int,
+) -> list[list[int]]:
+    missing: list[list[int]] = []
+    cursor = start
+    for covered_start, covered_end in _merge_coverage_ranges(ranges):
+        if covered_end < cursor:
+            continue
+        if covered_start > end:
+            break
+        if covered_start > cursor:
+            missing.append([cursor, min(end, covered_start - 1)])
+        cursor = max(cursor, covered_end + 1)
+        if cursor > end:
+            break
+    if cursor <= end:
+        missing.append([cursor, end])
+    return missing
+
+
+def _coverage_bounds(metadata: dict[str, Any], ranges: list[list[int]]) -> None:
+    metadata["coverageRanges"] = ranges
+    metadata["coverageStartTime"] = ranges[0][0] if ranges else None
+    metadata["coverageEndTime"] = ranges[-1][1] if ranges else None
+
+
+def _cluster_timestamp_ranges(
+    timestamps: list[int],
+    *,
+    maximum_step: int,
+    legacy_start: int | None = None,
+    legacy_end: int | None = None,
+) -> list[list[int]]:
+    """Conservatively recover disjoint coverage from legacy single-range caches."""
+    if not timestamps:
+        return []
+    clusters: list[list[int]] = [[timestamps[0], timestamps[0]]]
+    for timestamp in timestamps[1:]:
+        if timestamp - clusters[-1][1] <= maximum_step:
+            clusters[-1][1] = timestamp
+        else:
+            clusters.append([timestamp, timestamp])
+    if legacy_start is not None and timestamps[0] - legacy_start <= maximum_step:
+        clusters[0][0] = legacy_start
+    if legacy_end is not None and legacy_end - timestamps[-1] <= maximum_step:
+        clusters[-1][1] = legacy_end
+    return _merge_coverage_ranges(clusters)
+
+
+def _funding_mark_price(value: Any) -> float | None:
+    return None if value in (None, "") else float(value)
+
+
 def _empty_funding_cache(symbol: str) -> dict[str, Any]:
     return {
         "metadata": {
@@ -151,6 +222,7 @@ def _empty_funding_cache(symbol: str) -> dict[str, Any]:
             "settlementIntervalHours": FUNDING_DEFAULT_INTERVAL_HOURS,
             "coverageStartTime": None,
             "coverageEndTime": None,
+            "coverageRanges": [],
             "updatedAt": None,
             "source": "binance-usdm-public-rest",
         },
@@ -174,9 +246,31 @@ def _read_funding_cache(path: Path, symbol: str) -> dict[str, Any] | None:
             normalized.append({
                 "fundingTime": int(row["fundingTime"]),
                 "fundingRate": float(row["fundingRate"]),
-                "markPrice": float(row.get("markPrice") or 0.0),
+                "markPrice": _funding_mark_price(row.get("markPrice")),
             })
         payload["rates"] = sorted(normalized, key=lambda item: item["fundingTime"])
+        raw_ranges = metadata.get("coverageRanges")
+        if raw_ranges is None:
+            interval_ms = int(metadata.get(
+                "settlementIntervalHours", FUNDING_DEFAULT_INTERVAL_HOURS
+            )) * 60 * 60 * 1000
+            ranges = _cluster_timestamp_ranges(
+                [row["fundingTime"] for row in payload["rates"]],
+                maximum_step=interval_ms,
+                legacy_start=(
+                    int(metadata["coverageStartTime"])
+                    if metadata.get("coverageStartTime") is not None else None
+                ),
+                legacy_end=(
+                    int(metadata["coverageEndTime"])
+                    if metadata.get("coverageEndTime") is not None else None
+                ),
+            )
+        elif not isinstance(raw_ranges, list):
+            raise TypeError("coverageRanges must be a list")
+        else:
+            ranges = _merge_coverage_ranges(raw_ranges)
+        _coverage_bounds(metadata, ranges)
         return payload
     except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
         raise FundingDataUnavailableError(f"Invalid funding cache {path}: {exc}") from exc
@@ -211,7 +305,7 @@ def _normalize_funding_rows(rows: list[Any]) -> list[dict[str, Any]]:
         normalized.append({
             "fundingTime": int(row["fundingTime"]),
             "fundingRate": float(row["fundingRate"]),
-            "markPrice": float(row.get("markPrice") or 0.0),
+            "markPrice": _funding_mark_price(row.get("markPrice")),
         })
     return sorted(normalized, key=lambda item: item["fundingTime"])
 
@@ -239,15 +333,9 @@ def fetch_funding_rates(
     cached = _read_funding_cache(cache_path, normalized_symbol)
     payload = cached or _empty_funding_cache(normalized_symbol)
     metadata = payload["metadata"]
-    coverage_start = metadata.get("coverageStartTime")
-    coverage_end = metadata.get("coverageEndTime")
-
-    if cached is not None and coverage_start is not None and start_ms < int(coverage_start):
-        raise FundingDataUnavailableError(
-            f"Funding cache {cache_path} starts at {coverage_start}, "
-            f"before-request backfill is disabled for requested start {start_ms}."
-        )
-    if coverage_end is not None and int(coverage_end) >= end_ms:
+    coverage_ranges = _merge_coverage_ranges(metadata.get("coverageRanges", []))
+    missing_ranges = _uncovered_ranges(coverage_ranges, start_ms, end_ms)
+    if not missing_ranges:
         return {
             "metadata": dict(metadata),
             "rates": [
@@ -258,7 +346,6 @@ def fetch_funding_rates(
         }
 
     public = gateway or futures_public_rest_gateway()
-    fetch_start = start_ms if coverage_end is None else max(start_ms, int(coverage_end) + 1)
     try:
         if cached is None:
             info = _run_async(lambda: public.funding_info())
@@ -267,53 +354,60 @@ def fetch_funding_rates(
             )
 
         fetched: list[dict[str, Any]] = []
-        cursor = fetch_start
-        while cursor <= end_ms:
-            page = _normalize_funding_rows(_run_async(lambda cursor=cursor: public.funding_rate(
-                symbol=normalized_symbol,
-                limit=FUNDING_PAGE_LIMIT,
-                start_time=cursor,
-                end_time=end_ms,
-            )))
-            if not page:
-                break
-            fetched.extend(page)
-            last_time = int(page[-1]["fundingTime"])
-            if len(page) < FUNDING_PAGE_LIMIT or last_time >= end_ms:
-                break
-            if last_time < cursor:
+        completed_ranges: list[list[int]] = []
+        for missing_start, missing_end in missing_ranges:
+            range_rows: list[dict[str, Any]] = []
+            cursor = missing_start
+            while cursor <= missing_end:
+                page = _normalize_funding_rows(_run_async(
+                    lambda cursor=cursor, missing_end=missing_end: public.funding_rate(
+                        symbol=normalized_symbol,
+                        limit=FUNDING_PAGE_LIMIT,
+                        start_time=cursor,
+                        end_time=missing_end,
+                    )
+                ))
+                page = [
+                    row for row in page
+                    if cursor <= int(row["fundingTime"]) <= missing_end
+                ]
+                if not page:
+                    break
+                range_rows.extend(page)
+                last_time = int(page[-1]["fundingTime"])
+                if len(page) < FUNDING_PAGE_LIMIT or last_time >= missing_end:
+                    break
+                if last_time < cursor:
+                    raise FundingDataUnavailableError(
+                        "Binance funding pagination did not advance."
+                    )
+                cursor = last_time + 1
+            if not range_rows:
                 raise FundingDataUnavailableError(
-                    "Binance funding pagination did not advance."
+                    f"No funding rates returned for {normalized_symbol} "
+                    f"from {missing_start} to {missing_end}."
                 )
-            cursor = last_time + 1
+            fetched.extend(range_rows)
+            completed_ranges.append([missing_start, missing_end])
 
         merged = {
             int(row["fundingTime"]): row
             for row in [*payload["rates"], *fetched]
         }
         payload["rates"] = [merged[key] for key in sorted(merged)]
-        metadata["coverageStartTime"] = (
-            start_ms if coverage_start is None else int(coverage_start)
-        )
-        metadata["coverageEndTime"] = end_ms
+        coverage_ranges = _merge_coverage_ranges([
+            *coverage_ranges, *completed_ranges,
+        ])
+        _coverage_bounds(metadata, coverage_ranges)
         metadata["updatedAt"] = int(time.time())
         _write_funding_cache(cache_path, payload)
     except FundingDataUnavailableError:
         raise
     except Exception as exc:
-        if (
-            cached is not None
-            and coverage_start is not None
-            and coverage_end is not None
-            and int(coverage_start) <= start_ms
-            and int(coverage_end) >= end_ms
-        ):
-            pass
-        else:
-            raise FundingDataUnavailableError(
-                f"Unable to load funding data for {normalized_symbol} "
-                f"from {start_ms} to {end_ms}; no complete cache is available: {exc}"
-            ) from exc
+        raise FundingDataUnavailableError(
+            f"Unable to load funding data for {normalized_symbol} "
+            f"from {start_ms} to {end_ms}; no complete cache is available: {exc}"
+        ) from exc
 
     return {
         "metadata": dict(metadata),
@@ -341,6 +435,21 @@ def _normalize_mark_kline_rows(rows: list[Any]) -> list[dict[str, Any]]:
     return sorted(normalized, key=lambda item: item["time"])
 
 
+def _mark_interval_ms(interval: str) -> int:
+    if len(interval) < 2 or not interval[:-1].isdigit():
+        raise ValueError(f"unsupported mark-price interval: {interval}")
+    unit_ms = {
+        "m": 60_000,
+        "h": 60 * 60_000,
+        "d": 24 * 60 * 60_000,
+        "w": 7 * 24 * 60 * 60_000,
+    }
+    try:
+        return int(interval[:-1]) * unit_ms[interval[-1]]
+    except KeyError as exc:
+        raise ValueError(f"unsupported mark-price interval: {interval}") from exc
+
+
 def fetch_mark_price_klines(
     symbol: str,
     interval: str,
@@ -363,6 +472,7 @@ def fetch_mark_price_klines(
             "interval": interval,
             "coverageStartTime": None,
             "coverageEndTime": None,
+            "coverageRanges": [],
             "updatedAt": None,
             "source": "binance-usdm-public-rest",
         },
@@ -376,47 +486,79 @@ def fetch_mark_price_klines(
             if payload["metadata"].get("interval") != interval:
                 raise ValueError("interval does not match cache filename")
             payload["bars"] = sorted(payload["bars"], key=lambda row: int(row["time"]))
+            raw_ranges = payload["metadata"].get("coverageRanges")
+            if raw_ranges is None:
+                interval_ms = _mark_interval_ms(interval)
+                ranges = _cluster_timestamp_ranges(
+                    [int(row["time"]) * 1000 for row in payload["bars"]],
+                    maximum_step=interval_ms,
+                    legacy_start=(
+                        int(payload["metadata"]["coverageStartTime"])
+                        if payload["metadata"].get("coverageStartTime") is not None
+                        else None
+                    ),
+                    legacy_end=(
+                        int(payload["metadata"]["coverageEndTime"])
+                        if payload["metadata"].get("coverageEndTime") is not None
+                        else None
+                    ),
+                )
+            elif not isinstance(raw_ranges, list):
+                raise TypeError("coverageRanges must be a list")
+            else:
+                ranges = _merge_coverage_ranges(raw_ranges)
+            _coverage_bounds(payload["metadata"], ranges)
         except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
             raise MarkPriceDataUnavailableError(f"Invalid mark-price cache {cache_path}: {exc}") from exc
     metadata = payload["metadata"]
-    coverage_start = metadata.get("coverageStartTime")
-    coverage_end = metadata.get("coverageEndTime")
-    if coverage_start is not None and start_ms < int(coverage_start):
-        raise MarkPriceDataUnavailableError(
-            f"Mark-price cache {cache_path} does not cover requested start {start_ms}."
-        )
-    if coverage_end is None or int(coverage_end) < end_ms:
+    coverage_ranges = _merge_coverage_ranges(metadata.get("coverageRanges", []))
+    missing_ranges = _uncovered_ranges(coverage_ranges, start_ms, end_ms)
+    if missing_ranges:
         public = gateway or futures_public_rest_gateway()
-        cursor = start_ms if coverage_end is None else int(coverage_end) + 1
         fetched: list[dict[str, Any]] = []
+        completed_ranges: list[list[int]] = []
         try:
-            while cursor <= end_ms:
-                page = _normalize_mark_kline_rows(_run_async(
-                    lambda cursor=cursor: public.mark_price_klines(
-                        symbol=normalized_symbol,
-                        interval=interval,
-                        limit=MARK_KLINE_PAGE_LIMIT,
-                        start_time=cursor,
-                        end_time=end_ms,
+            for missing_start, missing_end in missing_ranges:
+                range_rows: list[dict[str, Any]] = []
+                cursor = missing_start
+                while cursor <= missing_end:
+                    page = _normalize_mark_kline_rows(_run_async(
+                        lambda cursor=cursor, missing_end=missing_end: public.mark_price_klines(
+                            symbol=normalized_symbol,
+                            interval=interval,
+                            limit=MARK_KLINE_PAGE_LIMIT,
+                            start_time=cursor,
+                            end_time=missing_end,
+                        )
+                    ))
+                    page = [
+                        row for row in page
+                        if cursor <= int(row["time"]) * 1000 <= missing_end
+                    ]
+                    if not page:
+                        break
+                    range_rows.extend(page)
+                    last_open_ms = int(page[-1]["time"]) * 1000
+                    if len(page) < MARK_KLINE_PAGE_LIMIT or last_open_ms >= missing_end:
+                        break
+                    if last_open_ms < cursor:
+                        raise MarkPriceDataUnavailableError(
+                            "Mark-price pagination did not advance."
+                        )
+                    cursor = last_open_ms + 1
+                if not range_rows:
+                    raise MarkPriceDataUnavailableError(
+                        f"No mark-price bars returned for {normalized_symbol} {interval} "
+                        f"from {missing_start} to {missing_end}."
                     )
-                ))
-                if not page:
-                    break
-                fetched.extend(page)
-                last_open_ms = int(page[-1]["time"]) * 1000
-                if len(page) < MARK_KLINE_PAGE_LIMIT or last_open_ms >= end_ms:
-                    break
-                if last_open_ms < cursor:
-                    raise MarkPriceDataUnavailableError("Mark-price pagination did not advance.")
-                cursor = last_open_ms + 1
-            if not fetched and not payload["bars"]:
-                raise MarkPriceDataUnavailableError(
-                    f"No mark-price bars returned for {normalized_symbol} {interval}."
-                )
+                fetched.extend(range_rows)
+                completed_ranges.append([missing_start, missing_end])
             merged = {int(row["time"]): row for row in [*payload["bars"], *fetched]}
             payload["bars"] = [merged[key] for key in sorted(merged)]
-            metadata["coverageStartTime"] = start_ms if coverage_start is None else int(coverage_start)
-            metadata["coverageEndTime"] = end_ms
+            coverage_ranges = _merge_coverage_ranges([
+                *coverage_ranges, *completed_ranges,
+            ])
+            _coverage_bounds(metadata, coverage_ranges)
             metadata["updatedAt"] = int(time.time())
             _write_funding_cache(cache_path, payload)
         except MarkPriceDataUnavailableError:

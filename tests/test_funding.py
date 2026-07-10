@@ -11,6 +11,7 @@ from liang.backtest.binance_data import (
 )
 from liang.backtest.engine.broker import CostModel, ExchangeRules, Fill
 from liang.backtest.engine.futures import FuturesEngineConfig, run_futures_backtest
+from liang.backtest.engine.futures.funding import FundingSchedule, settle_funding_points
 from liang.backtest.engine.futures.position import FuturesAccount
 from liang.backtest.engine.runtime import run_runtime_backtest
 from liang.backtest.engine.runtime.types import OrderIntent
@@ -314,6 +315,83 @@ def test_fetch_funding_rates_without_cache_or_network_fails_loudly(tmp_path):
             output_dir=tmp_path,
             gateway=gateway,
         )
+
+
+def test_missing_funding_mark_price_stays_missing_and_uses_settlement_fallback(tmp_path):
+    funding_time = 1_700_000_000_000
+    gateway = _FakeFundingGateway([{
+        "fundingTime": funding_time,
+        "fundingRate": "0.01",
+        "markPrice": "",
+    }])
+
+    loaded = fetch_funding_rates(
+        "BTCUSDT",
+        funding_time,
+        funding_time,
+        output_dir=tmp_path,
+        gateway=gateway,
+    )
+
+    assert loaded["rates"][0]["markPrice"] is None
+    cached = json.loads((tmp_path / "BTCUSDT.json").read_text(encoding="utf-8"))
+    assert cached["rates"][0]["markPrice"] is None
+
+    account = _account(1)
+    schedule = FundingSchedule(loaded["rates"], enabled=True, metadata=loaded["metadata"])
+    settle_funding_points(account, schedule.points, mark_price=100.0)
+    assert account.total_funding == -10.0
+
+
+def test_disjoint_funding_requests_do_not_claim_the_gap(tmp_path):
+    step = 8 * 60 * 60 * 1000
+    january = 1_700_000_000_000
+    june = january + 150 * 24 * 60 * 60 * 1000
+    gateway = _FakeFundingGateway([
+        {"fundingTime": january, "fundingRate": "0.0001", "markPrice": "100"},
+        {"fundingTime": january + step, "fundingRate": "0.0001", "markPrice": "100"},
+        {"fundingTime": june, "fundingRate": "0.0002", "markPrice": "110"},
+        {"fundingTime": june + step, "fundingRate": "0.0002", "markPrice": "110"},
+    ])
+
+    fetch_funding_rates(
+        "BTCUSDT", january, january + step, output_dir=tmp_path, gateway=gateway,
+    )
+    fetch_funding_rates(
+        "BTCUSDT", june, june + step, output_dir=tmp_path, gateway=gateway,
+    )
+
+    cached = json.loads((tmp_path / "BTCUSDT.json").read_text(encoding="utf-8"))
+    assert cached["metadata"]["coverageRanges"] == [
+        [january, january + step],
+        [june, june + step],
+    ]
+
+    gateway.error = OSError("offline")
+    march = january + 60 * 24 * 60 * 60 * 1000
+    with pytest.raises(FundingDataUnavailableError, match="no complete cache"):
+        fetch_funding_rates(
+            "BTCUSDT", march, march + step, output_dir=tmp_path, gateway=gateway,
+        )
+
+
+def test_empty_funding_tail_does_not_advance_cache_coverage(tmp_path):
+    start = 1_700_000_000_000
+    step = 8 * 60 * 60 * 1000
+    gateway = _FakeFundingGateway([
+        {"fundingTime": start, "fundingRate": "0.0001", "markPrice": "100"},
+    ])
+    fetch_funding_rates(
+        "BTCUSDT", start, start, output_dir=tmp_path, gateway=gateway,
+    )
+
+    with pytest.raises(FundingDataUnavailableError, match="No funding rates returned"):
+        fetch_funding_rates(
+            "BTCUSDT", start, start + step, output_dir=tmp_path, gateway=gateway,
+        )
+
+    cached = json.loads((tmp_path / "BTCUSDT.json").read_text(encoding="utf-8"))
+    assert cached["metadata"]["coverageRanges"] == [[start, start]]
 
 
 def test_enabled_funding_without_data_is_rejected():

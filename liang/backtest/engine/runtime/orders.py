@@ -42,6 +42,7 @@ from .types import (
     OrderView,
     normalize_order_intent,
     order_ticket_accepted,
+    snapshot_order_view,
 )
 from .validation import BAR_ORDER_CAPABILITIES, validate_order_intent
 
@@ -129,6 +130,9 @@ class BacktestOrderGateway(OrderGatewayLike):
             tags=list(intent.tags),
         )
         live = _LiveOrder(view, intent)
+        if cid in self._cid_index:
+            self._reject(live, now, "duplicate-client-order-id")
+            return self._ticket(live)
         self._orders[eid] = live
         self._active_orders[eid] = live
         self._cid_index[cid] = eid
@@ -398,7 +402,8 @@ class BacktestOrderGateway(OrderGatewayLike):
         self.events.append(OrderEvent(
             time=now, client_order_id=cid, engine_order_id=eid, event_type="FILLED",
             status=OrderStatus.FILLED, symbol=self._symbol, side=order_side, order_type="MARKET",
-            price=outcome.price, quantity=outcome.quantity, reason=reason))
+            price=outcome.price, quantity=outcome.quantity, reason=reason,
+            order_view=snapshot_order_view(synthetic)))
 
     # --- lifecycle for the UNKNOWN reconcile contract (adapter-facing) ---
     def mark_unknown(self, client_order_id: str, *, now: int, reason: str = "timeout") -> bool:
@@ -521,6 +526,7 @@ class BacktestOrderGateway(OrderGatewayLike):
             price=price if price is not None else live.view.price,
             quantity=qty or live.view.orig_qty,
             reason=reason,
+            order_view=snapshot_order_view(live.view),
         ))
 
     @staticmethod
