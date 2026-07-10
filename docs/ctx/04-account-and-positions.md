@@ -17,7 +17,7 @@
 
 ## 2. 当前 `ctx.account`
 
-**状态：有限可用**
+**状态：当前可用（单 USDT 钱包、多 symbol cross margin）**
 
 当前 Provider 暴露：
 
@@ -55,10 +55,10 @@ AccountView(
 当前回测语义：
 
 ```text
-equity = wallet_balance + unrealized_pnl
-initial_margin = open_position_margin + working_order_reserved_margin
+equity = wallet_balance + Σ per-symbol unrealized_pnl
+initial_margin = Σ open_position_margin + working_order_reserved_margin
 available_balance = max(equity - initial_margin, 0)
-maint_margin = abs(position_qty) * mark_price * bracket_rate - bracket_cum
+maint_margin = Σ per-symbol bracket maintenance margin
 ```
 
 限制：
@@ -107,7 +107,7 @@ maint_margin = abs(position_qty) * mark_price * bracket_rate - bracket_cum
 
 ## 3. 当前 `ctx.positions`
 
-**状态：有限可用**
+**状态：当前可用（多 symbol 净仓位表）**
 
 ```python
 ctx.positions.list()
@@ -137,7 +137,8 @@ PositionView(
 )
 ```
 
-当前回测只有一个 signed futures position：
+当前回测每个 symbol 保留一个 signed futures position，并共享同一个 USDT
+cross-margin 账户：
 
 bar 级 funding/liquidation 引擎当前仅实现 cross margin；显式请求 isolated 会被拒绝，
 不会用全钱包公式冒充 isolated。L1 observed replay 仍使用其独立的 isolated 账户模型。
@@ -147,6 +148,9 @@ bar 级 funding/liquidation 引擎当前仅实现 cross margin；显式请求 is
 - `position_side` 为 `LONG` 或 `SHORT`；
 - 同一 symbol 不同时保留独立 LONG/SHORT 仓；
 - 反向超量订单会先平旧方向，再打开剩余反向仓。
+- `list()` 按 symbol 字典序返回全部持仓；
+- `get(symbol)` 精确查询；`net_exposure()` 汇总所有品种的有符号名义敞口；
+- 账户保证金不足时按各自 mark price 全部强平，不模拟逐仓或部分减仓。
 
 `net_exposure()` 返回：
 
@@ -306,9 +310,9 @@ BTC free + BTC locked
 
 因此 synthetic position 是只读分析视图，资产余额仍是 Spot 账户的原始事实。
 
-## 8. 长期 `ctx.portfolio`
+## 8. `ctx.portfolio`
 
-**状态：已设计**
+**状态：单账户组合只读视图当前可用；多账户字段仍为长期设计**
 
 `ctx.portfolio` 是汇总，不是可变账户：
 
@@ -332,14 +336,22 @@ context.portfolio.available_cash
 context.portfolio.positions
 context.portfolio.long_positions
 context.portfolio.short_positions
+context.portfolio.exposures
+context.portfolio.weights
+context.portfolio.gross_exposure
+context.portfolio.net_exposure
+context.portfolio.gross_leverage
+context.portfolio.net_leverage
 ```
 
-当前 façade 只是单账户、单 symbol 映射：
+当前 façade 是单账户、多 symbol 映射：
 
 ```text
 total_value    -> ctx.account.equity
 available_cash -> ctx.account.available_balance
-positions      -> ctx.positions.get()
+positions      -> ctx.positions.list()
+exposures      -> 各 symbol signed notional
+weights        -> signed notional / total_value
 ```
 
 不能据此认为多账户组合已经实现。

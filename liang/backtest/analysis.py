@@ -1612,9 +1612,43 @@ def _l1_price_series(events: list[Any], precision: Any) -> list[dict[str, Any]]:
     return [buckets[timestamp] for timestamp in sorted(buckets)]
 
 
+def _report_price_bars(
+    bars: list[dict[str, Any]] | dict[str, list[dict[str, Any]]],
+    primary_symbol: str,
+) -> tuple[dict[str, list[dict[str, Any]]], list[dict[str, Any]]]:
+    primary = str(primary_symbol).strip().upper()
+    if isinstance(bars, dict):
+        normalized = {
+            str(key).strip().upper(): sorted(rows, key=lambda row: int(row["time"]))
+            for key, rows in bars.items()
+        }
+        if primary not in normalized:
+            raise ValueError(f"primary symbol {primary!r} has no price bars")
+        if any(not rows for rows in normalized.values()):
+            raise ValueError("every report symbol must have at least one price bar")
+        return {key: normalized[key] for key in sorted(normalized)}, normalized[primary]
+    return {primary: bars}, bars
+
+
+def _primary_bar_series(
+    bars: list[dict[str, Any]] | dict[str, list[dict[str, Any]]],
+    primary_symbol: str,
+) -> list[dict[str, Any]]:
+    if not isinstance(bars, dict):
+        return bars
+    primary = str(primary_symbol).strip().upper()
+    if not primary:
+        primary = sorted(str(key).strip().upper() for key in bars)[0]
+    normalized = {str(key).strip().upper(): rows for key, rows in bars.items()}
+    try:
+        return normalized[primary]
+    except KeyError as exc:
+        raise ValueError(f"primary symbol {primary!r} has no price bars") from exc
+
+
 def build_analysis_report(
     *,
-    bars: list[dict[str, Any]],
+    bars: list[dict[str, Any]] | dict[str, list[dict[str, Any]]],
     strategy: dict[str, Any],
     symbol: str,
     interval: str,
@@ -1626,7 +1660,8 @@ def build_analysis_report(
     risk_data: dict[str, Any] | None = None,
     on_progress: Callable[[int, int], None] | None = None,
 ) -> dict[str, Any]:
-    if len(bars) < 12:
+    bars_by_symbol, primary_bars = _report_price_bars(bars, symbol)
+    if len(primary_bars) < 12:
         raise ValueError("Need at least 12 price bars to build a backtest analysis report.")
     if risk_data is None and strategy.get("market") == "futures":
         risk_data = {
@@ -1642,7 +1677,7 @@ def build_analysis_report(
             },
         }
     simulation = simulate_strategy(
-        bars=bars,
+        bars=bars_by_symbol if isinstance(bars, dict) else primary_bars,
         strategy={
             **strategy,
             "_interval": interval,
@@ -1653,8 +1688,8 @@ def build_analysis_report(
         initial_capital=initial_capital,
         on_progress=on_progress,
     )
-    first = bars[0]["time"]
-    last = bars[-1]["time"]
+    first = min(rows[0]["time"] for rows in bars_by_symbol.values() if rows)
+    last = max(rows[-1]["time"] for rows in bars_by_symbol.values() if rows)
     report_id = f"{symbol.lower()}-{interval}-{strategy['id']}-{strategy['parameterSetId']}-{first}-{last}"
     now = int(datetime.now(timezone.utc).timestamp())
     summary = summarize_report(
@@ -1738,10 +1773,10 @@ def build_analysis_report(
             },
         },
         "series": {
-            "price": bars,
+            "price": primary_bars,
             "equity": simulation["equitySeries"],
             "equityComparison": build_equity_comparison_series(
-                price_series=bars,
+                price_series=primary_bars,
                 equity_series=simulation["equitySeries"],
                 trades=simulation["trades"],
                 initial_capital=initial_capital,
@@ -1783,6 +1818,29 @@ def build_analysis_report(
             "tags": [symbol, interval, strategy["id"], strategy["parameterSetId"]],
         },
     }
+
+    report["perSymbol"] = build_per_symbol_summary(
+        symbols=bars_by_symbol,
+        primary_symbol=symbol,
+        trades=trades,
+        events=simulation.get("events", []),
+        fills=simulation.get("orderFills", []),
+        initial_capital=initial_capital,
+    )
+    report["portfolioMetrics"] = {
+        "returnContributions": {
+            item: values["returnContribution"]
+            for item, values in report["perSymbol"].items()
+        },
+        "correlations": build_price_correlations(bars_by_symbol),
+        "maxDrawdownContributions": {
+            item: values["maxDrawdownContribution"]
+            for item, values in report["perSymbol"].items()
+        },
+    }
+    if len(bars_by_symbol) > 1:
+        report["source"]["symbols"] = sorted(bars_by_symbol)
+        report["series"]["prices"] = bars_by_symbol
 
     # Futures reports carry additive-only extra fields; spot reports are left
     # byte-identical (design doc §5, §8.2 zero-regression rule).
@@ -2313,6 +2371,107 @@ def enrich_trade_records(trades: list[dict[str, Any]], *, symbol: str) -> list[d
     return enriched
 
 
+def build_per_symbol_summary(
+    *,
+    symbols: dict[str, list[dict[str, Any]]],
+    primary_symbol: str,
+    trades: list[dict[str, Any]],
+    events: list[dict[str, Any]],
+    fills: list[dict[str, Any]],
+    initial_capital: float,
+) -> dict[str, dict[str, Any]]:
+    """Aggregate report accounting by symbol without changing account equity."""
+    primary = str(primary_symbol).upper()
+    result: dict[str, dict[str, Any]] = {}
+    for symbol in sorted(symbols):
+        symbol_trades = [
+            trade for trade in trades
+            if str(trade.get("symbol") or primary).upper() == symbol
+        ]
+        symbol_events = [
+            event for event in events
+            if str(event.get("symbol") or primary).upper() == symbol
+        ]
+        funding = sum(
+            float(event.get("walletDelta") or 0.0)
+            for event in symbol_events
+            if event.get("eventType") == "FUNDING"
+        )
+        net_pnl = sum(float(trade.get("pnl") or trade.get("netPnl") or 0.0)
+                      for trade in symbol_trades)
+        fees = sum(float(trade.get("fees") or trade.get("fee") or 0.0)
+                   for trade in symbol_trades)
+        fill_count = sum(
+            1 for fill in fills
+            if str(fill.get("symbol") or primary).upper() == symbol
+        )
+        if not fills:
+            fill_count = len(symbol_trades) * 2
+        running_pnl = 0.0
+        peak_pnl = 0.0
+        max_drawdown = 0.0
+        for trade in sorted(symbol_trades, key=lambda item: int(item.get("exitTime") or 0)):
+            running_pnl += float(trade.get("pnl") or trade.get("netPnl") or 0.0)
+            peak_pnl = max(peak_pnl, running_pnl)
+            if initial_capital:
+                max_drawdown = min(max_drawdown, (running_pnl - peak_pnl) / initial_capital)
+        result[symbol] = {
+            "realizedPnl": round(net_pnl - funding, 8),
+            "unrealizedPnl": 0.0,
+            "netPnl": round(net_pnl, 8),
+            "tradeCount": len(symbol_trades),
+            "fillCount": fill_count,
+            "fees": round(fees, 8),
+            "funding": round(funding, 8),
+            "returnContribution": round(net_pnl / initial_capital, 8)
+            if initial_capital else 0.0,
+            "maxDrawdownContribution": round(max_drawdown, 8),
+        }
+    return result
+
+
+def build_price_correlations(
+    bars_by_symbol: dict[str, list[dict[str, Any]]],
+) -> dict[str, dict[str, float]]:
+    returns: dict[str, dict[int, float]] = {}
+    for symbol in sorted(bars_by_symbol):
+        rows = bars_by_symbol[symbol]
+        values: dict[int, float] = {}
+        for previous, current in zip(rows, rows[1:]):
+            old = float(previous["close"])
+            values[int(current["time"])] = float(current["close"]) / old - 1 if old else 0.0
+        returns[symbol] = values
+
+    result: dict[str, dict[str, float]] = {}
+    for left in sorted(returns):
+        row: dict[str, float] = {}
+        for right in sorted(returns):
+            if left == right:
+                row[right] = 1.0
+                continue
+            common = sorted(set(returns[left]) & set(returns[right]))
+            row[right] = round(_pearson(
+                [returns[left][time] for time in common],
+                [returns[right][time] for time in common],
+            ), 8)
+        result[left] = row
+    return result
+
+
+def _pearson(left: list[float], right: list[float]) -> float:
+    if len(left) < 2 or len(left) != len(right):
+        return 0.0
+    left_mean = sum(left) / len(left)
+    right_mean = sum(right) / len(right)
+    covariance = sum(
+        (x - left_mean) * (y - right_mean) for x, y in zip(left, right)
+    )
+    left_variance = sum((x - left_mean) ** 2 for x in left)
+    right_variance = sum((y - right_mean) ** 2 for y in right)
+    denominator = math.sqrt(left_variance * right_variance)
+    return covariance / denominator if denominator else 0.0
+
+
 def build_order_records(trades: list[dict[str, Any]], *, symbol: str) -> list[dict[str, Any]]:
     orders: list[dict[str, Any]] = []
     for trade in trades:
@@ -2325,7 +2484,7 @@ def build_order_records(trades: list[dict[str, Any]], *, symbol: str) -> list[di
                     "filledTime": trade["entryTime"],
                     "status": "filled",
                     "side": "buy",
-                    "symbol": symbol,
+                    "symbol": trade.get("symbol", symbol),
                     "orderType": "market",
                     "signalPrice": trade["entryPrice"],
                     "expectedFillPrice": trade["entryPrice"],
@@ -2344,7 +2503,7 @@ def build_order_records(trades: list[dict[str, Any]], *, symbol: str) -> list[di
                     "filledTime": trade["exitTime"],
                     "status": "filled",
                     "side": "sell",
-                    "symbol": symbol,
+                    "symbol": trade.get("symbol", symbol),
                     "orderType": "market",
                     "signalPrice": trade["exitPrice"],
                     "expectedFillPrice": trade["exitPrice"],
@@ -2483,7 +2642,7 @@ def cost_warnings(*, total_cost: float, net_profit: float, trade_count: int = 0)
 
 def simulate_strategy(
     *,
-    bars: list[dict[str, Any]],
+    bars: list[dict[str, Any]] | dict[str, list[dict[str, Any]]],
     strategy: dict[str, Any],
     initial_capital: float,
     on_progress: Callable[[int, int], None] | None = None,
@@ -2506,6 +2665,9 @@ def simulate_strategy(
         return _simulate_script_strategy(
             bars=bars, strategy=strategy, initial_capital=initial_capital, on_progress=on_progress
         )
+
+    if isinstance(bars, dict):
+        raise ValueError("multi-symbol bars require a runtime or script strategy")
 
     market = strategy.get("market") or strategy.get("parameters", {}).get("market") or "spot"
     if market == "futures":
@@ -2655,7 +2817,7 @@ def _simulate_futures_strategy(
 
 def _simulate_runtime_strategy(
     *,
-    bars: list[dict[str, Any]],
+    bars: list[dict[str, Any]] | dict[str, list[dict[str, Any]]],
     strategy: dict[str, Any],
     initial_capital: float,
     on_progress: Callable[[int, int], None] | None = None,
@@ -2673,8 +2835,9 @@ def _simulate_runtime_strategy(
     from .engine.strategy import create_strategy
 
     params = strategy["parameters"]
-    interval = strategy.get("_interval") or bars[0].get("interval") or "1h"
     symbol = strategy.get("_symbol") or ""
+    primary_bars = _primary_bar_series(bars, symbol)
+    interval = strategy.get("_interval") or primary_bars[0].get("interval") or "1h"
     engine_strategy = create_strategy(strategy["id"], params)
 
     rules = ExchangeRules(
@@ -2742,7 +2905,7 @@ def _load_script_source(strategy: dict[str, Any], params: dict[str, Any]) -> tup
 
 def _simulate_script_strategy(
     *,
-    bars: list[dict[str, Any]],
+    bars: list[dict[str, Any]] | dict[str, list[dict[str, Any]]],
     strategy: dict[str, Any],
     initial_capital: float,
     on_progress: Callable[[int, int], None] | None = None,
@@ -2761,8 +2924,9 @@ def _simulate_script_strategy(
     from .engine.runtime.facade import load_script_strategy
 
     params = strategy["parameters"]
-    interval = strategy.get("_interval") or bars[0].get("interval") or "1h"
     symbol = strategy.get("_symbol") or ""
+    primary_bars = _primary_bar_series(bars, symbol)
+    interval = strategy.get("_interval") or primary_bars[0].get("interval") or "1h"
     source, filename = _load_script_source(strategy, params)
     # Compile/exec errors (syntax, forbidden import, missing initialize/handle_data)
     # are the user's, not the engine's — surface them as a clean ValueError so the

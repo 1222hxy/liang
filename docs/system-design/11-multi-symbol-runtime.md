@@ -1,6 +1,6 @@
 # Multi-Symbol Runtime Delivery Plan
 
-Status: accepted design and implementation plan (2026-07-10)
+Status: phases G-L implemented and verified (2026-07-10)
 
 ## Invariants
 
@@ -106,3 +106,13 @@ and callback streams are deterministic.
 - After J-L: run the complete Python and frontend suites, then commit the second
   phase group.
 - Stop a phase from advancing when its single-symbol parity gate fails.
+
+## Verification Record
+
+- G-I focused tests and the full Python suite passed before commit `b5860a5`.
+- J-L focused façade/report/parity tests passed; the full Python suite passed
+  with 513 tests.
+- The frontend production build passed. The existing bundle-size warning is
+  unchanged and does not affect report rendering.
+- L1 remains explicitly `multi_symbol = false`; live trading defaults and the
+  exchange-adapter boundary are unchanged.

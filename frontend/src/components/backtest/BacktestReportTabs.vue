@@ -18,9 +18,13 @@ const validation = computed(() => props.report?.validation || null)
 const orders = computed(() => props.report?.orders || [])
 const positions = computed(() => props.report?.positions || [])
 const logs = computed(() => props.report?.logs || [])
+const symbolRows = computed(() => Object.entries(props.report?.perSymbol || {})
+  .sort(([left], [right]) => left.localeCompare(right))
+  .map(([symbol, values]) => ({ symbol, ...values })))
 const rawJson = computed(() => JSON.stringify(props.report || {}, null, 2))
 
 const tabs = computed(() => [
+  ...(symbolRows.value.length > 1 ? [{ id: 'symbols', label: '品种贡献' }] : []),
   { id: 'trades', label: '交易记录' },
   { id: 'orders', label: '订单明细' },
   { id: 'liquidity', label: '流动性审计 · 示例' },
@@ -160,6 +164,43 @@ function formatTime(value) {
 
     <BacktestTradeTable v-if="activeTab === 'trades'" :trades="report?.trades || []" />
 
+    <div v-else-if="activeTab === 'symbols'" class="report-tabs__panel">
+      <div class="report-tabs__header">
+        <h4>分品种贡献</h4>
+        <p>账户总权益保持统一口径，以下拆分各品种的已实现收益、成本与资金费。</p>
+      </div>
+      <div class="report-tabs__table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>品种</th>
+              <th>已实现盈亏</th>
+              <th>未实现盈亏</th>
+              <th>净盈亏</th>
+              <th>手续费</th>
+              <th>Funding</th>
+              <th>交易 / 成交</th>
+              <th>收益贡献</th>
+              <th>最大回撤贡献</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="item in symbolRows" :key="item.symbol">
+              <td class="font-mono"><strong>{{ item.symbol }}</strong></td>
+              <td class="font-mono">{{ formatNumber(item.realizedPnl, 6) }}</td>
+              <td class="font-mono">{{ formatNumber(item.unrealizedPnl, 6) }}</td>
+              <td class="font-mono">{{ formatNumber(item.netPnl, 6) }}</td>
+              <td class="font-mono">{{ formatNumber(item.fees, 6) }}</td>
+              <td class="font-mono">{{ formatNumber(item.funding, 6) }}</td>
+              <td class="font-mono">{{ item.tradeCount }} / {{ item.fillCount }}</td>
+              <td class="font-mono">{{ formatPercent(item.returnContribution) }}</td>
+              <td class="font-mono">{{ formatPercent(item.maxDrawdownContribution) }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
     <LiquidityAuditPanel
       v-else-if="activeTab === 'liquidity'"
       :audit="LIQUIDITY_AUDIT_PREVIEW"
@@ -176,6 +217,7 @@ function formatTime(value) {
           <thead>
             <tr>
               <th>订单 ID</th>
+              <th>品种</th>
               <th>时间</th>
               <th>方向</th>
               <th>状态</th>
@@ -190,6 +232,7 @@ function formatTime(value) {
           <tbody>
             <tr v-for="order in orders" :key="order.orderId">
               <td class="font-mono">{{ order.orderId }}</td>
+              <td class="font-mono">{{ order.symbol || '--' }}</td>
               <td>{{ formatTime(order.filledTime || order.createdTime) }}</td>
               <td>{{ displayDirection(String(order.side || '').toUpperCase()) }}</td>
               <td>{{ displayStatus(String(order.status || '').toUpperCase()) }}</td>

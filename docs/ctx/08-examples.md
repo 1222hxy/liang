@@ -99,13 +99,40 @@ def handle_data(context, data):
 
 限制：
 
-- 单 symbol；
 - `history(unit=...)` 支持从基础周期向上整数倍聚合；
 - 每根 bar 调用目标函数可能产生调整单，复杂策略应检查活动订单；
 - `context.portfolio` 是单账户兼容视图；
 - façade 本身没有独立订单回调 API；原生策略使用 `ctx.on(...)`。
 
-## 3. 当前合约多空切换
+## 3. 当前多品种过滤与组合调仓
+
+**状态：当前接口可运行**
+
+下面的策略只在 BTC 最近两根已收盘 bar 上涨时持有 ETH。两品种共享统一时钟；
+ETH 缺 bar 时 `data["ETHUSDT"].stale` 为真，读取到的是最近已收盘 bar，不会
+拿到未来价格。
+
+```python
+def initialize(context):
+    set_universe(["BTCUSDT", "ETHUSDT"])
+
+
+def handle_data(context, data):
+    btc = history("BTCUSDT", 2, "close")
+    if len(btc) < 2 or data["ETHUSDT"].stale:
+        return
+
+    if btc[-1] > btc[-2]:
+        order_target_portfolio({"BTCUSDT": 0.0, "ETHUSDT": 0.3})
+    else:
+        order_target_portfolio({"BTCUSDT": 0.0, "ETHUSDT": 0.0})
+```
+
+`order_target_portfolio()` 内部按 symbol 字典序调用目标比例订单。`ctx.symbol`
+仍是 universe 第一个品种；新策略可通过 `ctx.data.of(symbol)` 或脚本 façade 的
+`data[symbol]` 读取其他品种。
+
+## 4. 当前合约多空切换
 
 **状态：当前接口可运行**
 
@@ -172,7 +199,7 @@ class FuturesTrendStrategy(RuntimeStrategy):
 当前 `leverage` 会参与风险校验，但执行账户的实际杠杆主要来自回测配置。策略
 不能把 per-order leverage 字段当作已经完成 venue 杠杆切换。
 
-## 4. 当前限价单与 Ticket 追踪
+## 5. 当前限价单与 Ticket 追踪
 
 **状态：当前接口可运行**
 
@@ -218,7 +245,7 @@ def inspect_limit(ctx, client_order_id):
     return "working"
 ```
 
-## 5. 当前风险拒绝示例
+## 6. 当前风险拒绝示例
 
 **状态：当前接口可运行**
 
@@ -247,7 +274,7 @@ def try_order(ctx):
 实际策略不应故意提交非法订单；该示例用于说明本地风险拒绝也会生成 Ticket 和
 可审计订单状态。
 
-## 6. IOC 和 FOK
+## 7. IOC 和 FOK
 
 **状态：当前回测可用**
 
@@ -292,7 +319,7 @@ ctx.orders.place(OrderIntent(
 订单 EXPIRED
 ```
 
-## 7. reduce-only 平仓
+## 8. reduce-only 平仓
 
 **状态：当前接口可运行**
 
@@ -314,7 +341,7 @@ ticket = ctx.orders.place(OrderIntent(
 `reduce_only` 在没有可减少的反向仓位时会被执行层拒绝。不要同时设置
 `reduce_only=True` 和 `close_position=True`，当前风险引擎会拒绝该组合。
 
-## 8. `params` 与策略状态
+## 9. `params` 与策略状态
 
 **状态：当前可用**
 
@@ -351,7 +378,7 @@ assert context.g["cooldown"] == 5
 不可 JSON 序列化的值会在写入时立即抛 `TypeError`。当前状态只在一次运行内存中
 保存，尚无 checkpoint 或跨进程恢复。
 
-## 9. 当前事件回调策略
+## 10. 当前事件回调策略
 
 **状态：当前可用**
 
@@ -396,7 +423,7 @@ class EventAwareStrategy(RuntimeStrategy):
 产生的新事件留到下一轮 dispatcher。回调异常生成 `CALLBACK_ERROR`，不回滚
 成交事实且不中断回测。
 
-## 10. 当前 UTC 定时调仓
+## 11. 当前 UTC 定时调仓
 
 **状态：当前可用**
 
@@ -421,7 +448,7 @@ def handle_data(context, data):
 调度使用 UTC bar open event time，并在 `handle_data` 前执行。`run_weekly` 的
 `weekday=1..7` 表示周一到周日；`run_monthly` 使用 `monthday=1..31`。
 
-## 11. 当前多周期信号
+## 12. 当前多周期信号
 
 **状态：当前可用（仅向上整数倍）**
 
@@ -439,7 +466,7 @@ def handle_data(context, data):
 当前未走完的 `1h` 桶不可见。目标周期必须是基础周期整数倍；向下钻取和跨
 symbol 对齐尚未实现。
 
-## 12. 当前 funding 与强平风险读取
+## 13. 当前 funding 与强平风险读取
 
 **状态：K 线回测当前可用**
 
@@ -458,9 +485,9 @@ def on_bar(self, ctx):
 报告事件流用 `FUNDING` 和 `LIQUIDATION` 记录结算事实。mark 历史缺失时会降级
 到普通 close，并在报告中设置 `markPriceFallback=true`，不能静默视为真 mark。
 
-## 13. 未来多标的 façade
+## 14. 当前多标的轮动 façade
 
-**状态：规划中**
+**状态：当前可用**
 
 ```python
 def initialize(context):
@@ -485,10 +512,10 @@ def rebalance(context):
         order_target_percent("ETHUSDT", 0.5)
 ```
 
-当前 `set_universe()` 收到多个 symbol 会抛 `ValueError`。该示例只能在多标的
-数据、组合账户和 PositionRegistry 实现后使用。
+该示例在统一账户权益上计算两个目标比例；实际下单、撮合、资金费与强平均按
+symbol 路由，并保持确定性事件顺序。
 
-## 14. 编写策略前检查
+## 15. 编写策略前检查
 
 - 确认所用 API 状态是“当前可用”还是设计稿；
 - 指标 warm-up 时返回；

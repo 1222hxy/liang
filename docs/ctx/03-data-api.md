@@ -2,9 +2,9 @@
 
 ## 1. 当前契约
 
-**状态：当前可用（单 symbol bar 数据与向上多周期聚合）**
+**状态：当前可用（多 symbol 对齐 bar 数据与向上多周期聚合）**
 
-当前 `DataProvider` 面向单标的、单 K 线序列：
+主品种调用保持不变；其他品种通过 `of(symbol)` 获取绑定到同一时钟的视图：
 
 ```python
 ctx.data.symbol
@@ -17,6 +17,7 @@ ctx.data.value(field="close", offset=0)
 ctx.data.mark_price()
 ctx.data.funding_rate()
 ctx.data.indicator(name, source=None, timeframe=None, **kwargs)
+ctx.data.of("ETHUSDT")
 ```
 
 `ctx.now` 和 `ctx.index` 是上述 Provider 的便捷转发。
@@ -44,6 +45,10 @@ bar = ctx.data.current_bar()
 ```
 
 当前返回的是普通字典。策略必须把它视为只读，不得修改。
+
+多品种回测采用各品种 bar 开盘时间的并集作为统一时钟。`current_bar()` 增加
+`stale` 布尔字段；缺口时返回该品种最近已收盘 bar 并标记 `stale=True`，绝不
+读取或前向填充未来 bar。品种遍历与事件处理按 symbol 字典序确定。
 
 在回测中：
 
@@ -296,8 +301,8 @@ if snapshot is None or snapshot.is_stale:
 3. 未完成桶不可见；缺少任一基础 bar 的桶不输出；
 4. 请求向下周期、非整数倍或不支持格式时抛明确错误。
 
-当前只支持 `m/h/d` 周期字符串，不提供独立高周期数据源、向下钻取、跨 symbol
-对齐或交易所特定周/月日历。
+当前只支持 `m/h/d` 周期字符串，不提供独立高周期数据源、向下钻取或交易所
+特定周/月日历。基础 bar 的跨 symbol 因果对齐当前可用。
 
 ## 11. 数据 API 当前/目标对照
 
@@ -305,12 +310,12 @@ if snapshot is None or snapshot.is_stale:
 |---|---|---|
 | 当前已完成 bar | 可用 | 保留 |
 | 单标的历史窗口 | 可用 | 返回只读 frame |
-| offset 字段读取 | 可用 | 增加 symbol/timeframe |
+| offset 字段读取 | 主视图及 `of(symbol)` 可用 | 增加统一查询参数 |
 | 内置指标 | 可用 | 缓存、注册表和结果元数据 |
 | mark | USD-M 可用 | 市场能力化 |
 | funding | Binance 历史回测与实时读取可用；mock 可关闭 | 历史序列查询和 live 统一事件 |
 | 多 timeframe | 向上整数倍聚合可用 | 扩展多数据源、跨 symbol 对齐 |
-| 多 symbol | 不支持 | 对齐窗口 |
+| 多 symbol | 回测统一时钟与 stale 标记可用 | 扩展只读 frame |
 | tick/depth | 不支持 | 规划中 |
 | partial bar | 实时默认丢弃 | 显式配置 |
 | 纳秒 clock | 不支持 | 统一可见性边界 |

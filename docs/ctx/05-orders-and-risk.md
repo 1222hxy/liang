@@ -20,7 +20,7 @@ ticket = ctx.orders.place(intent)
 
 ## 2. 当前 `ctx.orders`
 
-**状态：当前可用，实时 reconcile 有限**
+**状态：当前可用（bar 回测多 symbol），实时 reconcile 有限**
 
 ```python
 ctx.orders.place(intent)
@@ -167,7 +167,7 @@ OrderIntent(
 
 | 字段 | 当前语义 |
 |---|---|
-| `symbol` | 必须与当前单标的 runtime 一致 |
+| `symbol` | 必须属于当前 runtime universe；按 symbol 路由数据、filters 和撮合 |
 | `side` | `BUY` / `SELL` |
 | `type` | 统一类型包括 `MARKET`、`LIMIT`、STOP/TP 变体；各后端能力见下表 |
 | `quantity` | 当前必需，必须为正有限数 |
@@ -179,7 +179,7 @@ OrderIntent(
 | `post_only` | 限价/条件限价 maker-only |
 | `reduce_only` | 只允许降低反向持仓 |
 | `close_position` | 平掉当前反向持仓；不能同时 `reduce_only` |
-| `position_side` | 校验 `BOTH/LONG/SHORT`；回测账本仍是单净仓 |
+| `position_side` | 校验 `BOTH/LONG/SHORT`；回测账本为每 symbol 单净仓 |
 | `leverage` | 风险校验使用；当前执行杠杆仍主要来自 engine config |
 | `margin_mode` | 校验 `isolated/cross`；与当前账户模式不一致时拒单，不按单切换 |
 | `client_order_id` | 可自定义；调用方负责唯一性 |
@@ -409,7 +409,7 @@ SUBMITTED -> RiskEngine -> latency -> ACCEPTED -> matcher -> execution
 
 默认 `BacktestRiskEngine` 检查：
 
-- symbol 是否匹配；
+- symbol 是否属于 universe；
 - side 和 order type；
 - quantity、price、trigger price 是否为正有限数；
 - time in force；
@@ -420,7 +420,7 @@ SUBMITTED -> RiskEngine -> latency -> ACCEPTED -> matcher -> execution
 - `margin_mode`；
 - leverage 有效性和上限；
 - 最大活动订单数；
-- 最大订单名义额。
+- 最大订单名义额、每 symbol 名义额和账户总名义额。
 
 风险插件抛异常时，订单会被拒绝：
 

@@ -197,11 +197,11 @@ def test_script_order_target_drives_resize_end_to_end():
     assert abs(res.equity_series[-1]["value"] - 100_000.0) < 1e-6
 
 
-def test_script_single_symbol_and_stock_apis_guarded():
+def test_script_multi_symbol_universe_and_stock_apis_guarded():
     rt = FacadeRuntime()
-    rt.universe = "BTCUSDT"
-    with pytest.raises(ValueError):
-        rt.set_universe(["BTCUSDT", "ETHUSDT"])
+    rt.set_universe(["btcusdt", "ETHUSDT"])
+    assert rt.universe == "BTCUSDT"
+    assert rt.universe_symbols == ["BTCUSDT", "ETHUSDT"]
     from liang.backtest.engine.runtime.facade.api import build_namespace
     ns = build_namespace(rt)
     with pytest.raises(NotImplementedError):
@@ -235,6 +235,103 @@ def test_facade_universe_must_match_bound_runtime_symbol():
     assert bound.universe == "BTCUSDT"
     with pytest.raises(ValueError, match="does not match"):
         bound.set_universe("ETHUSDT")
+
+
+def test_multi_symbol_script_routes_data_history_and_target_orders():
+    source = """
+def initialize(context):
+    set_universe(["BTCUSDT", "ETHUSDT"])
+    g.rows = []
+    g.placed = False
+    g.primary = None
+    g.universe = []
+
+def handle_data(context, data):
+    g.primary = context.symbol
+    g.universe = context.universe
+    g.rows.append([data["BTCUSDT"].close, data["ETHUSDT"].close,
+                   data["ETHUSDT"].stale])
+    btc = history("BTCUSDT", 2, "close")
+    if len(btc) == 2 and btc[-1] > btc[-2] and not g.placed:
+        order_target_percent("ETHUSDT", 0.1)
+        g.placed = True
+"""
+    strategy = load_script_strategy(source=source, filename="rotation.py")
+    runtime = run_runtime_backtest(
+        {
+            "BTCUSDT": _bars([100.0, 110.0, 120.0, 130.0]),
+            "ETHUSDT": _bars([10.0, 11.0, 12.0, 13.0]),
+        },
+        strategy,
+        _cfg(),
+        symbol="BTCUSDT",
+    )
+
+    submitted = [
+        event for event in runtime.order_events
+        if event["eventType"] == "SUBMITTED"
+    ]
+    assert [event["symbol"] for event in submitted] == ["ETHUSDT"]
+    assert strategy.runtime.g.primary == "BTCUSDT"
+    assert strategy.runtime.g.universe == ["BTCUSDT", "ETHUSDT"]
+    assert strategy.runtime.g.rows[:2] == [
+        [100.0, 10.0, False],
+        [110.0, 11.0, False],
+    ]
+
+
+def test_order_target_portfolio_is_sorted_and_exposes_portfolio_risk_view():
+    source = """
+def initialize(context):
+    set_universe(["BTCUSDT", "ETHUSDT"])
+    g.placed = False
+    g.snapshot = None
+
+def handle_data(context, data):
+    if not g.placed:
+        order_target_portfolio({"ETHUSDT": -0.2, "BTCUSDT": 0.3})
+        g.placed = True
+        return
+    if g.snapshot is None:
+        p = context.portfolio
+        g.snapshot = {
+            "exposures": p.exposures,
+            "weights": p.weights,
+            "grossExposure": p.gross_exposure,
+            "netExposure": p.net_exposure,
+            "grossLeverage": p.gross_leverage,
+            "netLeverage": p.net_leverage,
+        }
+"""
+    strategy = load_script_strategy(source=source, filename="portfolio.py")
+    runtime = run_runtime_backtest(
+        {
+            "BTCUSDT": _bars([100.0] * 4),
+            "ETHUSDT": _bars([10.0] * 4),
+        },
+        strategy,
+        _cfg(),
+        symbol="BTCUSDT",
+    )
+
+    submitted = [
+        event["symbol"] for event in runtime.order_events
+        if event["eventType"] == "SUBMITTED"
+    ]
+    assert submitted == ["BTCUSDT", "ETHUSDT"]
+    snapshot = strategy.runtime.g.snapshot
+    assert snapshot["exposures"] == {
+        "BTCUSDT": pytest.approx(30_000.0),
+        "ETHUSDT": pytest.approx(-20_000.0),
+    }
+    assert snapshot["weights"] == {
+        "BTCUSDT": pytest.approx(0.3),
+        "ETHUSDT": pytest.approx(-0.2),
+    }
+    assert snapshot["grossExposure"] == pytest.approx(50_000.0)
+    assert snapshot["netExposure"] == pytest.approx(10_000.0)
+    assert snapshot["grossLeverage"] == pytest.approx(0.5)
+    assert snapshot["netLeverage"] == pytest.approx(0.1)
 
 
 def test_order_target_counts_active_remaining_quantity():

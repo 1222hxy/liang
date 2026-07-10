@@ -1,4 +1,4 @@
-"""Script-style strategy façade over the single-symbol runtime.
+"""Script-style strategy façade over the runtime.
 
 Free functions a strategy author calls — ``order_target_value``, ``history``,
 ``set_universe``, ``run_daily`` — bound to one live ``RuntimeContext`` per run.
@@ -7,15 +7,14 @@ Every order function normalizes to a signed *delta* and calls the existing
 / flip from the delta's side and size (see ``orders.py``). Nothing here touches
 the broker, the account, or any exchange SDK — the façade only speaks ``ctx``.
 
-Single-symbol only: ``set_universe`` with more than one symbol raises, and the
-stock-market helpers (fundamentals, index/industry membership) raise
-``NotImplementedError`` — this is a Binance crypto runtime, not a stock backtest.
+The stock-market helpers (fundamentals, index/industry membership) raise
+``NotImplementedError`` — this is a crypto runtime, not a stock backtest.
 """
 
 from __future__ import annotations
 
 import datetime as _dt
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from ..context import StrategyState
 from ..scheduler import parse_utc_time
@@ -170,6 +169,10 @@ class _BarData(_OpaqueFacadeObject):
     def volume(self) -> float:
         return float(_raw_get(self, "_bar").get("volume", 0.0))
 
+    @property
+    def stale(self) -> bool:
+        return bool(_raw_get(self, "_bar").get("stale", False))
+
 
 class _PositionObj(_OpaqueFacadeObject):
     """Position view (``total_amount`` is **signed** for futures long/short)."""
@@ -205,15 +208,17 @@ class _PositionObj(_OpaqueFacadeObject):
 
 
 class _Portfolio(_OpaqueFacadeObject):
-    """``context.portfolio`` — equity, cash and the single open position."""
+    """``context.portfolio`` — account equity, cash and open positions."""
 
     __slots__ = ("_total_value", "_available_cash", "_positions")
 
     def __init__(self, ctx: Any) -> None:
         _raw_set(self, "_total_value", float(ctx.account.equity))
         _raw_set(self, "_available_cash", float(ctx.account.available_balance))
-        view = ctx.positions.get()
-        positions = {view.symbol: _PositionObj(view)} if view is not None else {}
+        positions = {
+            view.symbol: _PositionObj(view)
+            for view in ctx.positions.list()
+        }
         _raw_set(self, "_positions", positions)
 
     @property
@@ -235,6 +240,38 @@ class _Portfolio(_OpaqueFacadeObject):
     @property
     def short_positions(self) -> dict[str, _PositionObj]:
         return {k: p for k, p in self.positions.items() if p.total_amount < 0}
+
+    @property
+    def exposures(self) -> dict[str, float]:
+        return {
+            symbol: position.value * (1.0 if position.total_amount >= 0 else -1.0)
+            for symbol, position in sorted(self.positions.items())
+        }
+
+    @property
+    def gross_exposure(self) -> float:
+        return sum(abs(value) for value in self.exposures.values())
+
+    @property
+    def net_exposure(self) -> float:
+        return sum(self.exposures.values())
+
+    @property
+    def gross_leverage(self) -> float:
+        total = self.total_value
+        return self.gross_exposure / total if total else 0.0
+
+    @property
+    def net_leverage(self) -> float:
+        total = self.total_value
+        return self.net_exposure / total if total else 0.0
+
+    @property
+    def weights(self) -> dict[str, float]:
+        total = self.total_value
+        if not total:
+            return {symbol: 0.0 for symbol in self.exposures}
+        return {symbol: value / total for symbol, value in self.exposures.items()}
 
 
 class _Context(_OpaqueFacadeObject):
@@ -264,7 +301,12 @@ class _Context(_OpaqueFacadeObject):
     @property
     def universe(self) -> list[str]:
         runtime = _raw_get(self, "_runtime")
-        return [runtime.universe] if runtime.universe else []
+        return list(runtime.universe_symbols)
+
+    @property
+    def symbol(self) -> str:
+        runtime = _raw_get(self, "_runtime")
+        return str(runtime.ctx.symbol)
 
 
 class FacadeRuntime:
@@ -274,6 +316,7 @@ class FacadeRuntime:
         self.g = _G(StrategyState())
         self.params = params or {}
         self.universe: str = ""
+        self._universe_symbols: list[str] = []
         self.log = _Log()
         self._ctx: Any = None
         self._context = _Context(self)
@@ -282,14 +325,20 @@ class FacadeRuntime:
     # --- runner glue -----------------------------------------------------
     def bind(self, ctx: Any) -> None:
         ctx_symbol = _normalize_symbol(ctx.symbol)
-        if self.universe and self.universe != ctx_symbol:
+        configured = self.universe_symbols
+        if configured and configured[0] != ctx_symbol:
             raise ValueError(
-                f"strategy universe {self.universe!r} does not match "
+                f"strategy primary symbol {configured[0]!r} does not match "
                 f"runtime symbol {ctx_symbol!r}"
             )
         self._ctx = ctx
-        if not self.universe:
+        if not configured:
             self.universe = ctx_symbol
+            self._universe_symbols = [ctx_symbol]
+        else:
+            self.universe = configured[0]
+            self._universe_symbols = configured
+            self._validate_data_universe(configured)
         state = getattr(ctx, "state", None)
         if state is not None:
             _G.bind(self.g, state)
@@ -309,12 +358,25 @@ class FacadeRuntime:
     def context(self) -> _Context:
         return self._context
 
+    @property
+    def universe_symbols(self) -> list[str]:
+        if self._universe_symbols:
+            return list(self._universe_symbols)
+        return [self.universe] if self.universe else []
+
     def current_data(self) -> dict[str, _BarData]:
-        return {self.universe: _BarData(dict(self.ctx.data.current_bar()))}
+        return {
+            symbol: _BarData(dict(self._data_for(symbol).current_bar()))
+            for symbol in sorted(self.universe_symbols)
+        }
 
     # --- helpers ---------------------------------------------------------
-    def _price(self) -> float:
-        p = self.ctx.data.value("close")
+    def _data_for(self, security: str) -> Any:
+        symbol = self._check_symbol(security)
+        return self.ctx.data.of(symbol)
+
+    def _price(self, security: str) -> float:
+        p = self._data_for(security).value("close")
         return float(p) if p else 0.0
 
     def _cur_qty(self, security: str) -> float:
@@ -331,12 +393,24 @@ class FacadeRuntime:
 
     def _check_symbol(self, security: str) -> str:
         symbol = _normalize_symbol(security)
-        if symbol != self.universe:
+        if symbol not in self.universe_symbols:
             raise ValueError(
-                f"security {symbol!r} is not the runtime symbol {self.universe!r} "
-                f"(single-symbol crypto runtime)"
+                f"security {symbol!r} is not in the strategy universe "
+                f"{self.universe_symbols!r}"
             )
         return symbol
+
+    def _validate_data_universe(self, symbols: Sequence[str]) -> None:
+        data = getattr(self.ctx, "data", None)
+        if data is None:
+            return
+        for symbol in symbols:
+            try:
+                data.of(symbol)
+            except KeyError as exc:
+                raise ValueError(
+                    f"strategy symbol {symbol!r} has no runtime data"
+                ) from exc
 
     def _place_delta(self, security: str, delta: float) -> Any:
         symbol = self._check_symbol(security)
@@ -359,7 +433,7 @@ class FacadeRuntime:
         return self._place_delta(security, float(amount))
 
     def order_value(self, security: str, value: float) -> Any:
-        price = self._price()
+        price = self._price(security)
         if price <= 0:
             return None
         return self._place_delta(security, float(value) / price)
@@ -368,44 +442,58 @@ class FacadeRuntime:
         return self._place_delta(security, float(amount) - self._cur_qty(security))
 
     def order_target_value(self, security: str, value: float) -> Any:
-        price = self._price()
+        price = self._price(security)
         if price <= 0:
             return None
         target = float(value) / price
         return self._place_delta(security, target - self._cur_qty(security))
 
     def order_percent(self, security: str, percent: float) -> Any:
-        price = self._price()
+        price = self._price(security)
         if price <= 0:
             return None
         value = float(percent) * self.context.portfolio.total_value
         return self._place_delta(security, value / price)
 
     def order_target_percent(self, security: str, percent: float) -> Any:
-        price = self._price()
+        price = self._price(security)
         if price <= 0:
             return None
         target = (float(percent) * self.context.portfolio.total_value) / price
         return self._place_delta(security, target - self._cur_qty(security))
 
+    def order_target_portfolio(self, targets: Mapping[str, float]) -> dict[str, Any]:
+        if not isinstance(targets, Mapping):
+            raise TypeError("order_target_portfolio expects a symbol-to-weight mapping")
+        normalized = {
+            _normalize_symbol(symbol): float(percent)
+            for symbol, percent in targets.items()
+        }
+        for symbol in normalized:
+            self._check_symbol(symbol)
+        return {
+            symbol: self.order_target_percent(symbol, normalized[symbol])
+            for symbol in sorted(normalized)
+        }
+
     # --- data façade -----------------------------------------------------
     def history(self, security: str, count: int, field: str = "close",
                 unit: str | None = None) -> list[float]:
-        self._check_symbol(security)
+        data = self._data_for(security)
         normalized_count = int(count)
         if normalized_count <= 0:
             raise ValueError("history count must be positive")
-        bars = self.ctx.data.bars(timeframe=unit, limit=normalized_count)
+        bars = data.bars(timeframe=unit, limit=normalized_count)
         return [float(b[field]) for b in bars if field in b]
 
     def attribute_history(self, security: str, count: int,
                           fields: Sequence[str] = ("close",),
                           unit: str | None = None) -> dict[str, list[float]]:
-        self._check_symbol(security)
+        data = self._data_for(security)
         normalized_count = int(count)
         if normalized_count <= 0:
             raise ValueError("attribute_history count must be positive")
-        bars = self.ctx.data.bars(timeframe=unit, limit=normalized_count)
+        bars = data.bars(timeframe=unit, limit=normalized_count)
         return {f: [float(b[f]) for b in bars if f in b] for f in fields}
 
     def get_current_data(self) -> dict[str, _BarData]:
@@ -413,20 +501,20 @@ class FacadeRuntime:
 
     # --- universe / scheduling ------------------------------------------
     def set_universe(self, security: str | Sequence[str]) -> None:
-        syms = [_normalize_symbol(symbol) for symbol in _as_symbol_list(security)]
-        if len(syms) > 1:
-            raise ValueError(
-                f"Liang runtime is single-symbol; set_universe got {len(syms)} symbols: {syms}"
-            )
+        syms = list(dict.fromkeys(
+            _normalize_symbol(symbol) for symbol in _as_symbol_list(security)
+        ))
         if syms:
             if self._ctx is not None:
                 ctx_symbol = _normalize_symbol(self._ctx.symbol)
                 if syms[0] != ctx_symbol:
                     raise ValueError(
-                        f"strategy universe {syms[0]!r} does not match "
+                        f"strategy primary symbol {syms[0]!r} does not match "
                         f"runtime symbol {ctx_symbol!r}"
                     )
+                self._validate_data_universe(syms)
             self.universe = syms[0]
+            self._universe_symbols = syms
 
     def set_benchmark(self, security: str) -> None:
         # Accepted for source compatibility; a single-symbol runtime has no
@@ -466,7 +554,9 @@ class FacadeRuntime:
         day: int,
         when: str,
     ) -> None:
-        callback = lambda _ctx, fn=func: fn(self.context)
+        def callback(_ctx: Any) -> None:
+            func(self.context)
+
         if kind == "daily":
             self.ctx.scheduler.run_daily(callback, time=when)
         elif kind == "weekly":
@@ -536,6 +626,7 @@ def build_namespace(runtime: FacadeRuntime) -> dict[str, Any]:
         "order_target_value": _FacadeCallable(runtime.order_target_value),
         "order_percent": _FacadeCallable(runtime.order_percent),
         "order_target_percent": _FacadeCallable(runtime.order_target_percent),
+        "order_target_portfolio": _FacadeCallable(runtime.order_target_portfolio),
         # data façade
         "history": _FacadeCallable(runtime.history),
         "attribute_history": _FacadeCallable(runtime.attribute_history),

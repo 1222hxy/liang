@@ -82,6 +82,28 @@ const pendingDelete = ref(null)
 const collectorStatus = ref({ status: 'offline', watchlist: [], receiveSequence: 0 })
 const collectorWatchlist = ref('BTCUSDT')
 const isL1Report = computed(() => report.value?.meta?.engine === 'l1-observed-liquidity-engine')
+const selectedPriceSymbol = ref('')
+const priceSymbols = computed(() => {
+  const symbols = report.value?.source?.symbols || Object.keys(report.value?.series?.prices || {})
+  if (symbols.length) return [...symbols].sort()
+  return report.value?.source?.symbol ? [report.value.source.symbol] : []
+})
+const activePriceSymbol = computed(() => (
+  priceSymbols.value.includes(selectedPriceSymbol.value)
+    ? selectedPriceSymbol.value
+    : priceSymbols.value[0] || ''
+))
+const selectedPriceSeries = computed(() => (
+  report.value?.series?.prices?.[activePriceSymbol.value]
+  || report.value?.series?.price
+  || []
+))
+const selectedPriceMarkers = computed(() => {
+  const primary = report.value?.source?.symbol || ''
+  return (report.value?.series?.markers || []).filter((marker) => (
+    (marker.symbol || primary) === activePriceSymbol.value
+  ))
+})
 
 onMounted(async () => {
   await Promise.all([loadRuns(), loadDatasets(), loadPresets(), loadCollectorStatus()])
@@ -774,13 +796,26 @@ function friendlyError(exc) {
           class="backtest-workbench__chart-wide"
           :data="report?.series?.equityComparison || []"
         />
-        <BacktestTimeSeriesChart
-          title="标的价格"
-          subtitle="K 线视图叠加入场和离场标记。"
-          mode="candles"
-          :data="report?.series?.price || []"
-          :markers="report?.series?.markers || []"
-        />
+        <div class="backtest-workbench__price-chart">
+          <div v-if="priceSymbols.length > 1" class="backtest-workbench__symbol-switch" role="group" aria-label="价格图品种">
+            <button
+              v-for="symbol in priceSymbols"
+              :key="symbol"
+              type="button"
+              :class="activePriceSymbol === symbol ? 'backtest-workbench__symbol-switch--active' : ''"
+              @click="selectedPriceSymbol = symbol"
+            >
+              {{ symbol }}
+            </button>
+          </div>
+          <BacktestTimeSeriesChart
+            :title="activePriceSymbol ? `${activePriceSymbol} 价格` : '标的价格'"
+            subtitle="K 线视图叠加入场和离场标记。"
+            mode="candles"
+            :data="selectedPriceSeries"
+            :markers="selectedPriceMarkers"
+          />
+        </div>
         <BacktestTimeSeriesChart
           title="回撤曲线"
           subtitle="相对滚动高点的资金回撤。"
@@ -1144,6 +1179,38 @@ function friendlyError(exc) {
 
 .backtest-workbench__chart-wide {
   grid-column: 1 / -1;
+}
+
+.backtest-workbench__price-chart {
+  display: grid;
+  min-width: 0;
+}
+
+.backtest-workbench__symbol-switch {
+  display: flex;
+  min-width: 0;
+  overflow-x: auto;
+  border: 1px solid var(--bt-line);
+  border-bottom: 0;
+  background: var(--bt-subtle);
+}
+
+.backtest-workbench__symbol-switch button {
+  min-width: 108px;
+  height: 34px;
+  border: 0;
+  border-right: 1px solid var(--bt-line-soft);
+  background: transparent;
+  padding: 0 12px;
+  color: var(--bt-muted);
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.backtest-workbench__symbol-switch--active {
+  box-shadow: inset 0 -2px 0 var(--bt-green-solid);
+  background: var(--bt-panel) !important;
+  color: var(--bt-green) !important;
 }
 
 @media (max-width: 1280px) {
