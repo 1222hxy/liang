@@ -72,8 +72,10 @@ ctx.orders.place({
 ok = ctx.orders.cancel(ticket.client_order_id)
 ```
 
-回测返回 `True` 表示活动订单已被本地状态机取消。实时环境当前返回 `True`
-表示 adapter 撤单调用没有同步失败且本地状态已更新。
+回测返回 `True` 表示活动订单已被本地状态机取消。实时环境只有在 adapter
+返回可识别的 `CANCELED` 状态时返回 `True`。响应缺少状态、订单 ID 缺失或
+非法、调用异常等不确定结果会 fail closed：返回 `False`，并使订单保持或进入
+活动 `UNKNOWN`，等待 reconcile；不能据此盲目重发撤单或新订单。
 
 长期契约中，撤单也应返回命令结果或 Ticket，最终 `CANCELED` 仍以订单事件为准。
 
@@ -89,14 +91,30 @@ working = ctx.orders.open_orders(ctx.symbol)
 
 ### `fills()`
 
-回测可返回全部或单订单的 `FillView`：
+bar/L1 回测可返回全部或单订单的 `FillView`：
 
 ```python
 fills = ctx.orders.fills(ticket.client_order_id)
 ```
 
-当前实时 pull session 尚未重建逐订单成交，返回空列表。策略不能把实时空列表
-解释为订单一定未成交。
+启用订单的 demo/live pull session 会轮询 open orders、订单历史和 trades，
+对当前进程内已知订单更新状态，并从 trade 记录重建、去重 `FillView`。这个
+reconcile 不是完整的 venue 账本恢复：尚未接入 user stream，也不保证发现
+本进程启动前或本地从未记录的全部订单；跨进程持久化和断线补偿仍未完成。
+当前每次 session 同步只拉取最多 100 条订单历史和 100 条 trades，尚无分页或
+游标追赶。
+
+因此实时空列表只表示当前轮询和本地已知范围内尚未重建到 fill，不能证明 venue
+一定没有成交。
+
+当前 reconcile 还会：
+
+- 按 venue/client order ID 对账；
+- 忽略时间更旧的订单行，防止终态倒退；
+- 根据订单快照和累计 trades 推进 `WORKING`、`PARTIALLY_FILLED`、`FILLED`
+  等状态；
+- 当 venue 成交累计量超过订单原数量时钳制 `OrderView.executed_qty`，同时
+  保留原始 fills 并生成 `RECONCILE_ANOMALY` 审计事件。
 
 ### `estimate()`
 
@@ -130,6 +148,7 @@ OrderIntent(
     quote_order_qty: float | None = None,
     price: float | None = None,
     trigger_price: float | None = None,
+    working_type: str = "LAST_PRICE",
     time_in_force: str | None = None,
     post_only: bool = False,
     reduce_only: bool = False,
@@ -150,12 +169,13 @@ OrderIntent(
 |---|---|
 | `symbol` | 必须与当前单标的 runtime 一致 |
 | `side` | `BUY` / `SELL` |
-| `type` | `MARKET`、`LIMIT`、`STOP`、`STOP_MARKET`、`TAKE_PROFIT`、`TAKE_PROFIT_MARKET` |
+| `type` | 统一类型包括 `MARKET`、`LIMIT`、STOP/TP 变体；各后端能力见下表 |
 | `quantity` | 当前必需，必须为正有限数 |
 | `quote_order_qty` | 字段预留；当前风险检查仍要求 `quantity` |
 | `price` | 限价类必需 |
 | `trigger_price` | 条件单必需 |
-| `time_in_force` | `GTC`、`IOC`、`FOK` |
+| `working_type` | `LAST_PRICE`、`MARK_PRICE`；用于条件触发价格来源 |
+| `time_in_force` | `GTC`、`IOC`、`FOK`、`GTX`；不支持 `GTD` |
 | `post_only` | 限价/条件限价 maker-only |
 | `reduce_only` | 只允许降低反向持仓 |
 | `close_position` | 平掉当前反向持仓；不能同时 `reduce_only` |
@@ -166,6 +186,21 @@ OrderIntent(
 | `tags` | 进入订单 view 和审计记录 |
 
 策略不要仅因为字段存在就假定其完整生效。
+
+### 当前后端能力
+
+| 能力 | bar 回测 | L1 回测 | demo/live pull |
+|---|---|---|---|
+| `MARKET` / `LIMIT` | 支持 | 支持 | 支持 |
+| `STOP` / `STOP_MARKET` | 支持 | 支持 | 不支持，当前明确拒绝 |
+| `TAKE_PROFIT` / `TAKE_PROFIT_MARKET` | 支持 | 支持 | 不支持，当前明确拒绝 |
+| `GTC` | 限价类支持 | 限价类支持 | LIMIT 支持 |
+| `IOC` / `FOK` | 限价类支持 | 限价类支持 | LIMIT 支持，最终行为仍由 venue 决定 |
+| `GTX` / `post_only` | 限价类支持 | 限价类支持 | LIMIT 支持，adapter 映射为 `GTX` |
+| `working_type` 条件触发 | 字段会校验；bar matcher 只有 OHLC 触发源，不区分 mark/last | 支持 LAST/MARK 事件源 | 字段会校验，但当前不提交条件单 |
+| `modify` | 不支持 | 不支持 | 不支持 |
+
+上层策略应按 runtime/adapter capability 选择订单，不应加入 Binance 专用分支。
 
 ## 4. Ticket、View、Fill
 
@@ -184,8 +219,16 @@ ticket.created_at
 ticket.reject_reason
 ```
 
-`accepted=True` 只表示当前本地状态处于已接收/工作/已成交集合，不等同于最终
-成交。
+`accepted=False` 只表示命令已被本地校验、风险检查或 venue **确定拒绝**，
+对应 `status=REJECTED`。
+
+`accepted=True` 表示命令没有被确定拒绝；契约上除 `REJECTED` 外的状态都为
+True，包括 `SUBMITTING`、`UNKNOWN` 和 `PARTIALLY_FILLED`。它不保证 venue
+已经确认，更不保证成交。Ticket 是提交时快照；后续状态必须通过 `get()`、订单
+事件和 fill 查询追踪。尤其 `UNKNOWN` 不能被当作“可以安全重下”的拒绝。
+
+长期如需直接表达 venue ACK，可新增 `REJECTED / ACCEPTED / UNKNOWN` 三态命令
+结果；兼容期内不能把现有 `accepted` 改成“是否已确认”的另一种布尔语义。
 
 ### `OrderView`
 
@@ -272,10 +315,11 @@ UNKNOWN
 | `CANCELED` | 否 | 是 | 已取消 |
 | `REJECTED` | 否 | 是 | 本地、撮合或 venue 拒绝 |
 | `EXPIRED` | 否 | 是 | TIF 或范围结束导致过期 |
-| `UNKNOWN` | 否 | 否 | 最终结果未知，必须对账 |
+| `UNKNOWN` | 是 | 否 | 最终结果未知，按安全原则占用活动订单集合并等待对账 |
 
-`UNKNOWN` 故意既不是活动状态也不是终态。此时不能盲目提交同一业务订单，否则
-可能重复成交。
+`UNKNOWN` 故意是活动状态且不是终态。请求可能已经到达 venue，因此它会计入
+`open_orders()` / `open_order_count()` 的安全集合。此时不能盲目提交同一业务
+订单，否则可能重复成交。
 
 ## 6. 回测生命周期
 
@@ -521,12 +565,12 @@ if position is not None:
 | Ticket | 可用 | 保留并事件化 |
 | 三层 ID | 可用 | 跨恢复稳定 |
 | OrderView | 可用 | 不可变、带版本 |
-| FillView | 回测可用 | 实时 user stream/reconcile |
-| MARKET/LIMIT | 可用 | adapter capability |
-| STOP/TP | bar matcher 可用 | 实时普通/Algo 归一 |
-| IOC/FOK | 回测可用 | venue 对齐 |
-| post-only | 回测可用 | venue 对齐 |
+| FillView | bar/L1 可用；demo/live 对本进程已知订单轮询重建并去重 | user stream、断线补偿、跨进程恢复 |
+| MARKET/LIMIT | bar/L1/demo/live 可用 | adapter capability 持续声明 |
+| STOP/TP | bar/L1 matcher 可用；demo/live 当前拒绝 | 实时普通/Algo 归一 |
+| IOC/FOK | bar/L1 限价类可用；demo/live LIMIT 接受，实时结果由 venue 决定 | venue 细节与事件对齐 |
+| post-only / GTX | bar/L1 限价类可用；demo/live LIMIT 映射为 GTX | venue 细节与事件对齐 |
 | modify | 不支持 | capability + cancel-replace |
-| UNKNOWN | 状态和回测 reconcile 方法存在 | 实时自动 reconcile |
+| UNKNOWN | 活动状态；实时提交不确定结果进入 UNKNOWN，并由 pull reconcile 尝试解析 | user stream、持久化、完整订单发现 |
 | 风险前置 | 可用 | 前置/盘中/灾难三层 |
 | 订单事件回调 | 不支持 | `on_order` / `on_fill` |

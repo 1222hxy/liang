@@ -40,6 +40,12 @@
 - 三层订单 ID；
 - 单 symbol USD-M 回测；
 - 单 symbol USD-M demo/live pull session；
+- demo/live 对本进程已知订单的 open orders/history/trades 主动轮询；
+- 实时不确定提交进入活动 `UNKNOWN`，并可经 pull reconcile 解析；
+- 实时 trade fill 重建与进程内去重；
+- 旧订单快照防终态回退、异常成交累计量钳制和审计；
+- `OrderTicket.accepted` 已统一为“只有确定 `REJECTED` 才为 False”；
+- `run_daily("HH:MM")` 已按 UTC bar event time 触发；
 - 聚宽风格脚本 loader 和单 symbol façade；
 - adapter registry；
 - `backtest/demo/live` 模式；
@@ -54,8 +60,9 @@
 - 数据为单 symbol、单实际周期；
 - 回测账户为单净仓；
 - Spot adapter 尚未接到 `RuntimeContext`；
-- 实时 user stream/reconcile 未完整接入；
+- 实时 user stream、断线补偿、跨进程恢复和完整订单发现未接入；
 - 脚本调度只有限支持；
+- 原生 `prepare()` 生命周期仍未跨后端统一；
 - `ctx.state/log/environment/risk/portfolio/accounts` 尚未成为原生对象；
 - 财务值仍为 `float`；
 - 回测 funding、maintenance margin、liquidation 未完成。
@@ -242,14 +249,24 @@ ctx.positions
 
 ## 11. 阶段 I：实时订单事件和 reconcile
 
-交付：
+当前已完成的基础能力：
+
+- open orders/order history/trades 主动查询；
+- 当前进程内已知订单的 polling reconcile；
+- `UNKNOWN -> resolved` 的基础路径；
+- trade fill 重建和进程内去重；
+- 旧快照防终态回退和异常成交数量审计；
+- 不确定提交保持活动状态，避免按确定拒绝盲目重下。
+
+剩余交付：
 
 - user data stream；
 - 订单、成交、余额和仓位事件归一化；
-- 断线检测和重连；
-- open orders/account/positions/trades 主动查询；
-- `UNKNOWN -> resolved`；
-- client order ID 幂等；
+- 断线检测、重连和缺口补偿；
+- 跨进程订单/成交持久化与恢复；
+- 完整订单发现；
+- order history/trades 分页或游标追赶；
+- client order ID 跨恢复幂等；
 - stale/reconciling 状态；
 - 风险扩大命令门控。
 

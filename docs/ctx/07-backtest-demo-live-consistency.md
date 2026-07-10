@@ -31,12 +31,14 @@ OrderIntent / OrderTicket / OrderView / FillView
 | 数据 | 固定历史 bars | adapter 轮询已完成 K 线 | adapter 轮询已完成 K 线 |
 | 账户/仓位 | 模拟账本 | adapter 快照 | adapter 快照 |
 | 下单默认 | 本地撮合 | session 默认 dry-run | 默认关闭且需显式安全配置 |
-| 订单状态 | 本地状态机 | 当前提交跟踪有限 | 必须对账，当前流式 reconcile 尚未完成 |
+| 订单状态 | 本地状态机 | 订单启用时轮询 reconcile 已知订单 | 订单启用时轮询 reconcile；仍受 live 安全门控 |
 | Spot `ctx` | 未接通 | 未接通 | 未接通 |
 | 多 symbol | 不支持 | 不支持 | 不支持 |
 | user stream | 不适用 | 未接入 runtime | 未接入 runtime |
 
 当前 live/demo session 是 bar-close pull 模型，不是持续 WebSocket 事件内核。
+启用订单时会主动拉取 open orders、订单历史和 trades，对当前进程内已知订单
+更新状态并重建、去重 fills；user stream、跨进程恢复和完整订单发现尚未完成。
 
 ## 3. 运行模式与 adapter
 
@@ -201,6 +203,9 @@ if not ticket.accepted:
 # 不在这里假设 filled
 ```
 
+`accepted=False` 只代表确定的 `REJECTED`。`accepted=True` 也可能对应
+`SUBMITTING` 或 `UNKNOWN`，不能据此推断 venue ACK 或 fill。
+
 这样同一策略迁移到 demo/live 时，不会把 REST ACK 当作成交。
 
 ## 9. `UNKNOWN` 与 reconcile
@@ -222,18 +227,35 @@ venue 已创建订单但本地断连
 2. 停止对同一业务意图盲目重试
 3. 使用 client_order_id 查询
 4. 拉取 open orders / order status / trades
-5. 合并 user stream 事件
+5. 若可用，合并 user stream 事件
 6. 解析为确定状态
-7. 记录 Reconciled 事件
+7. 记录状态变化和 reconcile 审计信息
 ```
 
-当前回测 gateway 已定义 `mark_unknown()` 和 `reconcile()` 合约；当前实时
-gateway 尚未把完整流程接入 user stream。
+当前实时 gateway 已把提交传输异常或无法确认的响应记录为活动
+`UNKNOWN`，并在订单启用的 pull session 中轮询 open orders、订单历史和
+trades，按 `client_order_id` / venue order ID 更新已知订单、解析状态并去重
+fills。`UNKNOWN` 会占用活动订单安全集合，避免被当作确定拒绝后盲目重试。
 
-更具体地说，当前实时 gateway 对提交异常仍会记录本地 `REJECTED`。对超时、
-连接中断和部分 5xx 来说，这不能证明 venue 没有创建订单。该行为是接通真实
-订单前必须修复的安全缺口：不确定的提交结果应先进入 `UNKNOWN`，再按
-`client_order_id` 对账，不能直接当作确定拒绝后重试。
+同一 fail-closed 原则也用于：
+
+- venue 提交响应缺少订单 ID；
+- 撤单时缺少/无法解析 venue order ID；
+- 撤单响应缺少可识别状态；
+- 撤单调用超时、断连或抛出其他不确定异常。
+
+reconcile 会优先采用较新的订单行，忽略可能导致终态回退的旧快照；会从
+trades 重建并去重 `FillView`。若 venue 累计成交量超过订单原数量，本地
+`executed_qty` 会被钳制并产生审计异常事件，原始 fill 记录仍保留以便调查。
+
+当前范围仍只覆盖本进程内已知订单的主动轮询。尚未完成：
+
+- user data stream 及乱序事件合并；
+- 断线检测、重连与缺口补偿；
+- 跨进程订单/成交状态持久化和恢复；
+- 对本地从未记录订单的完整发现；
+- order history/trades 分页或游标追赶；当前每次各查询最多 100 条；
+- 显式 stale/reconciling 状态。
 
 ## 10. 数据和快照陈旧
 
