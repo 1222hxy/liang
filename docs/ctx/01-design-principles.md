@@ -6,11 +6,17 @@
 
 ```text
 ctx
+DataRead / AccountRead / PositionRead / OrderGatewayLike
 OrderIntent / OrderRequest
 OrderTicket / OrderView / FillView
 AccountView / PositionView
 稳定的指标与数据返回类型
 ```
+
+上述四个后端边界由 `runtime/contracts.py` 的 `Protocol` 显式定义，并由
+bar 回测、live/demo、L1 回放的 parity 测试共同锁定；同名属性的手工镜像
+或 docstring 不再视为契约。协议成员同时是抽象接口，显式声明实现却遗漏
+成员的后端不能被实例化。
 
 策略层不允许依赖：
 

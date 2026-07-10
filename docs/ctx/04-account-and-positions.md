@@ -79,6 +79,31 @@ maint_margin = 0
 - total unrealized profit；
 - 资产级余额。
 
+### 2.1 三后端字段可信度
+
+同一个策略可以运行在 K 线回测、live/demo 和 L1 事件回放上，但当前并非所有
+字段都具有同等建模深度。下表中的“占位”表示接口已存在、模型尚未实现；`0.0`
+或 `None` 不能被解释为“真实值恰好为零”或“没有清算风险”。
+
+`fee_maker` / `fee_taker` 的统一契约是**配置费率**，例如 `0.0002`；它们不是
+累计已付手续费金额。累计手续费应从回测结果或账户账本读取，不能通过这两个
+属性推导。
+
+| 字段 | K 线回测 | live/demo | L1 事件回放 |
+| --- | --- | --- | --- |
+| `account_type` | `USDM_FUTURES` | `USDM_FUTURES` | `USDM_FUTURES` |
+| `fee_maker` / `fee_taker` | 配置费率 | 配置费率 | `L1EngineConfig.cost` 配置费率 |
+| `available_balance` | 近似建模：权益减仓位及活动挂单初始保证金 | 交易所账户快照 | 近似值：当前直接等于 `equity`，尚未扣保证金 |
+| `initial_margin` | 单净仓位及可计算挂单保证金 | 交易所账户/仓位快照 | 占位 `0.0` |
+| `maint_margin` | 占位 `0.0` | 交易所账户/仓位快照 | 占位 `0.0` |
+| `break_even_price` | 近似为 `entry_price`，未计手续费和资金费 | 交易所仓位快照（字段可用时） | 占位 `None` |
+| `liquidation_price` | 占位 `None`，强平/MMR 尚未建模 | 交易所仓位快照（字段可用时） | 占位 `None` |
+| `ctx.data.funding_rate()` | 占位 `0.0`，尚未结算资金费 | adapter 返回的最新费率 | 占位 `0.0` |
+
+依赖“占位”字段的策略必须显式处理能力缺失。例如，使用强平价做预警时先判断
+`liquidation_price is not None`，并为回测/L1 配置独立的风险阈值；不要让
+`None` 静默关闭整段风控逻辑。
+
 ## 3. 当前 `ctx.positions`
 
 **状态：有限可用**

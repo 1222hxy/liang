@@ -38,7 +38,7 @@
 - **永远用项目虚拟环境跑 Python**。Windows：`.\.venv\Scripts\python.exe`。
 - 装依赖：`.\.venv\Scripts\python.exe -m pip install -r requirements.txt`。
 - 依赖声明只放 `requirements.txt`（Python）/ `frontend/package.json`（前端）/ `go.mod`（Go）。
-- Python 3.14/Windows 的 HftBacktest 变通：`pip install numpy==2.4.6 numba==0.66.0 hftbacktest==2.4.4 --no-deps`（`README.md:85`）。
+- 归档的 HftBacktest 不在默认依赖中，不作为日常开发环境安装项。
 
 常用命令速查：
 ```powershell

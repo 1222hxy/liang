@@ -74,7 +74,7 @@ This schema is stable enough for the UI and loose enough for future engine integ
   - Report schema builders
   - Binance kline sample-data ingestion
   - Binance kline data preparation and dataset inventory
-  - HftBacktest replay output normalization
+  - Historical HftBacktest report normalization
   - Mock data generation
   - Trade/equity metric computation
   - CSV/JSON export helpers
@@ -82,7 +82,7 @@ This schema is stable enough for the UI and loose enough for future engine integ
   - Analysis run list/detail/export/generation endpoints
   - `POST /api/backtests/analysis/prepare-data`
   - `GET /api/backtests/analysis/datasets`
-  - `POST /api/backtests/analysis/run-hft`
+  - Archived `POST /api/backtests/analysis/run-hft` route returns `410 Gone`
 - `liang/cli.py`
   - `backtest analysis-data` to download and validate Binance kline zips
   - `backtest analysis-sample` for UI report generation from Binance or mock data
@@ -107,14 +107,10 @@ Each zip is opened and parsed once so the response can report `fileCount`, `barC
 .\.venv\Scripts\python.exe -m liang backtest analysis-data --symbol BTCUSDT --interval 1h --start-date 2026-07-01 --end-date 2026-07-03
 ```
 
-## HftBacktest normalization
+## Archived HftBacktest reports
 
-HftBacktest replay reports are generated through:
-
-```http
-POST /api/backtests/analysis/run-hft
-```
-
-The backend stores raw recorder output under `reports/hft-raw/` and normalized UI reports under `reports/backtests/`. HFT report filenames include replay parameters such as `maxSteps`, `orderQty`, and `intervalNs`, so runs with different settings do not overwrite each other.
+New HftBacktest runs are frozen and `POST /api/backtests/analysis/run-hft`
+returns `410 Gone`. The report normalization code remains only so historical
+artifacts can still be inspected.
 
 HFT recorder rows can arrive at sub-second granularity while lightweight-charts requires unique ascending timestamps. The analysis layer aggregates HFT records into one OHLC/equity/drawdown point per second and compacts dense buy/sell markers before returning the report.

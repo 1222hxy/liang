@@ -35,6 +35,7 @@ Liang 是一个**只连 Binance Demo / 公共行情**的现货交易 + 回测分
 | 02 | [02-backtest.md](./02-backtest.md) | `BacktestAnalysisReport` schema、策略预设、HFT 回测链路、数据/报告目录 | 改回测 / 报告前 |
 | 03 | [03-frontend.md](./03-frontend.md) | `api.js` 客户端、`App.vue` 视图、回测工作台组件、WS 行情流 | 改前端前 |
 | 04 | [04-orchestration.md](./04-orchestration.md) | `workbench-manager`(Wails) 与 `workbenchctl`(TUI)、`config.toml`、端口/进程逻辑、构建 | 改管理器 / 端口 / 部署前 |
+| L1 | [L1 observed data and matching](../l1-observed-data-and-matching.md) | USD-M BBO/Trade 采集、Parquet、完整性校验与 L1 回放 | 行情采集 / 精细撮合 |
 | 05 | [05-conventions.md](./05-conventions.md) | 硬约束、编码规范、目录/命名约定、测试、环境变量、安全红线 | **每次动手前都应扫一遍** |
 | 06 | [06-playbooks.md](./06-playbooks.md) | 分步操作手册：加行情接口 / 加 REST 路由 / 加前端组件 / 加策略 / 改端口，每步带命令与验收标准 | 执行具体任务时照做 |
 | 07 | [07-futures-strategy-framework.md](./07-futures-strategy-framework.md) | 合约策略框架【目标】：统一策略接口、合约执行引擎（做空/杠杆/保证金/强平/资金费）、数据管线、报告扩展、「把策略扔进平台跑」的完整流程与分阶段落地 | 写合约策略 / 建策略运行框架前 |
@@ -87,8 +88,8 @@ liang/
 │     ├─ analysis.py       #     报告 schema 构建 + 指标计算 + 数据准备
 │     ├─ binance_data.py   #     Binance 公共数据 zip 下载
 │     ├─ fees.py filters.py #    费用 / 交易规则
-│     ├─ hft_data.py        #     JSONL→npz 转换
-│     └─ hft_runner.py      #     HftBacktest 回放 + tiny-maker 策略
+│     ├─ engine/runtime/    #     唯一标准策略运行时
+│     └─ microstructure/hftbacktest/ # 归档冻结，仅保留源码
 ├─ frontend/               # Vue 3 前端
 │  └─ src/
 │     ├─ api.js            #   HTTP 客户端（多 base-url 回退）

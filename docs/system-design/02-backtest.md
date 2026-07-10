@@ -4,6 +4,7 @@
 > `BacktestAnalysisReport` JSON。** 接新引擎 = 产出这个 schema，或写转换器。
 >
 > 代码位于 `liang/backtest/`；报告构建集中在 `analysis.py`。
+> 策略运行时边界以 [`../runtime-boundaries.md`](../runtime-boundaries.md) 为准。
 
 ---
 
@@ -12,16 +13,17 @@
 | 文件 | 职责 |
 |---|---|
 | `backtest/analysis.py`（2314 行） | 报告 schema 构建、指标计算、Binance kline 摄取、mock 生成、CSV 导入、导出 |
-| `backtest/engine/`（**新，专业 bar 引擎**） | 事件驱动回测引擎，见 §10 |
+| `backtest/engine/runtime/` | 唯一标准策略运行时，承载 `ctx.*`、订单生命周期和 bar 撮合 |
 | `backtest/binance_data.py` | Binance 公共数据 zip 下载（daily klines/aggTrades/trades） |
 | `backtest/fees.py` | 费用常量/计算（`FeeSchedule`） |
 | `backtest/filters.py` | 交易规则（tick/lot/notional）过滤（`SymbolRules`） |
-| `backtest/hft_data.py` | 采集的 JSONL feed → HftBacktest `.npz` 转换 |
-| `backtest/hft_runner.py` | HftBacktest 回放（BBO probe / tiny-maker / aggressive-replay 策略） |
+| `backtest/microstructure/hftbacktest/data.py` | 已归档冻结的数据转换源码 |
+| `backtest/microstructure/hftbacktest/runner.py` | 已归档冻结的回放源码 |
 
-> **两套引擎并存**：
-> - **Bar 引擎**（`backtest/engine/`）—— K 线级、事件驱动，`simulate_strategy` 通过它产出 UI 报告。见 §10。
-> - **HftBacktest 回放**（`hft_runner.py`）—— 订单簿 tick 级真实撮合，走 `run-hft` 路径。见 §6.3。
+> **职责不是平行的两个策略运行时**：
+> - `engine/runtime/` 是唯一标准策略运行时。
+> - `engine/runner.py` 与 `engine/futures/runner.py` 仅为尚未迁移预设保留，已经冻结。
+> - `microstructure/hftbacktest/` 已归档冻结，不实现标准 `ctx.*`，也没有活动运行入口。见 §6.3。
 
 ---
 
@@ -155,18 +157,11 @@ CLI 等价：`backtest analysis-data`（`cli.py:465`）。
 `parse_uploaded_kline_csv` 自动推断字段映射（`infer_kline_field_mapping` `analysis.py:421`）→
 写标准 CSV 到 `data/csv/klines/`。
 
-### 6.3 HftBacktest 真回放路径
+### 6.3 HftBacktest 归档
 
-```text
-1. collect-spot-feed  → data/binance/raw/<SYMBOL>-feed.jsonl   （REST 深度快照 + WS 增量）
-2. prepare-hft-data   → data/hft/<SYMBOL>-feed.npz            （hft_data.py）
-3. run / run-tiny-maker → reports/*.npz                        （hft_runner.py）
-4. report / run-hft   → reports/backtests/*.json（规范化）+ reports/hft-raw/*（原始）
-```
-- Web 等价：`POST /api/backtests/analysis/run-hft`（`BacktestHftRunRequest`，strategy ∈ {aggressive-replay, tiny-maker}）。
-- `generate_hft_backtest_analysis`（`analysis.py:637`）读 `reports/hft-raw` 的 `.npz`（`np.load(...)["strategy"]`），
-  规范化成报告。
-- **文件名含回放参数**（`maxSteps/orderQty/intervalNs`），不同设置不互相覆盖（`README.md:169`）。
+源码和历史报告保留用于参考，但 CLI 命令已撤下，执行 API 固定返回
+`410 Gone`，数据中心不再列出 HFT 数据集，HftBacktest/Numba 也不属于
+默认依赖。恢复前必须先明确 L2 数据质量、延迟模型和独立验收标准。
 
 ---
 
@@ -175,9 +170,9 @@ CLI 等价：`backtest analysis-data`（`cli.py:465`）。
 ```text
 data/
   binance/klines/<SYMBOL>/<INTERVAL>/   # prepare-data 下载的日级 zip
-  binance/raw/<SYMBOL>-feed.jsonl        # collect-spot-feed 采集
+  binance/raw/<SYMBOL>-feed.jsonl        # 历史逐笔采集文件（归档）
   csv/klines/                            # CSV 导入的标准化 K 线
-  hft/<SYMBOL>-*.npz                     # prepare-hft-data 产物
+  hft/<SYMBOL>-*.npz                     # 历史 HFT 产物（归档）
   fund_pool.json                         # 资金池持久化
 reports/
   backtests/*.json                       # 规范化 BacktestAnalysisReport（UI 消费）
@@ -226,7 +221,7 @@ reports/
 | `engine/strategy.py` | `Strategy` 基类 + `Decision` + 注册表（`register_strategy`/`create_strategy`） |
 | `engine/strategies_builtin.py` | 四个内置策略（见 §5），import 即自注册 |
 | `engine/metrics.py` | Sharpe/Sortino/Calmar、最大回撤及持续期、暴露度、换手率、期望值、盈亏金额比、连胜连亏 |
-| `engine/runner.py` | 事件循环 `run_backtest(bars, strategy, config)` → `EngineResult` |
+| `engine/runner.py` | 已冻结的 Spot 兼容循环，仅供现有预设和回归基线使用 |
 
 ### 10.2 因果契约（消除未来函数）【约束】
 1. 在 bar `t` 的 **close** 用截至 `t` 的指标算信号（`strategy.decide`）。

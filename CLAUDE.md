@@ -64,6 +64,12 @@ cd frontend && npm install && npm run dev        # :7584
 
 Python 3.14/Windows 装 HftBacktest 的变通：`pip install numpy==2.4.6 numba==0.66.0 hftbacktest==2.4.4 --no-deps`（见 `README.md`）。
 
+## 网络与代理
+
+- 访问外网时如果需要代理（包括 Git 推送/拉取、依赖下载和 HTTP 请求），使用本机代理 `http://127.0.0.1:7897`。
+- 优先通过当前命令或当前终端会话的 `HTTP_PROXY` / `HTTPS_PROXY` 环境变量启用代理，不要修改用户或系统的全局代理配置。
+- PowerShell 示例：`$env:HTTP_PROXY='http://127.0.0.1:7897'; $env:HTTPS_PROXY='http://127.0.0.1:7897'; git push`。
+
 ## 硬约束（最高优先级，违反的改动不接受）
 
 1. **交易环境可切换（demo/live/backtest）+ 交易所适配器化**（2026-07-09 用户显式变更范围）：最终目标服务**实盘**，故交易访问必须经**交易所适配器**边界（币安 = 首个 adapter，后续可加其它所），**禁止把 demo 或币安焊死进上层**。但**默认仍只跑 Demo/公共端点**；实盘（主网 `fapi.binance.com`/真实密钥/真单）**默认关闭**，须**显式配置 + 实盘二次确认 + 安全护栏**方可启用——未经用户显式指示，不得连主网或下真单。

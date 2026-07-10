@@ -1,8 +1,8 @@
 # 04 · 进程编排（Go / Orchestration）
 
-> `cmd/` 下两个独立的 Go 进程管理器：**`workbench-manager`（Wails 桌面 GUI）** 与
-> **`workbenchctl`（终端 TUI）**。二者都负责启停 backend + frontend 两个子进程，但独立实现、
-> 侧重不同。改端口/部署/进程行为看这里。
+> `cmd/` 下两个 Go 入口：**`workbench-manager`（Wails 桌面 GUI）** 与
+> **`workbenchctl`（终端 TUI）**。二者共享 `internal/manager`，负责启停 backend、L1 collector、
+> frontend 三个子进程。改端口/部署/进程行为看这里。
 
 ---
 
@@ -12,9 +12,9 @@
 |---|---|---|
 | 形态 | Wails 桌面应用（GUI，内嵌 Vue） | 纯终端 TUI（ANSI 清屏重绘） |
 | 入口 | `cmd/workbench-manager/{main.go,app.go}` | `cmd/workbenchctl/main.go` |
-| 配置 | **读 `config.toml`**（可编辑、持久化） | **硬编码常量**（backend 8000 / frontend 5173） |
+| 配置 | **读 `config.toml`**（可编辑、持久化） | 读取同一 `config.toml` |
 | 端口冲突 | 可选 kill（`kill_on_port_conflict` / Force）+ 保护 PID | 不主动 kill，仅显示 `external-port-open` |
-| 环境注入 | 注入 `LIANG_*`（见 §4） | 仅继承 `os.Environ()` |
+| 环境注入 | 注入 `LIANG_*`（见 §4） | 通过共享 manager 注入同一组变量 |
 | 日志 | 每服务环形缓冲（`max_lines`，默认 500），Wails 事件推 UI | 每服务环形缓冲 200 行，TUI 显示尾部 16 行 |
 | 产物 | `bin/workbench-manager.exe`（+ `.lnk`） | `bin/workbenchctl.exe` |
 | 适用 | 日常使用、给非开发者 | 快速开发、无 GUI 环境 |
@@ -38,7 +38,7 @@
 StartAll, StopAll, RestartAll, ForceRestartAll,
 StartService, ForceStartService, StopService, RestartService, ForceRestartService,
 GetLogs`。
-- `StartService(name)` 中 `name ∈ {"backend","frontend"}`（常量 `app.go:24`）。
+- `StartService(name)` 中 `name ∈ {"backend","collector","frontend"}`。
 - `SaveConfigText`：校验 TOML → normalize → 写盘 → 重建服务 → 推状态（`app.go:150`）。
 - `GetStatus` 回 `AppStatus{ProjectRoot,ConfigPath,BackendURL,FrontendURL,Services:[StatusSnapshot]}`。
 
@@ -83,6 +83,17 @@ workdir = '.'
 command = '.\.venv\Scripts\python.exe'
 args = ['-m', 'uvicorn', 'liang.api:app', '--host', '{host}', '--port', '{port}']
 
+[collector]
+enabled = true
+host = '127.0.0.1'
+port = 8010
+kill_on_port_conflict = false
+start_timeout_seconds = 25
+stop_timeout_seconds = 10
+workdir = '.'
+command = '.\.venv\Scripts\python.exe'
+args = ['-m', 'liang.marketdata.l1.daemon', '--host', '{host}', '--port', '{port}', '--output-root', 'data/l1', '--symbols', 'BTCUSDT']
+
 [frontend]
 enabled = true
 host = '127.0.0.1'
@@ -114,23 +125,24 @@ max_lines = 500
 | `LIANG_BACKEND_URL` | `http://<backend.host>:<backend.port>` |
 | `LIANG_BACKEND_HOST` | backend.host |
 | `LIANG_BACKEND_PORT` | backend.port |
+| `LIANG_COLLECTOR_URL` | `http://<collector.host>:<collector.port>` |
+| `LIANG_COLLECTOR_HOST` | collector.host |
+| `LIANG_COLLECTOR_PORT` | collector.port |
 | `LIANG_FRONTEND_HOST` | frontend.host |
 | `LIANG_FRONTEND_PORT` | frontend.port |
 
 > 前端 `vite.config.js` 正是消费 `LIANG_FRONTEND_HOST/PORT` 与 `LIANG_BACKEND_URL`（代理目标）。
 > 所以**通过管理器启动时，前后端端口自动对齐**；手动 `npm run dev` 则走 vite 默认（7586）。
-> `workbenchctl` **不注入**这些变量，它自己用固定 5173/8000。
+> `workbenchctl` 与桌面管理器都通过 `internal/manager` 注入这些变量。
 
 ---
 
 ## 5. `workbenchctl`（终端 TUI）【现状】
 
-`cmd/workbenchctl/main.go`：
-- 常量：`backendPort=8000`、`frontendPort=5173`、`maxLogLines=200`（`main.go:21`）。
-- backend 命令：`<venv>/python -m uvicorn liang.api:app --host 127.0.0.1 --port 8000`（`main.go:51`）。
-- frontend 命令：`npm(.cmd) run dev -- --host 127.0.0.1 --port 5173`（`main.go:57`）。
+`cmd/workbenchctl/main.go` 读取与桌面管理器相同的 `config.toml` 和共享服务状态。
 - TUI 按键（`runTUI` `main.go:72`）：
-  `s`=全启 `p`=全停 `r`=重启 `b`=切 backend `f`=切 frontend `1/2`=看日志 `c`=清日志 `q`=退出。
+  `s`=全启 `p`=全停 `r`=重启 `b`=切 backend `l`=切 collector `f`=切 frontend
+  `1/2/3`=看日志 `c`=清日志 `q`=退出。
 - `SIGINT/SIGTERM` → `stopAll` 后退出（`main.go:61`）。
 - 无端口 kill 逻辑；端口被占仅显示 `external-port-open`（`main.go:234`）。
 
@@ -152,9 +164,11 @@ max_lines = 500
 
 `build_workbench_manager.ps1`：
 ```powershell
-# 1. 构建管理器前端
+# 1. 构建 L1 Parquet helper
+go build -o "bin\l1-parquet.exe" ".\cmd\l1-parquet"
+# 2. 构建管理器前端
 cd cmd/workbench-manager/frontend && npm run build
-# 2. Go 构建（desktop+production tag，隐藏控制台窗口）
+# 3. Go 构建（desktop+production tag，隐藏控制台窗口）
 go build -tags "desktop,production" -ldflags="-H windowsgui" -o "bin\workbench-manager.exe" ".\cmd\workbench-manager"
 ```
 - `GOCACHE` 指到 `.tmp/go-build`。
@@ -176,6 +190,6 @@ go build -tags "desktop,production" -ldflags="-H windowsgui" -o "bin\workbench-m
 ---
 
 ## 9. 编排改动验收【验收】
-- 改 `app.go` 后：`.\build_workbench_manager.ps1` 成功，`bin\workbench-manager.exe` 能启停两服务，状态/日志正常。
+- 改 manager 后：`.\build_workbench_manager.ps1` 成功，`bin\workbench-manager.exe` 能启停三服务，状态/日志正常。
 - 改 `workbenchctl`：`go build ./cmd/workbenchctl` 通过，TUI 按键行为符合预期。
 - 改端口：管理器启动后前端能连后端，浏览器无 CORS 报错，`/api/health` 可达。

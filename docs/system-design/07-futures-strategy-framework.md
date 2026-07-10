@@ -1,6 +1,11 @@
 # 07 · 合约策略框架：从「写策略」到「扔进回测平台跑」
 
-> **本篇是权威设计 + 给 Codex 的实施规格。** 目标：把「用户写一个合约策略 → 扔进回测平台运行 → 拿到规范化报告」这条链路的**框架**定死。
+> **历史设计，已停止作为实施依据。** 其中“同一个策略直接驱动 bar runner 与
+> HftBacktest”的路线已被取代。当前权威边界见
+> [`../runtime-boundaries.md`](../runtime-boundaries.md)：runtime 是唯一标准策略运行时，
+> HftBacktest 是隔离的微观结构重放后端，旧 Spot/Futures runner 已冻结。
+>
+> 本篇原始目标：把「用户写一个合约策略 → 扔进回测平台运行 → 拿到规范化报告」这条链路的**框架**定死。
 > 本篇**不写具体交易策略**，只建**运行策略的地基**。策略作者（用户）以后只需实现一个接口，不碰引擎。
 >
 > 标签沿用本目录约定：**【现状】** 已实现可依赖；**【目标】** 本框架要新建；**【约束】** 硬规则不得违反；**【验收】** 如何自证。
@@ -282,6 +287,7 @@ register_strategy(MyFundingCarry.id, lambda p: MyFundingCarry(p))
 - **阶段 3｜资金费率**：funding 下载 + 每 8h 结算。验收：持仓跨结算点，`totalFunding` 与手算一致。
 - **阶段 4｜逐笔引擎插拔**：`hft_runner` 加 `run_strategy_replay`，同一策略跑逐笔。验收：tiny-maker 用新接口重写，输出与旧 `run_tiny_maker_strategy` 一致。
 - **阶段 5｜部分成交 + ADL + 全仓**：完整档补齐。验收：部分成交/ADL 事件被记录，全仓与逐仓强平差异正确。
+  - **账务收敛约束**：阶段 5 必须以 L1 `ObservedFuturesAccount` 已覆盖的 one-way/hedge 能力边界为基准，收敛现有 `FuturesAccount` 与 `ObservedFuturesAccount` 的公共账务内核或明确适配边界；不得为部分成交、ADL 或 cross 再新增第三套平行钱包。这里的“基准”指能力与事件语义，不要求直接复用当前 L1 实现。
 - **阶段 6｜前端合约视图**：SHORT 配色、funding/杠杆/强平 KPI 与图。
 
 ### 实施进度（换会话先读这张表；每完成一步就更新）

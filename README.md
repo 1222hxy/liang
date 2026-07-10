@@ -3,6 +3,11 @@
 Trading workbench with spot, USD-M futures, backtest, and strategy-runtime
 workflows. Exchange connectivity defaults to simulated/demo trading.
 
+`liang.backtest.engine.runtime` is the only standard strategy runtime. The old
+Spot/Futures runners are frozen compatibility baselines, and HftBacktest is
+archived and frozen outside the active product path. See
+[`docs/runtime-boundaries.md`](docs/runtime-boundaries.md).
+
 Exchange access is resolved by `venue + market + mode` through a swappable
 adapter registry. Binance is the first adapter. Supported modes are `backtest`,
 `demo`, and `live`; network clients cannot be created in `backtest` mode, and
@@ -82,16 +87,16 @@ Older `BINANCE_TESTNET_API_KEY` and `BINANCE_TESTNET_API_SECRET` variables are i
 ## Workbench Manager
 
 `bin\workbench-manager.exe` is a desktop launcher that starts, stops, and
-supervises the backend (`uvicorn`) and frontend (`vite`) processes. Its
+supervises the backend (`uvicorn`), L1 collector, and frontend (`vite`) processes. Its
 settings live in `config.toml` at the project root; the file is created with
 defaults on first run.
 
-Each of the `[backend]` and `[frontend]` sections accepts:
+Each of the `[backend]`, `[collector]`, and `[frontend]` sections accepts:
 
 | Key | Default | Purpose |
 | --- | --- | --- |
 | `enabled` | `true` | Whether the manager controls this service. |
-| `host` / `port` | `127.0.0.1` / `8000`,`7586` | Address the service must open to count as ready. |
+| `host` / `port` | `127.0.0.1` / `8000`,`8010`,`7586` | Address the service must open to count as ready. |
 | `kill_on_port_conflict` | `false` | If the port is already open, terminate the owner before starting. When `false`, an open port is treated as an external service and left alone. |
 | `disable_auto_restart` | `false` | Opt out of automatic restart for this service (see below). |
 | `start_timeout_seconds` | `25` | How long to wait for the port to open before failing the start. |
@@ -105,7 +110,7 @@ exponential backoff (1s, 2s, 4s … capped at 30s). After 8 consecutive failures
 the manager gives up and reports a crash loop in the service's last-error field;
 start it again manually to retry. Auto-restart only applies to a process that
 reached its port at least once, so a misconfigured command fails once instead of
-looping. Set `disable_auto_restart = true` under `[backend]` or `[frontend]` to
+looping. Set `disable_auto_restart = true` under any service section to
 turn supervision off for that service.
 
 **System tray.** Closing the window hides it to the system tray rather than
@@ -117,7 +122,7 @@ reopens the window.
 **Memory.** The Go layer sets a soft heap limit and periodically returns freed
 memory to the OS, so `workbench-manager.exe` itself stays small (tens of MB).
 Note the bulk of memory in a running workbench belongs to the child processes it
-launches — `node` (Vite dev server) and `python` (uvicorn) — and to the WebView2
+launches — `node` (Vite dev server) and Python (uvicorn/collector) — and to the WebView2
 runtime that renders this window; those are separate processes and are not
 affected by the Go layer's limits. Minimizing to the tray does **not** free the
 WebView2 memory (the window is only hidden). To reclaim it, quit from the tray.
@@ -165,75 +170,21 @@ The order ticket reads the account's actual position mode: it sends
 one-way mode. Orders require `confirm=true`; live writes additionally require the
 live confirmation phrase and configured safety limits.
 
-## HftBacktest Spot Replay
+## Archived HftBacktest Backend
 
-The backtest commands are read-only market-data workflows. They do not place
-orders and do not use account credentials.
-
-Install the dependencies:
-
-```powershell
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-```
-
-On Python 3.14 for Windows, HftBacktest 2.4.4 currently declares older
-NumPy/Numba constraints than the available wheels. If the `backtest` commands
-say HftBacktest is not importable after installing requirements, use the
-working local workaround:
-
-```powershell
-.\.venv\Scripts\python.exe -m pip install numpy==2.4.6 numba==0.66.0 hftbacktest==2.4.4 --no-deps
-```
-
-Download public Spot data and symbol rules:
-
-```powershell
-.\.venv\Scripts\python.exe -m liang backtest fetch-spot-data --symbol BTCUSDT --dataset aggTrades --start-date 2026-07-01 --end-date 2026-07-01 --exchange-info --output-dir data/binance
-```
-
-For true order-book replay, collect a current Spot depth/trade feed:
-
-```powershell
-.\.venv\Scripts\python.exe -m liang backtest collect-spot-feed --symbol BTCUSDT --duration-seconds 60 --output data/binance/raw/BTCUSDT-feed.jsonl
-```
-
-Convert the collected JSONL to HftBacktest npz format:
-
-```powershell
-.\.venv\Scripts\python.exe -m liang backtest prepare-hft-data --input data/binance/raw/BTCUSDT-feed.jsonl --output data/hft/BTCUSDT-feed.npz
-```
-
-Run the first replay probe and report it:
-
-```powershell
-.\.venv\Scripts\python.exe -m liang backtest run --data data/hft/BTCUSDT-feed.npz --output reports/BTCUSDT-bbo.npz --tick-size 0.01 --lot-size 0.00001 --maker-fee 0.001 --taker-fee 0.001
-.\.venv\Scripts\python.exe -m liang backtest report --kind bbo --input reports/BTCUSDT-bbo.npz
-```
-
-Run a minimal post-only maker strategy:
-
-```powershell
-.\.venv\Scripts\python.exe -m liang backtest run-tiny-maker --data data/hft/BTCUSDT-feed.npz --output reports/BTCUSDT-tiny-maker.npz --tick-size 0.01 --lot-size 0.00001 --maker-fee 0.001 --taker-fee 0.001 --order-qty 0.0001
-.\.venv\Scripts\python.exe -m liang backtest report --kind strategy --input reports/BTCUSDT-tiny-maker.npz
-```
-
-The tiny strategy cancels old quotes each step, then posts one buy at best bid
-and one sell at best ask using post-only limit orders. It is a plumbing smoke
-test for order simulation, fees, position, and mark-to-market reporting, not a
-profitability claim.
-
-Binance REST endpoints and `data.binance.vision` are not full historical Spot
-order-book replay sources. The HftBacktest path above uses locally collected
-depth/trade JSONL, with an initial REST depth snapshot followed by WebSocket
-updates.
+The retained source under `liang/backtest/microstructure/hftbacktest/` is
+archived and frozen. It has no active CLI/API run entry point and its optional
+dependencies are not installed by `requirements.txt`. Historical source and
+reports remain available for reference; new strategy work belongs in
+`liang.backtest.engine.runtime`.
 
 ## Backtest Analysis Workbench
 
 The web workbench consumes normalized JSON reports under `reports/backtests/`
-and local datasets under `data/`. It supports two data paths:
+and local datasets under `data/`. It supports two active data paths:
 
 - Binance public kline zip files for UI-facing strategy analysis.
-- Local HftBacktest `.npz` feeds for replay analysis.
+- Imported CSV kline files.
 
 Prepare Binance kline data explicitly:
 
@@ -249,6 +200,18 @@ Generate UI reports from the prepared Binance data:
 .\.venv\Scripts\python.exe -m liang backtest analysis-sample --symbol BTCUSDT --interval 1h --start-date 2026-07-01 --end-date 2026-07-03 --initial-capital 10000
 ```
 
+Observed L1 collection and replay:
+
+```powershell
+.\build_l1_parquet_helper.ps1
+.\.venv\Scripts\python.exe -m liang l1 collect --symbols BTCUSDT
+.\.venv\Scripts\python.exe -m liang l1 validate --symbol BTCUSDT
+.\.venv\Scripts\python.exe -m liang l1 replay --symbol BTCUSDT
+```
+
+See [docs/l1-observed-data-and-matching.md](docs/l1-observed-data-and-matching.md)
+for storage guarantees, matching rules, and explicit L1 limitations.
+
 The web API exposes the same workflow:
 
 - `GET /api/backtests/analysis/datasets`
@@ -256,13 +219,7 @@ The web API exposes the same workflow:
 - `GET /api/backtests/analysis/runs`
 - `GET /api/backtests/analysis/run?path=...`
 - `POST /api/backtests/analysis/generate-sample`
-- `POST /api/backtests/analysis/run-hft`
 - `GET /api/backtests/analysis/export?path=...&format=json|csv`
-
-HftBacktest replay reports are written to `reports/backtests/`; raw recorder
-outputs are written to `reports/hft-raw/`. Replay report filenames include
-the strategy and replay parameters, so different `maxSteps`, `orderQty`, and
-`intervalNs` settings do not overwrite each other.
 
 The frontend API client tries the current origin first and falls back to
 `http://127.0.0.1:8000`, which allows the workbench to keep working when it is

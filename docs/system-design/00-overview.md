@@ -13,7 +13,7 @@ Liang Trading Workbench 是一个**面向 Binance Demo 环境的现货交易与�
 
 1. **实时行情**：展示现货 K 线、盘口深度、逐笔成交、24h 统计（走 Binance **公共**行情端点，无需凭证）。
 2. **Demo 下单**：在 `https://demo-api.binance.com` 上做**模拟**下单 / 撤单 / 查询（需 Demo 凭证）。
-3. **回测分析**：从 Binance 公共 K 线或本地 HftBacktest npz 数据，产出规范化的
+3. **回测分析**：从 Binance 公共 K 线或本地 CSV 数据，产出规范化的
    `BacktestAnalysisReport`，在 UI 上可视化（权益曲线、回撤、交易分布、逐笔账本）。
 4. **进程编排**：用 Go 管理器一键启停 backend + frontend，处理端口冲突与日志。
 
@@ -26,7 +26,7 @@ Liang Trading Workbench 是一个**面向 Binance Demo 环境的现货交易与�
 ### 1.3 非目标【目标 / 明确不做】
 
 - 不做真实资金管理、不做撮合引擎、不做多用户/权限系统（当前是单机单用户桌面工具）。
-- HftBacktest 的 tiny-maker 策略是**管线冒烟测试**，不是盈利策略。见 `README.md:126`。
+- HftBacktest 已归档冻结，不属于当前产品运行路径。
 
 ---
 
@@ -125,9 +125,8 @@ App.vue 下单票 → POST /api/orders/test | /api/orders/place | /api/orders/ca
 准备数据 → POST /api/backtests/analysis/prepare-data （下载 Binance kline zip 到 data/binance/klines）
 生成报告 → POST /api/backtests/analysis/generate-sample （对每个策略预设产出 BacktestAnalysisReport JSON）
           或 POST /api/backtests （同步执行，预生成 SSE 事件序列）
-          或 POST /api/backtests/analysis/run-hft （HftBacktest npz 回放 → 规范化报告）
 浏览 / 导出 → GET /api/backtests/analysis/runs|run|export
-报告落盘 → reports/backtests/*.json（规范化）；reports/hft-raw/*（原始 recorder）
+报告落盘 → reports/backtests/*.json（规范化）
 ```
 - 详见 [02-backtest](./02-backtest.md).
 
@@ -141,7 +140,7 @@ App.vue 下单票 → POST /api/orders/test | /api/orders/place | /api/orders/ca
 | 公共行情 WS | depth/trade/kline 已实现 | +aggTrade/bookTicker/miniTicker/!ticker@arr |
 | Demo 账户/订单 | account/openOrders/allOrders/myTrades/order(test)/order/cancel-all 已实现 | +GET order / DELETE order / rateLimit / allocations |
 | 历史数据下载 | 日级 klines/aggTrades/trades zip | +月级 / 校验和 / 数据清单与缺口报告 |
-| 回测引擎 | 样本生成器 + HftBacktest 回放（tiny-maker / aggressive-replay） | 接入真实策略引擎（产出同一 schema） |
+| 回测引擎 | 标准 runtime + 冻结的兼容 runner | 逐步迁移兼容预设到标准 runtime |
 | 回测任务 | `POST /api/backtests` **同步**执行，事件是**预生成回放**（非真并发流） | 真正的异步任务队列 + 实时进度流 |
 | 编排 | Wails GUI + 终端 TUI，本机启停 | —— |
 | 多用户 / 鉴权 | 无（单机单用户） | 非目标 |
@@ -154,8 +153,7 @@ App.vue 下单票 → POST /api/orders/test | /api/orders/place | /api/orders/ca
 
 ## 6. 技术栈与版本【现状】
 
-- **Python**：3.14（Windows）。依赖见 `requirements.txt`。HftBacktest 在 3.14 需 `--no-deps` 变通装
-  `numpy==2.4.6 numba==0.66.0 hftbacktest==2.4.4`（`README.md:85`）。
+- **Python**：3.14（Windows）。依赖见 `requirements.txt`；归档的 HftBacktest 不在默认依赖中。
 - **后端库**：`fastapi==0.125.0`、`uvicorn[standard]==0.38.0`、`httpx==0.28.1`、`websockets==15.0.1`、
   `binance-sdk-spot==9.2.0`、`python-dotenv==1.1.1`、`pydantic`。
 - **前端**：Vue 3 + Vite + Tailwind + `lightweight-charts` + `@lucide/vue`。见 [03-frontend](./03-frontend.md).

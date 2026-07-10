@@ -95,7 +95,7 @@
 |---|---|---|
 | GET | `/api/backtests/reports` | 扫描 `reports/` 原始文件清单（`api.py:866`） |
 | GET | `/api/backtests/report` | `path,kind` 读单个原始报告摘要（`api.py:888`） |
-| POST | `/api/backtests/run-tiny-maker` | `TinyMakerRequest` 跑 tiny-maker（`api.py:910`） |
+| POST | `/api/backtests/run-tiny-maker` | 已冻结，固定返回 `410 Gone` |
 | POST | `/api/backtests` | `BacktestCreateRequest` 创建任务（**同步执行**）（`api.py:932`） |
 | GET | `/api/backtests` | 任务列表（内存）（`api.py:946`） |
 | GET | `/api/backtests/{id}/status` | 任务状态（`api.py:963`） |
@@ -108,7 +108,7 @@
 | GET | `/api/backtests/analysis/datasets` | 本地数据集清单（`api.py:1069`） |
 | POST | `/api/backtests/analysis/upload-csv` | `BacktestCsvUploadRequest` 导入 CSV K 线（`api.py:1081`） |
 | POST | `/api/backtests/analysis/prepare-data` | `BacktestDataPrepareRequest` 下载 Binance kline zip（`api.py:1108`） |
-| POST | `/api/backtests/analysis/run-hft` | `BacktestHftRunRequest` HftBacktest 回放（`api.py:1133`） |
+| POST | `/api/backtests/analysis/run-hft` | 已冻结，固定返回 `410 Gone` |
 | GET | `/api/backtests/analysis/export` | `path,format=json\|csv` 导出（`api.py:1164`） |
 
 ### 2.6 WebSocket

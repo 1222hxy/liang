@@ -1,5 +1,8 @@
 # Runtime 撮合引擎架构
 
+> 运行时归属、HftBacktest 隔离和旧 runner 冻结规则以
+> [`runtime-boundaries.md`](./runtime-boundaries.md) 为准。
+
 本文记录 `liang/backtest/engine/runtime/` 里订单撮合链路的当前边界。目标是让后续扩展撮合、延迟、风控、事件日志时不再把所有逻辑塞回 `orders.py`。
 
 ## 1. 当前职责划分

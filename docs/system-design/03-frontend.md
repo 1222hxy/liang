@@ -110,7 +110,7 @@ frontend/
 | 跑任务(向导) | `apiPost` + `apiStreamEvents` + `apiGet` | `POST /api/backtests` → `/{id}/stream` → `/{id}/result` |
 | 准备数据 | `apiPost` | `/api/backtests/analysis/prepare-data` |
 | 导入 CSV | `apiPost` | `/api/backtests/analysis/upload-csv` |
-| HFT 回放 | `apiPost` | `/api/backtests/analysis/run-hft` |
+| HFT 回放 | 已归档 | 后端路由固定返回 `410 Gone` |
 | 导出 JSON/CSV | `apiDownload` | `/api/backtests/analysis/export?...&format=` |
 | 删除 | `apiDelete` | `/api/backtests/analysis/run?path=` |
 
