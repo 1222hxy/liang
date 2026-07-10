@@ -1,0 +1,3 @@
+# Project-level cloc options.
+# Run from the repository root: cloc --config=cloc .
+--exclude-ext=json
