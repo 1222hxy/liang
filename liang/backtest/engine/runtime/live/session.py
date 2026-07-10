@@ -18,6 +18,7 @@ own ``should_stop``; the session needs no change.
 from __future__ import annotations
 
 import asyncio
+import time
 from typing import Any, Callable
 
 from ..context import OrdersFacade, RuntimeContext
@@ -34,7 +35,7 @@ class LiveRuntimeSession:
                  fee_maker: float = 0.0002, fee_taker: float = 0.0004,
                  klines_limit: int = 500, drop_unclosed: bool = True,
                  params: dict[str, Any] | None = None) -> None:
-        self.symbol = symbol
+        self.symbol = str(symbol).upper()
         self.environment = environment
         self._interval = interval
         self._klines_limit = klines_limit
@@ -47,21 +48,37 @@ class LiveRuntimeSession:
                 MarketType.USDM_FUTURES,
                 mode=environment,
             )
+        if allow_orders:
+            required = (
+                "place_order",
+                "cancel_order",
+                "cancel_all_orders",
+                "open_orders",
+                "order_history",
+                "trades",
+            )
+            missing = [name for name in required if not callable(getattr(adapter, name, None))]
+            if missing:
+                raise TypeError(
+                    "order-enabled live sessions require venue reconciliation methods: "
+                    + ", ".join(missing)
+                )
         self._adapter = adapter
 
-        self._data = LiveDataProvider(symbol)
+        self._data = LiveDataProvider(self.symbol)
         self._account = LiveAccountProvider(fee_maker=fee_maker, fee_taker=fee_taker)
-        self._positions = LivePositionProvider(symbol)
-        self._gateway = LiveOrderGateway(adapter, symbol, dry_run=not allow_orders,
+        self._positions = LivePositionProvider(self.symbol)
+        self._gateway = LiveOrderGateway(adapter, self.symbol, dry_run=not allow_orders,
                                          live_confirmation=live_confirmation,
                                          fee_maker=fee_maker, fee_taker=fee_taker)
         self._orders_facade = OrdersFacade(self._gateway)
         self._ctx = RuntimeContext(
             data=self._data, account=self._account, positions=self._positions,
-            orders=self._orders_facade, symbol=symbol, instrument_type="usdm_futures",
+            orders=self._orders_facade, symbol=self.symbol, instrument_type="usdm_futures",
             params=params or {},
         )
         self._last_bar_time: int | None = None
+        self.safety_events: list[dict[str, Any]] = []
 
     # --- accessors -----------------------------------------------------------
     @property
@@ -79,19 +96,63 @@ class LiveRuntimeSession:
     # --- pull + drive --------------------------------------------------------
     async def sync(self) -> int | None:
         """Pull the latest venue state into the providers. Returns the current closed-bar time."""
-        klines = await self._adapter.klines(symbol=self.symbol, interval=self._interval,
-                                             limit=self._klines_limit)
-        # The last REST kline is the still-forming interval; drop it so ctx.data
-        # ends on the last CLOSED bar (matches the backtest decide-on-close contract).
-        if self._drop_unclosed and len(klines) > 1:
-            klines = klines[:-1]
-        mark = await self._adapter.mark_price(symbol=self.symbol)
-        account = self._adapter.account()
-        positions = self._adapter.positions(symbol=self.symbol)
+        tasks = [
+            self._adapter.klines(
+                symbol=self.symbol,
+                interval=self._interval,
+                limit=self._klines_limit,
+            ),
+            self._adapter.mark_price(symbol=self.symbol),
+            asyncio.to_thread(self._adapter.account),
+            asyncio.to_thread(self._adapter.positions, symbol=self.symbol),
+        ]
+        if self.allow_orders:
+            tasks.extend([
+                asyncio.to_thread(self._adapter.open_orders, symbol=self.symbol),
+                asyncio.to_thread(
+                    self._adapter.order_history,
+                    symbol=self.symbol,
+                    limit=100,
+                ),
+                asyncio.to_thread(
+                    self._adapter.trades,
+                    symbol=self.symbol,
+                    limit=100,
+                ),
+            ])
+        snapshot = await asyncio.gather(*tasks)
+        klines = list(snapshot[0])
+        mark = dict(snapshot[1])
+        account = dict(snapshot[2])
+        positions = list(snapshot[3])
+        venue_now_ms = _snapshot_time_ms(mark)
+
+        if self._drop_unclosed and klines:
+            klines = [
+                bar
+                for index, bar in enumerate(klines)
+                if _bar_is_closed(
+                    bar,
+                    venue_now_ms,
+                    is_last=index == len(klines) - 1,
+                )
+            ]
 
         self._data.refresh(klines, mark.get("markPrice", 0.0), mark.get("lastFundingRate", 0.0))
         self._account.refresh(account)
         self._positions.refresh(positions)
+        snapshot_now = (
+            int(klines[-1].get("time") or 0)
+            if klines
+            else venue_now_ms // 1000
+        )
+        if self.allow_orders:
+            self._gateway.reconcile(
+                open_orders=list(snapshot[4]),
+                order_history=list(snapshot[5]),
+                trades=list(snapshot[6]),
+                now=snapshot_now,
+            )
         if not klines:
             return None
         close = self._data.value("close") or float(mark.get("markPrice") or 0.0)
@@ -99,6 +160,7 @@ class LiveRuntimeSession:
         return self._data.now
 
     def _dispatch(self, strategy: Any) -> None:
+        self._assert_strategy_allowed(strategy)
         # Re-prepare each bar so precompute strategies see the fresh window;
         # ``ScriptStrategy.prepare`` just stores bars, so this is cheap for scripts.
         prepare = getattr(strategy, "prepare", None)
@@ -108,11 +170,18 @@ class LiveRuntimeSession:
 
     async def step(self, strategy: Any) -> int | None:
         """``sync()`` then run the strategy once on the current bar. Returns the bar time."""
+        self._assert_strategy_allowed(strategy)
         bar_time = await self.sync()
         if bar_time is None:
             return None
-        self._dispatch(strategy)
+        if bar_time == self._last_bar_time:
+            return bar_time
         self._last_bar_time = bar_time
+        try:
+            await asyncio.to_thread(self._dispatch, strategy)
+        except BaseException as exc:
+            await self._cleanup_after_strategy_failure(exc)
+            raise
         return bar_time
 
     async def run(self, strategy: Any, *, poll_seconds: float = 5.0, max_steps: int | None = None,
@@ -123,6 +192,7 @@ class LiveRuntimeSession:
         ``max_steps``. A future FastAPI service wraps this in a managed task and
         passes its own ``should_stop`` — no change to the session needed.
         """
+        self._assert_strategy_allowed(strategy)
         steps = 0
         while True:
             if should_stop is not None and should_stop():
@@ -132,7 +202,11 @@ class LiveRuntimeSession:
             bar_time = await self.sync()
             if bar_time is not None and bar_time != self._last_bar_time:
                 self._last_bar_time = bar_time
-                self._dispatch(strategy)
+                try:
+                    await asyncio.to_thread(self._dispatch, strategy)
+                except BaseException as exc:
+                    await self._cleanup_after_strategy_failure(exc)
+                    raise
                 steps += 1
             if should_stop is not None and should_stop():
                 break
@@ -140,3 +214,60 @@ class LiveRuntimeSession:
                 break
             await asyncio.sleep(poll_seconds)
         return steps
+
+    async def _cleanup_after_strategy_failure(self, exc: BaseException) -> None:
+        now = self._data.now or int(time.time())
+        canceled = 0
+        cleanup_error = ""
+        try:
+            canceled = await asyncio.to_thread(
+                self._gateway.emergency_cancel_all,
+                self.symbol,
+                now=now,
+            )
+        except BaseException as cleanup_exc:  # noqa: BLE001 - preserve original strategy error
+            cleanup_error = str(cleanup_exc)
+        remaining = self._gateway.open_order_count(self.symbol)
+        self.safety_events.append({
+            "time": now,
+            "event": "strategy-failure-order-cleanup",
+            "error": f"{type(exc).__name__}: {exc}",
+            "canceled": canceled,
+            "remainingActive": remaining,
+            "cleanupError": cleanup_error,
+        })
+
+    def _assert_strategy_allowed(self, strategy: Any) -> None:
+        from ..facade.strategy import ScriptStrategy
+
+        is_script = isinstance(strategy, ScriptStrategy) or bool(
+            getattr(strategy, "is_script_facade", False)
+        )
+        if self.allow_orders and is_script:
+            raise RuntimeError(
+                "script façade strategies are disabled when venue order submission is enabled"
+            )
+
+
+def _snapshot_time_ms(mark: dict[str, Any]) -> int:
+    value = mark.get("time")
+    try:
+        parsed = int(value)
+        if parsed > 0:
+            return parsed * 1000 if parsed < 10_000_000_000 else parsed
+    except (TypeError, ValueError):
+        pass
+    return int(time.time() * 1000)
+
+
+def _bar_is_closed(
+    bar: dict[str, Any],
+    venue_now_ms: int,
+    *,
+    is_last: bool,
+) -> bool:
+    close_time = bar.get("closeTime")
+    try:
+        return int(close_time) <= venue_now_ms
+    except (TypeError, ValueError):
+        return not is_last

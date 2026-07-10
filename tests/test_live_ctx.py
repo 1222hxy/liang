@@ -9,7 +9,10 @@ sync→on_bar drive loop entirely offline.
 from __future__ import annotations
 
 import asyncio
+import time
 from typing import Any
+
+import pytest
 
 from liang.backtest.engine.runtime.live import (
     LiveOrderGateway,
@@ -35,21 +38,54 @@ class FakeAdapter:
     """Duck-typed stand-in for FuturesExchangeAdapter (offline)."""
 
     def __init__(self, *, klines_rows, mark=61000.0, funding=0.0001,
-                 account=None, positions=None) -> None:
+                 mark_time=None, account=None, positions=None,
+                 open_orders=None, order_history=None, trades=None,
+                 place_response=None, cancel_response=None,
+                 place_error=None, cancel_error=None, mark_error=None) -> None:
         # klines()/mark_price() map raw rows the way the real adapter does.
         from liang.futures_adapter import normalize_futures_kline_bar
         self._bars = [normalize_futures_kline_bar(r) for r in klines_rows]
         self._mark = mark
         self._funding = funding
+        self._mark_time = mark_time
         self._account = account or {}
         self._positions = positions or []
+        self._open_orders = open_orders or []
+        self._order_history = order_history or []
+        self._trades = trades or []
+        self._place_response = (
+            {"orderId": 999, "status": "NEW"}
+            if place_response is None
+            else place_response
+        )
+        self._cancel_response = (
+            {"orderId": 999, "status": "CANCELED"}
+            if cancel_response is None
+            else cancel_response
+        )
+        self._place_error = place_error
+        self._cancel_error = cancel_error
+        self._mark_error = mark_error
         self.placed: list[dict[str, Any]] = []
+        self.canceled: list[dict[str, Any]] = []
+        self.cancel_all_calls: list[dict[str, Any]] = []
+        self.kline_calls = 0
 
     async def klines(self, *, symbol, interval, limit=500):
+        self.kline_calls += 1
         return list(self._bars)
 
     async def mark_price(self, *, symbol):
-        return {"symbol": symbol, "markPrice": self._mark, "lastFundingRate": self._funding}
+        if self._mark_error is not None:
+            raise self._mark_error
+        payload = {
+            "symbol": symbol,
+            "markPrice": self._mark,
+            "lastFundingRate": self._funding,
+        }
+        if self._mark_time is not None:
+            payload["time"] = self._mark_time
+        return payload
 
     def account(self):
         return self._account
@@ -57,12 +93,30 @@ class FakeAdapter:
     def positions(self, *, symbol=None):
         return list(self._positions)
 
+    def open_orders(self, *, symbol):
+        return list(self._open_orders)
+
+    def order_history(self, *, symbol, limit=100):
+        return list(self._order_history)
+
+    def trades(self, *, symbol, limit=100):
+        return list(self._trades)
+
     def place_order(self, payload):
         self.placed.append(payload)
-        return {"orderId": 999, "status": "NEW"}
+        if self._place_error is not None:
+            raise self._place_error
+        return self._place_response
 
     def cancel_order(self, *, symbol, order_id, recv_window=None):
-        return {"orderId": order_id, "status": "CANCELED"}
+        self.canceled.append({"symbol": symbol, "order_id": order_id})
+        if self._cancel_error is not None:
+            raise self._cancel_error
+        return self._cancel_response
+
+    def cancel_all_orders(self, *, symbol, recv_window=None):
+        self.cancel_all_calls.append({"symbol": symbol})
+        return {"code": 200, "msg": "success"}
 
 
 # ─── Pure mappers ────────────────────────────────────────────────────────────
@@ -149,6 +203,7 @@ def test_gateway_dry_run_does_not_submit():
     assert ticket.venue_order_id is None
     assert adapter.placed == []          # nothing sent
     assert gw.open_order_count() == 1
+    assert gw._adapter is None           # no venue write capability is script-reachable
 
 
 def test_gateway_allow_orders_submits_once():
@@ -173,6 +228,7 @@ def test_gateway_allow_orders_submits_once():
         "type": "MARKET",
         "position_side": "LONG",
         "quantity": 0.2,
+        "new_client_order_id": "rt-000001",
     }
 
 
@@ -183,6 +239,216 @@ def test_gateway_rejects_bad_intent_without_submitting():
     assert not ticket.accepted
     assert ticket.status == OrderStatus.REJECTED
     assert adapter.placed == []
+
+
+def test_gateway_preserves_zero_order_id_and_cancels_real_order():
+    adapter = FakeAdapter(
+        klines_rows=_bars(3),
+        place_response={"orderId": 0, "status": "NEW"},
+        cancel_response={"orderId": 0, "status": "CANCELED"},
+    )
+    gateway = LiveOrderGateway(adapter, "BTCUSDT", dry_run=False)
+    ticket = gateway.place(
+        OrderIntent(symbol="BTCUSDT", side="BUY", type="MARKET", quantity=0.2),
+        now=1,
+    )
+
+    assert ticket.venue_order_id == "0"
+    assert ticket.status is OrderStatus.WORKING
+    assert gateway.cancel(ticket.client_order_id, now=2)
+    assert adapter.canceled == [{"symbol": "BTCUSDT", "order_id": 0}]
+    assert gateway.get(ticket.client_order_id).status is OrderStatus.CANCELED
+
+
+def test_gateway_missing_venue_id_never_reports_fake_cancel_success():
+    adapter = FakeAdapter(
+        klines_rows=_bars(3),
+        place_response={"status": "NEW"},
+    )
+    gateway = LiveOrderGateway(adapter, "BTCUSDT", dry_run=False)
+    ticket = gateway.place(
+        OrderIntent(symbol="BTCUSDT", side="BUY", type="MARKET", quantity=0.2),
+        now=1,
+    )
+
+    assert ticket.accepted
+    assert ticket.status is OrderStatus.UNKNOWN
+    assert gateway.open_order_count() == 1
+    assert not gateway.cancel(ticket.client_order_id, now=2)
+    assert adapter.canceled == []
+    assert gateway.get(ticket.client_order_id).status is OrderStatus.UNKNOWN
+
+
+def test_gateway_cancel_without_explicit_venue_status_fails_closed():
+    adapter = FakeAdapter(
+        klines_rows=_bars(3),
+        cancel_response={"orderId": 999},
+    )
+    gateway = LiveOrderGateway(adapter, "BTCUSDT", dry_run=False)
+    ticket = gateway.place(
+        OrderIntent(symbol="BTCUSDT", side="BUY", type="MARKET", quantity=0.2),
+        now=1,
+    )
+
+    assert not gateway.cancel(ticket.client_order_id, now=2)
+    assert gateway.get(ticket.client_order_id).status is OrderStatus.UNKNOWN
+    assert gateway.open_order_count() == 1
+
+
+def test_gateway_duplicate_client_id_does_not_overwrite_canonical_order():
+    adapter = FakeAdapter(klines_rows=_bars(3))
+    gateway = LiveOrderGateway(adapter, "BTCUSDT", dry_run=True)
+    first = gateway.place(
+        OrderIntent(
+            symbol="BTCUSDT",
+            side="BUY",
+            type="MARKET",
+            quantity=0.2,
+            client_order_id="same-id",
+        ),
+        now=1,
+    )
+    duplicate = gateway.place(
+        OrderIntent(
+            symbol="BTCUSDT",
+            side="SELL",
+            type="MARKET",
+            quantity=0.3,
+            client_order_id="same-id",
+        ),
+        now=2,
+    )
+
+    assert first.accepted
+    assert not duplicate.accepted
+    assert duplicate.reject_reason == "duplicate-client-order-id"
+    canonical = gateway.get("same-id")
+    assert canonical.engine_order_id == first.engine_order_id
+    assert canonical.side == "BUY"
+    assert canonical.orig_qty == 0.2
+    assert gateway.open_order_count() == 1
+
+
+def test_gateway_transport_error_stays_unknown_and_auditable():
+    adapter = FakeAdapter(
+        klines_rows=_bars(3),
+        place_error=TimeoutError("timeout after send"),
+    )
+    gateway = LiveOrderGateway(adapter, "BTCUSDT", dry_run=False)
+    ticket = gateway.place(
+        OrderIntent(symbol="BTCUSDT", side="BUY", type="MARKET", quantity=0.2),
+        now=1,
+    )
+
+    assert ticket.accepted
+    assert ticket.status is OrderStatus.UNKNOWN
+    assert gateway.open_order_count() == 1
+    assert gateway.submitted[0]["status"] == "UNKNOWN"
+    assert gateway.submitted[0]["error"] == "timeout after send"
+    assert gateway.events[-1].event_type == "UNKNOWN"
+
+
+def test_gateway_reads_sdk_style_response_data_object():
+    class Data:
+        order_id = 0
+        status = "NEW"
+        orig_qty = "0.2"
+        executed_qty = "0"
+
+    class Response:
+        status = 200
+
+        def data(self):
+            return Data()
+
+    adapter = FakeAdapter(klines_rows=_bars(3), place_response=Response())
+    gateway = LiveOrderGateway(adapter, "BTCUSDT", dry_run=False)
+    ticket = gateway.place(
+        OrderIntent(symbol="BTCUSDT", side="BUY", type="MARKET", quantity=0.2),
+        now=1,
+    )
+
+    assert ticket.venue_order_id == "0"
+    assert ticket.status is OrderStatus.WORKING
+    assert gateway.get(ticket.client_order_id).orig_qty == 0.2
+
+
+def test_gateway_reconcile_updates_status_and_deduplicates_fills():
+    adapter = FakeAdapter(klines_rows=_bars(3))
+    gateway = LiveOrderGateway(adapter, "BTCUSDT", dry_run=False)
+    ticket = gateway.place(
+        OrderIntent(
+            symbol="BTCUSDT",
+            side="BUY",
+            type="MARKET",
+            quantity=0.2,
+            client_order_id="reconcile-me",
+        ),
+        now=1,
+    )
+    partial_row = {
+        "orderId": 999,
+        "clientOrderId": "reconcile-me",
+        "status": "PARTIALLY_FILLED",
+        "quantity": 0.2,
+        "executedQuantity": 0.1,
+        "updateTime": 2,
+    }
+    first_trade = {
+        "id": 10,
+        "orderId": 999,
+        "symbol": "BTCUSDT",
+        "side": "BUY",
+        "price": 100.0,
+        "quantity": 0.1,
+        "commission": 0.004,
+        "maker": False,
+        "time": 2_000,
+    }
+
+    result = gateway.reconcile(
+        open_orders=[partial_row],
+        order_history=[],
+        trades=[first_trade],
+        now=2,
+    )
+    view = gateway.get(ticket.client_order_id)
+    assert result == {"updatedOrders": 1, "newFills": 1, "unresolvedOrders": 0}
+    assert view.status is OrderStatus.PARTIALLY_FILLED
+    assert view.executed_qty == 0.1
+    assert len(gateway.fills(ticket.client_order_id)) == 1
+
+    repeated = gateway.reconcile(
+        open_orders=[partial_row],
+        order_history=[],
+        trades=[first_trade],
+        now=3,
+    )
+    assert repeated["newFills"] == 0
+    assert len(gateway.fills(ticket.client_order_id)) == 1
+
+    filled_row = {
+        **partial_row,
+        "status": "FILLED",
+        "executedQuantity": 0.2,
+        "updateTime": 4,
+    }
+    second_trade = {
+        **first_trade,
+        "id": 11,
+        "quantity": 0.1,
+        "time": 4_000,
+    }
+    gateway.reconcile(
+        open_orders=[],
+        order_history=[filled_row],
+        trades=[first_trade, second_trade],
+        now=4,
+    )
+    assert view.status is OrderStatus.FILLED
+    assert view.executed_qty == 0.2
+    assert gateway.open_order_count() == 0
+    assert len(gateway.fills(ticket.client_order_id)) == 2
 
 
 # ─── Session sync + step ─────────────────────────────────────────────────────
@@ -206,8 +472,9 @@ def test_session_sync_populates_ctx():
     assert ctx.account.equity == 1000.0
     assert ctx.account.available_balance == 1000.0
     assert ctx.positions.get("BTCUSDT") is None
-    # last CLOSED bar: 5 rows minus the forming one = 4 bars, close of bar index 3 = 103.
-    assert ctx.data.value("close") == 103.0
+    # These are historical bars; closeTime proves all five are closed.
+    assert len(ctx.data.bars()) == 5
+    assert ctx.data.value("close") == 104.0
 
 
 def test_session_step_dispatches_strategy_and_places_dry_run():
@@ -227,9 +494,116 @@ def test_session_step_dispatches_strategy_and_places_dry_run():
     strat = Strat()
     asyncio.run(session.step(strat))
     assert strat.calls == 1
-    assert strat.bars_seen == 4                     # forming bar dropped
+    assert strat.bars_seen == 5
     assert session.order_gateway.open_order_count() == 1
     assert adapter.placed == []                     # dry-run: nothing sent to venue
+
+
+def test_session_step_deduplicates_same_closed_bar():
+    _, session = _session()
+
+    class Strat:
+        calls = 0
+
+        def on_bar(self, ctx):
+            self.calls += 1
+
+    strat = Strat()
+    first = asyncio.run(session.step(strat))
+    second = asyncio.run(session.step(strat))
+    assert first == second
+    assert strat.calls == 1
+
+
+def test_session_drops_a_single_unclosed_bar_and_clears_stale_data():
+    now_ms = int(time.time() * 1000)
+    raw = _bars(1)
+    raw[0][0] = now_ms
+    raw[0][6] = now_ms + 59_999
+    adapter = FakeAdapter(klines_rows=raw, mark_time=now_ms)
+    session = LiveRuntimeSession("BTCUSDT", adapter=adapter)
+
+    assert asyncio.run(session.sync()) is None
+    assert session.ctx.data.bars() == []
+    assert session.ctx.data.current_bar() == {}
+    assert session.ctx.data.value("close") is None
+    assert session.ctx.data.now == 0
+
+
+def test_session_drop_unclosed_false_keeps_snapshot_without_unbound_time():
+    adapter, session = _session(drop_unclosed=False)
+    assert asyncio.run(session.sync()) is not None
+    assert len(session.ctx.data.bars()) == 5
+
+
+def test_session_failed_pull_does_not_half_apply_snapshot():
+    adapter, session = _session()
+    asyncio.run(session.sync())
+    old_close = session.ctx.data.value("close")
+    old_equity = session.ctx.account.equity
+
+    adapter._account = {
+        "totalMarginBalance": "2000",
+        "totalWalletBalance": "2000",
+        "availableBalance": "2000",
+    }
+    adapter._bars = []
+    adapter._mark_error = RuntimeError("mark unavailable")
+    with pytest.raises(RuntimeError, match="mark unavailable"):
+        asyncio.run(session.sync())
+
+    assert session.ctx.data.value("close") == old_close
+    assert session.ctx.account.equity == old_equity
+
+
+def test_order_enabled_session_requires_reconcile_and_bulk_cancel_contract():
+    adapter = FakeAdapter(klines_rows=_bars(3))
+    adapter.cancel_all_orders = None
+    with pytest.raises(TypeError, match="cancel_all_orders"):
+        LiveRuntimeSession("BTCUSDT", adapter=adapter, allow_orders=True)
+
+
+def test_strategy_failure_bulk_cancels_orders_and_preserves_original_error():
+    adapter, session = _session(allow_orders=True)
+
+    class Strat:
+        def on_bar(self, ctx):
+            ctx.orders.place(
+                OrderIntent(
+                    symbol=ctx.symbol,
+                    side="BUY",
+                    type="MARKET",
+                    quantity=0.1,
+                )
+            )
+            raise ValueError("strategy exploded")
+
+    with pytest.raises(ValueError, match="strategy exploded"):
+        asyncio.run(session.step(Strat()))
+
+    assert adapter.cancel_all_calls == [{"symbol": "BTCUSDT"}]
+    assert session.order_gateway.open_order_count() == 0
+    assert session.safety_events[-1]["canceled"] == 1
+    assert session.safety_events[-1]["remainingActive"] == 0
+    assert session.safety_events[-1]["cleanupError"] == ""
+
+
+def test_order_enabled_session_rejects_script_facade_before_sync():
+    from liang.backtest.engine.runtime.facade import load_script_strategy
+
+    source = """
+def initialize(context):
+    pass
+
+def handle_data(context, data):
+    pass
+"""
+    adapter, session = _session(allow_orders=True)
+    strategy = load_script_strategy(source=source)
+
+    with pytest.raises(RuntimeError, match="disabled"):
+        asyncio.run(session.step(strategy))
+    assert adapter.kline_calls == 0
 
 
 def test_session_run_stops_on_max_steps():

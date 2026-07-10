@@ -105,6 +105,10 @@ class LiveDataProvider(DataProvider):
 
     def refresh(self, bars: list[dict[str, Any]], mark_price: float, funding_rate: float) -> None:
         if not bars:
+            self._bars = []
+            self._index = 0
+            self._mark_price = float(mark_price or 0.0)
+            self._funding_rate = float(funding_rate or 0.0)
             return
         self._bars = bars
         self._advance(len(bars) - 1, float(mark_price or bars[-1]["close"]), float(funding_rate or 0.0))

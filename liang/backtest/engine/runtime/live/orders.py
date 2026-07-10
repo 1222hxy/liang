@@ -15,12 +15,14 @@ adapter/environment layer and is never enabled here implicitly.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any
 
 from ..contracts import OrderGatewayLike
 from ..types import (
     FillView,
     OrderEstimate,
+    OrderEvent,
     OrderIdGenerator,
     OrderIntent,
     OrderStatus,
@@ -71,6 +73,8 @@ def intent_to_futures_payload(intent: OrderIntent, *, symbol_fallback: str = "")
         payload["quantity"] = intent.quantity
         if intent.reduce_only:
             payload["reduce_only"] = "true"
+    if intent.client_order_id:
+        payload["new_client_order_id"] = intent.client_order_id
     return payload
 
 
@@ -80,7 +84,11 @@ class LiveOrderGateway(OrderGatewayLike):
     def __init__(self, adapter: Any, symbol: str, *, dry_run: bool = True,
                  live_confirmation: str | None = None,
                  fee_maker: float = 0.0002, fee_taker: float = 0.0004) -> None:
-        self._adapter = adapter
+        # A dry-run gateway has no write capability in its reachable object
+        # graph. This matters for same-process script strategies: Python
+        # reflection cannot be made into a security sandbox, so hiding a bound
+        # method alone is not a sufficient dry-run boundary.
+        self._adapter = None if dry_run else adapter
         self._symbol = str(symbol).upper()
         self._dry_run = dry_run
         self._live_confirmation = live_confirmation
@@ -88,7 +96,13 @@ class LiveOrderGateway(OrderGatewayLike):
         self._fee_taker = fee_taker
         self._eids = OrderIdGenerator("eng")
         self._cids = OrderIdGenerator("rt")
+        self._fids = OrderIdGenerator("fill-live")
         self._orders: dict[str, OrderView] = {}      # keyed by client_order_id
+        self._venue_to_client: dict[str, str] = {}
+        self._fills: list[FillView] = []
+        self._fills_by_client_id: dict[str, list[FillView]] = {}
+        self._seen_trade_keys: set[str] = set()
+        self.events: list[OrderEvent] = []
         self.submitted: list[dict[str, Any]] = []     # audit of real submissions
 
     @property
@@ -107,18 +121,48 @@ class LiveOrderGateway(OrderGatewayLike):
     ) -> OrderTicket:
         intent = normalize_order_intent(intent, symbol_fallback=self._symbol)
         cid = intent.client_order_id or self.next_client_order_id()
+        intent = replace(intent, client_order_id=cid)
         eid = self._eids.next()
+        duplicate = cid in self._orders
+        if duplicate:
+            view = self._record(
+                cid,
+                eid,
+                intent,
+                OrderStatus.REJECTED,
+                now,
+                reject_reason="duplicate-client-order-id",
+                store=False,
+            )
+            self._emit(view, "REJECTED", now, "duplicate-client-order-id")
+            return self._ticket(view)
         try:
             payload = intent_to_futures_payload(intent, symbol_fallback=self._symbol)
         except ValueError as exc:
             view = self._record(cid, eid, intent, OrderStatus.REJECTED, now, reject_reason=str(exc))
+            self._emit(view, "REJECTED", now, str(exc))
             return self._ticket(view)
 
         if self._dry_run:
             view = self._record(cid, eid, intent, OrderStatus.ACCEPTED, now)
+            self._emit(view, "ACCEPTED", now, "dry-run")
             return self._ticket(view)
 
-        # Real (demo) submission.
+        self._emit(
+            self._record(cid, eid, intent, OrderStatus.SUBMITTING, now),
+            "SUBMITTED",
+            now,
+            "venue-submit",
+        )
+        view = self._orders[cid]
+        audit = {
+            "clientOrderId": cid,
+            "venueOrderId": None,
+            "payload": dict(payload),
+            "status": OrderStatus.SUBMITTING.value,
+            "error": "",
+        }
+        self.submitted.append(audit)
         try:
             if self._live_confirmation is None:
                 response = self._adapter.place_order(payload)
@@ -129,31 +173,85 @@ class LiveOrderGateway(OrderGatewayLike):
                     reference_price=reference_price,
                 )
             venue_id = _extract_order_id(response)
-            view = self._record(cid, eid, intent, OrderStatus.ACCEPTED, now, venue_order_id=venue_id)
-            self.submitted.append({"clientOrderId": cid, "venueOrderId": venue_id, "payload": payload})
+            if venue_id is None:
+                view.status = OrderStatus.UNKNOWN
+                view.reject_reason = "missing-venue-order-id"
+            else:
+                view.venue_order_id = str(venue_id)
+                self._venue_to_client[str(venue_id)] = cid
+                response_status = _map_venue_status(_extract_status(response))
+                view.status = response_status or OrderStatus.ACCEPTED
+                self._apply_response_quantities(view, _response_data(response))
+                view.reject_reason = ""
+            view.updated_at = now
+            audit["venueOrderId"] = venue_id
+            audit["status"] = view.status.value
+            self._emit(
+                view,
+                view.status.value,
+                now,
+                view.reject_reason or "venue-ack",
+            )
             return self._ticket(view)
-        except Exception as exc:  # noqa: BLE001 - surface any venue/transport error as a rejected ticket
-            view = self._record(cid, eid, intent, OrderStatus.REJECTED, now, reject_reason=str(exc))
+        except Exception as exc:  # noqa: BLE001 - submission may have reached the venue
+            view.status = OrderStatus.UNKNOWN
+            view.updated_at = now
+            view.reject_reason = f"submission-result-unknown:{exc}"
+            audit["status"] = OrderStatus.UNKNOWN.value
+            audit["error"] = str(exc)
+            self._emit(view, "UNKNOWN", now, view.reject_reason)
             return self._ticket(view)
 
     def cancel(self, client_order_id: str, *, now: int) -> bool:
         view = self._orders.get(client_order_id)
         if view is None or not view.status.is_active:
             return False
-        if not self._dry_run and view.venue_order_id is not None:
-            try:
-                kwargs = {
-                    "symbol": view.symbol,
-                    "order_id": int(view.venue_order_id),
-                }
-                if self._live_confirmation is not None:
-                    kwargs["live_confirmation"] = self._live_confirmation
-                self._adapter.cancel_order(**kwargs)
-            except Exception:  # noqa: BLE001
+        if self._dry_run:
+            view.status = OrderStatus.CANCELED
+            view.updated_at = now
+            self._emit(view, "CANCELED", now, "dry-run-cancel")
+            return True
+        if view.venue_order_id is None:
+            view.status = OrderStatus.UNKNOWN
+            view.updated_at = now
+            view.reject_reason = "cancel-blocked-missing-venue-order-id"
+            self._emit(view, "CANCEL_FAILED", now, view.reject_reason)
+            return False
+        try:
+            order_id = int(view.venue_order_id)
+        except (TypeError, ValueError):
+            view.status = OrderStatus.UNKNOWN
+            view.updated_at = now
+            view.reject_reason = "cancel-blocked-invalid-venue-order-id"
+            self._emit(view, "CANCEL_FAILED", now, view.reject_reason)
+            return False
+        try:
+            kwargs = {
+                "symbol": view.symbol,
+                "order_id": order_id,
+            }
+            if self._live_confirmation is not None:
+                kwargs["live_confirmation"] = self._live_confirmation
+            response = self._adapter.cancel_order(**kwargs)
+            status = _map_venue_status(_extract_status(response))
+            if status is None:
+                view.status = OrderStatus.UNKNOWN
+                view.updated_at = now
+                view.reject_reason = "cancel-response-missing-status"
+                self._emit(view, "CANCEL_FAILED", now, view.reject_reason)
                 return False
-        view.status = OrderStatus.CANCELED
-        view.updated_at = now
-        return True
+            self._apply_response_quantities(view, _response_data(response))
+            view.status = status
+            view.updated_at = now
+            view.reject_reason = ""
+            self._emit(view, status.value, now, "venue-cancel-response")
+            return status is OrderStatus.CANCELED
+        except Exception as exc:  # noqa: BLE001 - cancellation outcome is unknown
+            view.status = OrderStatus.UNKNOWN
+            view.updated_at = now
+            view.reject_reason = f"cancel-result-unknown:{exc}"
+            self._emit(view, "CANCEL_FAILED", now, view.reject_reason)
+            return False
 
     def cancel_all(self, symbol: str | None = None, *, now: int) -> int:
         count = 0
@@ -166,6 +264,46 @@ class LiveOrderGateway(OrderGatewayLike):
                 count += 1
         return count
 
+    def emergency_cancel_all(self, symbol: str | None = None, *, now: int) -> int:
+        """Cancel the whole venue symbol after a strategy/session failure.
+
+        A venue-wide endpoint is used when available so locally UNKNOWN orders
+        and orders whose acknowledgement lost the venue id are not skipped.
+        """
+        target = str(symbol or self._symbol).upper()
+        if self._dry_run:
+            return self.cancel_all(target, now=now)
+        cancel_all = getattr(self._adapter, "cancel_all_orders", None)
+        if not callable(cancel_all):
+            return self.cancel_all(target, now=now)
+
+        active = [
+            view
+            for view in self._orders.values()
+            if view.status.is_active and view.symbol == target
+        ]
+        try:
+            kwargs: dict[str, Any] = {"symbol": target}
+            if self._live_confirmation is not None:
+                kwargs["live_confirmation"] = self._live_confirmation
+            response = cancel_all(**kwargs)
+            if not _bulk_cancel_succeeded(response):
+                raise RuntimeError("venue cancel-all response did not acknowledge success")
+        except Exception as exc:  # noqa: BLE001 - caller records the cleanup failure
+            for view in active:
+                view.status = OrderStatus.UNKNOWN
+                view.updated_at = now
+                view.reject_reason = f"emergency-cancel-result-unknown:{exc}"
+                self._emit(view, "CANCEL_FAILED", now, view.reject_reason)
+            raise
+
+        for view in active:
+            view.status = OrderStatus.CANCELED
+            view.updated_at = now
+            view.reject_reason = ""
+            self._emit(view, "CANCELED", now, "venue-cancel-all-ack")
+        return len(active)
+
     def open_orders(self, symbol: str | None = None) -> list[OrderView]:
         return [v for v in self._orders.values()
                 if v.status.is_active and (symbol is None or v.symbol == symbol)]
@@ -177,9 +315,61 @@ class LiveOrderGateway(OrderGatewayLike):
         return self._orders.get(client_order_id)
 
     def fills(self, client_order_id: str | None = None) -> list[FillView]:
-        # Per-order fill reconstruction (from adapter.trades) lands with the
-        # streaming/reconcile pass; not modelled in this pull-based increment.
-        return []
+        if client_order_id is None:
+            return list(self._fills)
+        return list(self._fills_by_client_id.get(client_order_id, ()))
+
+    def reconcile(
+        self,
+        *,
+        open_orders: list[dict[str, Any]],
+        order_history: list[dict[str, Any]],
+        trades: list[dict[str, Any]],
+        now: int,
+    ) -> dict[str, int]:
+        """Apply one atomic venue snapshot to local order and fill state."""
+        rows_by_venue: dict[str, dict[str, Any]] = {}
+        rows_by_client: dict[str, dict[str, Any]] = {}
+        for row in [*open_orders, *order_history]:
+            venue_id = _dict_value(row, "orderId", "order_id")
+            client_id = _dict_value(row, "clientOrderId", "client_order_id")
+            if venue_id is not None:
+                key = str(venue_id)
+                current = rows_by_venue.get(key)
+                if current is None or _row_time(row) >= _row_time(current):
+                    rows_by_venue[key] = row
+            if client_id not in {None, ""}:
+                key = str(client_id)
+                current = rows_by_client.get(key)
+                if current is None or _row_time(row) >= _row_time(current):
+                    rows_by_client[key] = row
+
+        updated = 0
+        unresolved = 0
+        for view in self._orders.values():
+            row = None
+            if view.venue_order_id is not None:
+                row = rows_by_venue.get(view.venue_order_id)
+            if row is None:
+                row = rows_by_client.get(view.client_order_id)
+            if row is not None:
+                if self._apply_venue_order(view, row, now):
+                    updated += 1
+                continue
+            if view.status.is_active and view.status is not OrderStatus.UNKNOWN:
+                view.status = OrderStatus.UNKNOWN
+                view.updated_at = now
+                view.reject_reason = "venue-order-not-found-during-reconcile"
+                self._emit(view, "UNKNOWN", now, view.reject_reason)
+                unresolved += 1
+            elif view.status is OrderStatus.UNKNOWN:
+                unresolved += 1
+        new_fills = self._reconcile_fills(trades, now)
+        return {
+            "updatedOrders": updated,
+            "newFills": new_fills,
+            "unresolvedOrders": unresolved,
+        }
 
     def estimate(self, intent: OrderIntent, reference_price: float, *, is_maker: bool = False) -> OrderEstimate:
         intent = normalize_order_intent(intent, symbol_fallback=self._symbol)
@@ -194,7 +384,8 @@ class LiveOrderGateway(OrderGatewayLike):
 
     # --- internals -----------------------------------------------------------
     def _record(self, cid: str, eid: str, intent: OrderIntent, status: OrderStatus, now: int,
-                *, venue_order_id: Any = None, reject_reason: str = "") -> OrderView:
+                *, venue_order_id: Any = None, reject_reason: str = "",
+                store: bool = True) -> OrderView:
         view = OrderView(
             client_order_id=cid,
             symbol=intent.symbol or self._symbol,
@@ -213,14 +404,145 @@ class LiveOrderGateway(OrderGatewayLike):
             reject_reason=reject_reason,
             tags=list(intent.tags),
         )
-        self._orders[cid] = view
+        if store:
+            self._orders[cid] = view
+            if venue_order_id is not None:
+                self._venue_to_client[str(venue_order_id)] = cid
         return view
+
+    def _emit(self, view: OrderView, event_type: str, now: int, reason: str) -> None:
+        self.events.append(OrderEvent(
+            time=now,
+            client_order_id=view.client_order_id,
+            engine_order_id=view.engine_order_id,
+            event_type=event_type,
+            status=view.status,
+            symbol=view.symbol,
+            side=view.side,
+            order_type=view.type,
+            price=view.price,
+            quantity=view.executed_qty or view.orig_qty,
+            reason=reason,
+        ))
+
+    def _apply_response_quantities(
+        self,
+        view: OrderView,
+        data: dict[str, Any],
+    ) -> None:
+        orig = _dict_float(data, "quantity", "origQty", "orig_qty")
+        executed = _dict_float(
+            data,
+            "executedQuantity",
+            "executedQty",
+            "executed_qty",
+        )
+        if orig is not None and orig > 0:
+            view.orig_qty = orig
+        if executed is not None:
+            view.executed_qty = max(view.executed_qty, executed)
+
+    def _apply_venue_order(
+        self,
+        view: OrderView,
+        row: dict[str, Any],
+        now: int,
+    ) -> bool:
+        old_status = view.status
+        old_executed = view.executed_qty
+        venue_id = _dict_value(row, "orderId", "order_id")
+        if venue_id is not None:
+            view.venue_order_id = str(venue_id)
+            self._venue_to_client[str(venue_id)] = view.client_order_id
+        self._apply_response_quantities(view, row)
+        mapped = _map_venue_status(_dict_value(row, "status"))
+        if mapped is not None:
+            view.status = mapped
+            view.reject_reason = ""
+        else:
+            view.status = OrderStatus.UNKNOWN
+            view.reject_reason = "venue-returned-unknown-order-status"
+        view.updated_at = now
+        changed = view.status is not old_status or view.executed_qty != old_executed
+        if changed:
+            self._emit(view, view.status.value, now, "venue-reconcile")
+        return changed
+
+    def _reconcile_fills(self, trades: list[dict[str, Any]], now: int) -> int:
+        added = 0
+        for trade in trades:
+            venue_id = _dict_value(trade, "orderId", "order_id")
+            if venue_id is None:
+                continue
+            client_id = self._venue_to_client.get(str(venue_id))
+            if client_id is None:
+                continue
+            view = self._orders.get(client_id)
+            if view is None:
+                continue
+            key = _trade_key(trade, str(venue_id))
+            if key in self._seen_trade_keys:
+                continue
+            quantity = _dict_float(trade, "quantity", "qty") or 0.0
+            price = _dict_float(trade, "price") or 0.0
+            if quantity <= 0 or price <= 0:
+                continue
+            self._seen_trade_keys.add(key)
+            fee = _dict_float(trade, "commission", "fee") or 0.0
+            quote = _dict_float(trade, "quoteQuantity", "quoteQty")
+            trade_time = _dict_value(trade, "time")
+            try:
+                fill_time = int(trade_time)
+                if fill_time > 10_000_000_000:
+                    fill_time //= 1000
+            except (TypeError, ValueError):
+                fill_time = now
+            fill = FillView(
+                fill_id=self._fids.next(),
+                engine_order_id=view.engine_order_id,
+                client_order_id=view.client_order_id,
+                symbol=str(_dict_value(trade, "symbol") or view.symbol),
+                side=str(_dict_value(trade, "side") or view.side).upper(),
+                price=price,
+                quantity=quantity,
+                fee=fee,
+                slippage=0.0,
+                precision_loss=0.0,
+                notional=(quote if quote is not None else price * quantity),
+                is_maker=_as_bool(_dict_value(trade, "maker")),
+                time=fill_time,
+                role="venue",
+            )
+            self._fills.append(fill)
+            self._fills_by_client_id.setdefault(client_id, []).append(fill)
+            known_quantity = sum(
+                item.quantity
+                for item in self._fills_by_client_id.get(client_id, ())
+            )
+            view.executed_qty = max(view.executed_qty, known_quantity)
+            view.updated_at = now
+            added += 1
+            if view.orig_qty > 0 and view.executed_qty >= view.orig_qty:
+                if view.status is not OrderStatus.FILLED:
+                    view.status = OrderStatus.FILLED
+                    view.reject_reason = ""
+                    self._emit(view, "FILLED", now, "venue-trades-reconcile")
+            elif view.executed_qty > 0 and not view.status.is_terminal:
+                if view.status is not OrderStatus.PARTIALLY_FILLED:
+                    view.status = OrderStatus.PARTIALLY_FILLED
+                    self._emit(
+                        view,
+                        "PARTIALLY_FILLED",
+                        now,
+                        "venue-trades-reconcile",
+                    )
+        return added
 
     def _ticket(self, view: OrderView) -> OrderTicket:
         return OrderTicket(
             engine_order_id=view.engine_order_id, client_order_id=view.client_order_id,
             symbol=view.symbol, side=view.side, type=view.type, status=view.status,
-            accepted=view.status in (OrderStatus.ACCEPTED, OrderStatus.WORKING, OrderStatus.FILLED),
+            accepted=view.status is not OrderStatus.REJECTED,
             created_at=view.created_at, venue_order_id=view.venue_order_id,
             reject_reason=view.reject_reason,
         )
@@ -228,6 +550,31 @@ class LiveOrderGateway(OrderGatewayLike):
 
 def _extract_order_id(response: Any) -> Any:
     """Best-effort pull of the venue orderId from an SDK place-order response."""
+    data = _response_data(response)
+    value = _dict_value(data, "orderId", "order_id")
+    if value is not None:
+        return value
+    for source in (response,):
+        for name in ("order_id", "orderId"):
+            value = getattr(source, name, None)
+            if value is not None:
+                return value
+    return None
+
+
+def _extract_status(response: Any) -> Any:
+    data = _response_data(response)
+    value = _dict_value(data, "status")
+    if value is not None:
+        return value
+    for name in ("status", "order_status"):
+        value = getattr(response, name, None)
+        if value is not None:
+            return value
+    return None
+
+
+def _response_data(response: Any) -> dict[str, Any]:
     data: Any = response
     getter = getattr(response, "data", None)
     if callable(getter):
@@ -236,5 +583,117 @@ def _extract_order_id(response: Any) -> Any:
         except Exception:  # noqa: BLE001
             data = response
     if isinstance(data, dict):
-        return data.get("orderId") or data.get("order_id")
-    return getattr(data, "order_id", None) or getattr(data, "orderId", None)
+        return data
+    for method_name in ("model_dump", "to_dict"):
+        method = getattr(data, method_name, None)
+        if not callable(method):
+            continue
+        try:
+            converted = method()
+        except Exception:  # noqa: BLE001
+            continue
+        if isinstance(converted, dict):
+            return converted
+
+    aliases = {
+        "orderId": ("orderId", "order_id"),
+        "clientOrderId": ("clientOrderId", "client_order_id"),
+        "status": ("status", "order_status"),
+        "quantity": ("quantity", "origQty", "orig_qty"),
+        "executedQuantity": (
+            "executedQuantity",
+            "executedQty",
+            "executed_qty",
+        ),
+    }
+    converted: dict[str, Any] = {}
+    for key, names in aliases.items():
+        for name in names:
+            try:
+                value = getattr(data, name)
+            except (AttributeError, TypeError):
+                continue
+            except Exception:  # noqa: BLE001
+                continue
+            if value is not None:
+                converted[key] = value
+                break
+    return converted
+
+
+def _dict_value(data: dict[str, Any], *keys: str) -> Any:
+    for key in keys:
+        if key in data and data[key] is not None:
+            return data[key]
+    return None
+
+
+def _dict_float(data: dict[str, Any], *keys: str) -> float | None:
+    value = _dict_value(data, *keys)
+    if value in {None, ""}:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _as_bool(value: Any) -> bool:
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "y"}
+    return bool(value)
+
+
+def _map_venue_status(value: Any) -> OrderStatus | None:
+    if value in {None, ""}:
+        return None
+    normalized = str(value).upper()
+    return {
+        "PENDING_NEW": OrderStatus.SUBMITTING,
+        "NEW": OrderStatus.WORKING,
+        "PARTIALLY_FILLED": OrderStatus.PARTIALLY_FILLED,
+        "FILLED": OrderStatus.FILLED,
+        "CANCELED": OrderStatus.CANCELED,
+        "CANCELLED": OrderStatus.CANCELED,
+        "REJECTED": OrderStatus.REJECTED,
+        "EXPIRED": OrderStatus.EXPIRED,
+        "EXPIRED_IN_MATCH": OrderStatus.EXPIRED,
+    }.get(normalized)
+
+
+def _bulk_cancel_succeeded(response: Any) -> bool:
+    data = _response_data(response)
+    code = _dict_value(data, "code")
+    if code is not None:
+        try:
+            return int(code) in {0, 200}
+        except (TypeError, ValueError):
+            return False
+    status = getattr(response, "status", None)
+    if status is not None:
+        try:
+            return 200 <= int(status) < 300
+        except (TypeError, ValueError):
+            return False
+    return True
+
+
+def _row_time(row: dict[str, Any]) -> int:
+    value = _dict_value(row, "updateTime", "time", "date")
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _trade_key(trade: dict[str, Any], venue_id: str) -> str:
+    trade_id = _dict_value(trade, "id", "tradeId", "trade_id")
+    if trade_id is not None:
+        return f"{venue_id}:{trade_id}"
+    return ":".join([
+        venue_id,
+        str(_dict_value(trade, "time") or ""),
+        str(_dict_value(trade, "price") or ""),
+        str(_dict_value(trade, "quantity", "qty") or ""),
+        str(_dict_value(trade, "commission", "fee") or ""),
+    ])
