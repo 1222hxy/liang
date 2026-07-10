@@ -1,8 +1,8 @@
 # `ctx` 契约演进路线
 
-> 当前工程实施顺序已细化为
+> 近期 A–F 工程实施已经按
 > [11-delivery-plan-funding-to-contract-closure.md](./11-delivery-plan-funding-to-contract-closure.md)
-> 的 A–F 阶段。本文继续作为长期架构路线；两者冲突时，以当前代码、测试和
+> 完成。本文继续作为长期架构路线；两者冲突时，以当前代码、测试和
 > A–F 实施文档中的明确验收边界为准。
 
 L1 采集、历史观察流动性撮合、实时模拟、Demo/Live user stream、合约账务与
@@ -319,14 +319,17 @@ ctx.positions
 
 ## 13. 阶段 K：合约账务完整性
 
+**当前进度：funding、bracket、mark-price、maintenance margin 和 bar 级
+liquidation 已完成；完整 isolated/cross、ADL/force-order 仍待实现。**
+
 交付：
 
-- maintenance margin；
-- leverage bracket；
-- funding event/payment；
+- maintenance margin（已完成 bar 模型）；
+- leverage bracket（已完成当前快照与 BTC/ETH fallback）；
+- funding event/payment（已完成历史回测）；
 - isolated/cross 完整状态；
-- liquidation；
-- mark-price 驱动盯市；
+- liquidation（已完成 bar 内保守模型）；
+- mark-price 驱动盯市（已完成 K 线级）；
 - ADL/force-order 领域事件预留。
 
 验收：
@@ -369,10 +372,10 @@ ctx.positions
 ## 16. 不应提前做的事
 
 - 在 EventLog 前实现复杂 checkpoint；
-- 在 Clock 前扩展多周期缓存；
+- 在统一 Clock 前继续扩展跨数据源、partial bar 或跨 symbol 多周期缓存；
 - 在 PositionRegistry 前伪造多账户 portfolio；
 - 在 user stream/reconcile 前宣称实时订单状态完整；
-- 在 funding/maintenance margin 完成前宣称合约回测完全对齐；
+- 在 ADL、逐仓独立钱包、tick 级强平等完成前宣称合约回测完全对齐；
 - 为了兼容聚宽脚本而实现股票基本面、指数、行业或 A 股交易日历；
 - 在策略层加入 Binance 专用分支；
 - 让 `ctx.orders.place()` 返回最终成交对象；

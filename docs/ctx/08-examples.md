@@ -100,10 +100,10 @@ def handle_data(context, data):
 限制：
 
 - 单 symbol；
-- `history()` 只读取当前输入周期；
+- `history(unit=...)` 支持从基础周期向上整数倍聚合；
 - 每根 bar 调用目标函数可能产生调整单，复杂策略应检查活动订单；
 - `context.portfolio` 是单账户兼容视图；
-- 当前 façade 没有订单事件回调。
+- façade 本身没有独立订单回调 API；原生策略使用 `ctx.on(...)`。
 
 ## 3. 当前合约多空切换
 
@@ -316,67 +316,149 @@ ticket = ctx.orders.place(OrderIntent(
 
 ## 8. `params` 与策略状态
 
-**状态：当前原生 `params` 可用，原生 `state` 已设计**
+**状态：当前可用**
 
-当前原生策略可以把简单状态保存在实例字段：
+原生策略使用 JSON 可序列化的 `ctx.state`：
 
 ```python
+from liang.backtest.engine.runtime.strategies_runtime import RuntimeStrategy
+
+
 class CooldownStrategy(RuntimeStrategy):
     def prepare(self, bars):
-        self.cooldown = 0
+        pass
+
+    def initialize(self, ctx):
+        ctx.state["cooldown"] = 0
 
     def on_bar(self, ctx):
-        if self.cooldown > 0:
-            self.cooldown -= 1
+        remaining = int(ctx.state.get("cooldown", 0))
+        if remaining > 0:
+            ctx.state["cooldown"] = remaining - 1
             return
 
         # 提交订单后：
-        # self.cooldown = int(ctx.params.get("cooldown_bars", 5))
+        # ctx.state["cooldown"] = int(ctx.params.get("cooldown_bars", 5))
 ```
 
-这适合回测，但没有 checkpoint 恢复保证。长期写法：
+脚本 façade 的 `context.g` 代理同一状态：
 
 ```python
-remaining = ctx.state.get("cooldown", 0)
-if remaining > 0:
-    ctx.state.set("cooldown", remaining - 1)
-    return
+context.g.cooldown = 5
+assert context.g["cooldown"] == 5
 ```
 
-## 9. 未来事件回调策略
+不可 JSON 序列化的值会在写入时立即抛 `TypeError`。当前状态只在一次运行内存中
+保存，尚无 checkpoint 或跨进程恢复。
 
-**状态：已设计，不是当前可调用 API**
+## 9. 当前事件回调策略
+
+**状态：当前可用**
 
 ```python
-class EventAwareStrategy:
+from liang.backtest.engine.runtime.strategies_runtime import RuntimeStrategy
+from liang.backtest.engine.runtime.types import OrderIntent
+
+
+class EventAwareStrategy(RuntimeStrategy):
+    def prepare(self, bars):
+        pass
+
     def initialize(self, ctx):
-        ctx.state.set("entry_order_id", None)
+        ctx.state["entry_order_id"] = None
+        ctx.state["fills"] = 0
+        ctx.on("order_update", self.on_order)
+        ctx.on("fill", self.on_fill)
 
     def on_bar(self, ctx):
-        if ctx.state.get("entry_order_id") is not None:
+        if ctx.index != 0 or ctx.state["entry_order_id"] is not None:
             return
 
-        ticket = ctx.orders.place(...)
+        ticket = ctx.orders.place(OrderIntent(
+            symbol=ctx.symbol,
+            side="BUY",
+            type="MARKET",
+            quantity=0.001,
+        ))
         if ticket.accepted:
-            ctx.state.set("entry_order_id", ticket.client_order_id)
+            ctx.state["entry_order_id"] = ticket.client_order_id
 
-    def on_order(self, ctx, event):
-        if event.status in {"REJECTED", "CANCELED", "EXPIRED"}:
-            if event.client_order_id == ctx.state.get("entry_order_id"):
-                ctx.state.set("entry_order_id", None)
+    def on_order(self, ctx, order):
+        if order.status.is_terminal and order.executed_qty == 0:
+            if order.client_order_id == ctx.state["entry_order_id"]:
+                ctx.state["entry_order_id"] = None
 
     def on_fill(self, ctx, fill):
-        ctx.log.info(
-            "fill",
-            client_order_id=fill.client_order_id,
-            price=fill.price,
-            quantity=fill.quantity,
-        )
+        ctx.state["fills"] += 1
 ```
 
-这套写法依赖未来的 EventLog、回调分发、`ctx.state` 和 `ctx.log`。
+回调签名是 `(ctx, FillView)` 或 `(ctx, OrderView)`。回调内可以下单/撤单；由此
+产生的新事件留到下一轮 dispatcher。回调异常生成 `CALLBACK_ERROR`，不回滚
+成交事实且不中断回测。
 
-## 10. 未来多标的 façade
+## 10. 当前 UTC 定时调仓
+
+**状态：当前可用**
+
+```python
+def rebalance(context):
+    closes = history("BTCUSDT", 20, "close", unit="1h")
+    if len(closes) < 20:
+        return
+    target = 0.25 if closes[-1] > sum(closes) / len(closes) else 0.0
+    order_target_percent("BTCUSDT", target)
+
+
+def initialize(context):
+    set_universe("BTCUSDT")
+    run_daily(rebalance, time="00:00")
+
+
+def handle_data(context, data):
+    pass
+```
+
+调度使用 UTC bar open event time，并在 `handle_data` 前执行。`run_weekly` 的
+`weekday=1..7` 表示周一到周日；`run_monthly` 使用 `monthday=1..31`。
+
+## 11. 当前多周期信号
+
+**状态：当前可用（仅向上整数倍）**
+
+基础数据为 `5m` 时：
+
+```python
+def handle_data(context, data):
+    hourly = history("BTCUSDT", 24, "close", unit="1h")
+    if len(hourly) < 24:
+        return
+    direction = 1.0 if hourly[-1] > sum(hourly) / len(hourly) else 0.0
+    order_target_percent("BTCUSDT", 0.25 * direction)
+```
+
+当前未走完的 `1h` 桶不可见。目标周期必须是基础周期整数倍；向下钻取和跨
+symbol 对齐尚未实现。
+
+## 12. 当前 funding 与强平风险读取
+
+**状态：K 线回测当前可用**
+
+```python
+def on_bar(self, ctx):
+    rate = ctx.data.funding_rate()
+    position = ctx.positions.get(ctx.symbol)
+    if position is None:
+        return
+    if position.liquidation_price is not None:
+        distance = abs(ctx.data.mark_price() / position.liquidation_price - 1.0)
+        if distance < 0.02 or ctx.account.equity <= ctx.account.maint_margin * 1.2:
+            ctx.orders.cancel_all(ctx.symbol)
+```
+
+报告事件流用 `FUNDING` 和 `LIQUIDATION` 记录结算事实。mark 历史缺失时会降级
+到普通 close，并在报告中设置 `markPriceFallback=true`，不能静默视为真 mark。
+
+## 13. 未来多标的 façade
 
 **状态：规划中**
 
@@ -406,7 +488,7 @@ def rebalance(context):
 当前 `set_universe()` 收到多个 symbol 会抛 `ValueError`。该示例只能在多标的
 数据、组合账户和 PositionRegistry 实现后使用。
 
-## 11. 编写策略前检查
+## 14. 编写策略前检查
 
 - 确认所用 API 状态是“当前可用”还是设计稿；
 - 指标 warm-up 时返回；
@@ -416,5 +498,5 @@ def rebalance(context):
 - 订单数量和方向基于当前仓位重新计算；
 - 不修改 `ctx` 返回对象；
 - 不访问交易所 SDK；
-- 不把回测 funding、maint margin 等占位值当真实模型；
+- 检查报告中的 funding/bracket/mark 来源和 mark fallback 标记；
 - 默认只在 backtest/demo 验证。

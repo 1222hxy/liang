@@ -50,7 +50,7 @@ if self.fast <= 0:
 
 ## 3. 当前脚本 `context.g`
 
-**状态：有限可用**
+**状态：当前可用（代理 `ctx.state`）**
 
 脚本 façade 提供：
 
@@ -67,37 +67,36 @@ def handle_data(context, data):
 当前特征：
 
 - 同一运行中跨 bar 保存；
-- 任意属性均可写；
-- 不自动序列化；
+- 属性和键访问双向可见；
+- 每次写入立即用 `json.dumps` 检查可序列化性；
 - 不持久化；
 - 进程重启后丢失；
-- 可能存入不可序列化对象；
 - 当前没有 schema/version。
 
 因此它适合回测计数器和简单状态，不适合作为实时恢复依据。
 
-## 4. 长期 `ctx.state`
+## 4. 当前 `ctx.state`
 
-**状态：已设计**
+**状态：当前可用（纯内存）**
 
 `ctx.state` 是 `context.g` 的原生对应物：
 
 ```python
 ctx.state["count"] = ctx.state.get("count", 0) + 1
-ctx.state.last_signal = "long"
+ctx.state["last_signal"] = "long"
 ```
 
-正式契约建议采用受控 mapping，而不是无约束对象：
+当前实现是 `MutableMapping[str, Any]`，支持标准 mapping 操作：
 
 ```python
 ctx.state.get(key, default=None)
-ctx.state.set(key, value)
-ctx.state.delete(key)
-ctx.state.contains(key)
-ctx.state.snapshot()
+ctx.state[key] = value
+del ctx.state[key]
+key in ctx.state
+dict(ctx.state)
 ```
 
-状态值第一阶段只允许：
+状态值必须能被 `json.dumps` 序列化，典型值包括：
 
 ```text
 None
@@ -106,7 +105,7 @@ int
 float
 str
 list / dict of supported values
-明确注册的可序列化 dataclass
+由上述类型递归组成的 list / dict
 ```
 
 禁止默认持久化：
@@ -193,10 +192,12 @@ created_at
 
 ## 7. 当前调度 façade
 
-**状态：有限可用**
+**状态：当前可用（UTC bar event time）**
 
 ```python
 run_daily(func, time="every_bar")
+run_weekly(func, weekday=1, time="00:00")
+run_monthly(func, monthday=1, time="00:00")
 ```
 
 当前行为：
@@ -204,10 +205,11 @@ run_daily(func, time="every_bar")
 - `time="every_bar"`：每根 bar 调用；
 - `time="HH:MM"`：严格校验 24 小时制 UTC 时刻；
 - 每天在第一根事件时间达到或越过目标分钟的可决策 bar 上调用一次；
-- 若当天没有达到目标时刻的 bar，则当天不调用；
+- 长周期 bar 跨过多个 occurrence 时逐个触发，不漏掉中间日/周/月；
+- `weekday=1..7` 对应周一到周日；不存在的 `monthday` 当月不触发；
 - `"HH:MM"` 必须带前导零；`"9:30"`、`"24:00"`、`"12:60"`、`"noon"`
   等输入会被拒绝；
-- `run_weekly` 和 `run_monthly` 明确不支持。
+- 同一 occurrence 的多个回调按注册顺序执行。
 
 因此：
 
@@ -219,20 +221,24 @@ run_daily(rebalance, time="08:30")
 处理该 bar 时执行；不会在没有市场事件的 08:30 单独唤醒进程。所有时刻均为
 UTC，当前 façade 不接受其他时区。
 
-同一根 bar 内，调度回调发生在 `initialize`（仅首次）和当天的
-`before_trading_start` 之后、`handle_data` 之前。
+同一根 bar 内，调度回调发生在 `initialize`（仅首次）之后、
+`before_trading_start` 和 `handle_data` 之前。
 
-## 8. 长期 `ctx.scheduler`
+## 8. 当前 `ctx.scheduler` 与长期扩展
 
-**状态：已设计**
+**状态：daily/weekly/monthly 当前可用；interval/once/cancel 已设计**
 
-目标 API：
+当前原生 API：
 
 ```python
-ctx.scheduler.every_bar(callback)
-ctx.scheduler.daily(callback, at="00:00", timezone="UTC")
-ctx.scheduler.weekly(callback, weekday=1, at="00:00", timezone="UTC")
-ctx.scheduler.monthly(callback, day=1, at="00:00", timezone="UTC")
+ctx.scheduler.run_daily(callback, time="00:00")
+ctx.scheduler.run_weekly(callback, weekday=1, time="00:00")
+ctx.scheduler.run_monthly(callback, monthday=1, time="00:00")
+```
+
+长期扩展仍是设计稿：
+
+```python
 ctx.scheduler.interval(callback, every="15m")
 ctx.scheduler.once(callback, at=timestamp)
 ctx.scheduler.cancel(schedule_id)
@@ -345,34 +351,38 @@ import random
 signal = random.random()
 ```
 
-过渡用法：
+不要把生成器对象写入 state；它会立即因不可 JSON 序列化而抛出 `TypeError`：
 
 ```python
 import random
 
 def initialize(context):
-    context.g.rng = random.Random(42)
+    context.g.seed = 42
+
+def handle_data(context, data):
+    rng = random.Random(context.g.seed + context.current_dt.toordinal())
+    signal = rng.random()
 ```
 
-注意：`Random` 对象当前可保存在 `context.g`，但未来受控 `ctx.state` 不一定
-直接序列化它。稳定实现应保存 seed 和 generator state 的标准形式。
+需要精确延续随机流时，应把 `getstate()` 转换为 JSON 支持的结构后保存，或等待
+未来受控 `ctx.random`；不要保存 `Random` 实例。
 
 ## 12. façade 映射
 
 | 当前 façade | 长期原生对象 |
 |---|---|
 | `context.g` | `ctx.state` |
-| `run_daily` | `ctx.scheduler.daily/every_bar` |
-| `run_weekly` | `ctx.scheduler.weekly` |
-| `run_monthly` | `ctx.scheduler.monthly` |
+| `run_daily` | `ctx.scheduler.run_daily` |
+| `run_weekly` | `ctx.scheduler.run_weekly` |
+| `run_monthly` | `ctx.scheduler.run_monthly` |
 | 全局 `log` | `ctx.log` |
 | loader `params` | `ctx.params` |
 
-## 13. 实施顺序
+## 13. 后续实施顺序
 
-1. 先把 `ctx.params` 暴露为只读 mapping。
-2. 增加进程内 `ctx.state`，让 façade `context.g` 代理到同一状态。
-3. 定义 state 序列化白名单和 schema version。
-4. 增加事件时间 scheduler，替换 façade 当前的日期判断。
-5. 增加结构化 `ctx.log`。
-6. EventLog 和 reconcile 稳定后再启用 checkpoint 恢复。
+1. 把 `ctx.params` 收紧为只读 mapping。
+2. 为现有进程内 `ctx.state` 增加 schema version 和 checkpoint。
+3. EventLog 和 reconcile 稳定后再启用 checkpoint 恢复。
+4. 为 scheduler 增加 occurrence ID、live misfire policy 和持久化去重。
+5. 在统一 Clock 后支持时区、interval、once 和 cancel。
+6. 增加结构化 `ctx.log`。

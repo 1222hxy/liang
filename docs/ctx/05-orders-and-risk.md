@@ -492,7 +492,40 @@ adapter 可声明：
 cancel-replace 必须产生新订单 ID 或明确的 replacement 关联，不能静默把两个
 venue 订单伪装成同一事实。
 
-## 11. `OrderRequest` 命名
+## 11. `reject_reason` 与报告事件命名
+
+**状态：当前契约**
+
+订单拒绝原因使用稳定的 kebab-case；需要携带异常类型时仅在末尾使用冒号：
+
+| 原因 | 含义 |
+|---|---|
+| `invalid-quantity` | 数量缺失、非正或非有限数 |
+| `invalid-price` | 价格或触发价非法 |
+| `invalid-leverage` | 杠杆非法或超过上限 |
+| `duplicate-client-order-id` | client order ID 重复 |
+| `below-min-notional` | 名义额低于交易规则 |
+| `post-only-would-take` | post-only 会立即吃单 |
+| `max-open-orders-exceeded` | 活动订单数超过风险限制 |
+| `risk-engine-invalid-decision` | 风险插件返回非法对象 |
+| `risk-engine-error:<ExceptionType>` | 风险插件抛异常，fail closed |
+| `matcher-invalid-decision` | matcher 返回非法决策 |
+| `matcher-invalid-fill-price` | matcher 成交价非法 |
+| `matcher-invalid-fill-quantity` | matcher 成交量非法 |
+
+报告财务/系统事件使用大写 `eventType`：
+
+| `eventType` | 来源与语义 |
+|---|---|
+| `FUNDING` | 历史资金费结算，包含 rate、mark、payment、wallet delta |
+| `LIQUIDATION` | 强平事实，包含 mark、taker fee、insurance fee 和缺口吸收 |
+| `CALLBACK_ERROR` | fill/order callback 异常；事实不回滚，运行继续 |
+| `RECONCILE_ANOMALY` | demo/live 对账观察到数量或状态异常 |
+
+调度时间非法、state 不可序列化、timeframe 非整数倍属于 API 使用错误，分别抛
+`ValueError` 或 `TypeError`；它们不是订单拒绝，不写入 `reject_reason`。
+
+## 12. `OrderRequest` 命名
 
 **状态：兼容别名当前可用，独立模型不应新增**
 
@@ -523,7 +556,7 @@ structured_tags
 
 字段加入前必须先定义跨市场语义和 capability，不直接复制某个交易所 payload。
 
-## 12. 策略使用模式
+## 13. 策略使用模式
 
 防止重复挂单：
 
@@ -558,7 +591,7 @@ if position is not None:
 
 不要提交固定数量的 `reduce_only` 单而不检查当前持仓和方向。
 
-## 13. 当前/目标对照
+## 14. 当前/目标对照
 
 | 能力 | 当前 | 长期 |
 |---|---|---|

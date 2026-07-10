@@ -179,7 +179,8 @@ signed quantity * mark price
 - `initial_margin`：当前仓位和挂单需要的初始保证金；
 - `maint_margin`：避免清算所需的维持保证金。
 
-当前回测 `maint_margin=0.0` 是“尚未建模”，不是没有清算风险。
+当前 K 线回测返回 bracket 计算值；L1 事件回放中的 `maint_margin=0.0` 仍表示
+该后端尚未建模，不能解释为没有清算风险。
 
 ### `qty`
 

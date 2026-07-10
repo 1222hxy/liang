@@ -1,4 +1,4 @@
-# 当前 `ctx` 契约实施说明（A–F）
+# 当前 `ctx` 契约实施说明（A–J）
 
 本文记录截至 2026-07-10 已由代码和测试锁定、但过去在文档中描述不完整或
 已经过时的契约。它是实施索引，不替代各主题文档：
@@ -11,7 +11,7 @@
   为准；
 - 后续交付顺序以 [09-roadmap.md](./09-roadmap.md) 为准。
 
-本说明按 A–F 分层，每层都区分“当前实现”“公共契约”“验证”和“尚未完成”。
+本说明按 A–J 分层，每层都区分“当前实现”“公共契约”“验证”和“尚未完成”。
 任何真实交易仍默认关闭；以下 live 行为只描述显式启用订单并通过安全门后的
 runtime，不授权连接 mainnet 或提交真实订单。
 
@@ -26,6 +26,8 @@ data
 account
 positions
 orders
+state
+scheduler
 symbol
 instrument_type
 params
@@ -57,8 +59,9 @@ bar backtest、L1 replay 和 demo/live gateway 共用 `OrderIntent`、订单状�
 
 ### 尚未完成
 
-`ctx.clock/state/log/scheduler/risk/environment/portfolio/accounts` 仍是后续原生
-对象；Spot `ctx`、多 symbol 和统一事件内核也未完成。
+`ctx.clock/log/risk/environment/portfolio/accounts` 仍是后续原生对象；`ctx.state`
+与 `ctx.scheduler` 已进入当前契约，但 checkpoint、misfire 持久化、Spot `ctx`、
+多 symbol 和统一事件内核仍未完成。
 
 ## B. demo/live 订单 polling reconcile
 
@@ -156,15 +159,16 @@ runner 测试覆盖。
 
 ### 尚未完成
 
-长期稳定生命周期应拆成：
+当前已经拆出：
 
 ```text
 initialize(ctx)  # 每次策略运行严格一次
 on_bar(ctx)      # 每个可决策 bar
 ```
 
-`prepare()` 只保留为旧策略兼容/高级批量预计算接口，不再承担跨后端稳定的
-一次性初始化承诺。
+`initialize(ctx)` 已在 bar、L1 和 demo/live runtime 每次运行调用一次；
+`prepare()` 只保留为旧策略兼容/高级批量预计算接口，不承担跨后端稳定的
+一次性初始化承诺。`before_session/after_session/shutdown` 仍未成为统一原生回调。
 
 ## D. `run_daily("HH:MM")` 调度
 
@@ -180,17 +184,17 @@ every_bar
 `HH:MM` 必须是带前导零的 24 小时格式。`9:30`、`24:00`、`12:60`、`noon`
 等输入会被拒绝。
 
-每个可决策 bar 到达时，调度器使用该 bar 的 UTC 事件时间计算当前分钟。若
-当前分钟达到或越过目标分钟，且该回调当天尚未运行，则在该 bar 上执行一次。
-如果缺少目标分钟的 bar，则在当天第一根越过目标时刻的 bar 上执行；如果当天
-没有目标时刻之后的 bar，则当天不执行。
+每个可决策 bar 到达时，调度器按
+`previous_open < occurrence <= current_open` 查找 UTC occurrence。缺少目标分钟
+的 bar 时在第一根越过目标的 bar 上执行；长周期 bar 跨过多个 occurrence 时
+逐个执行。daily、weekly、monthly 使用同一机制，同点按注册顺序执行。
 
 同一根 bar 内的 façade 顺序是：
 
 ```text
 initialize（仅首次）
+daily/weekly/monthly callbacks
 before_trading_start（UTC 新日期）
-run_daily callbacks
 handle_data
 ```
 
@@ -202,13 +206,13 @@ handle_data
 
 ### 验证
 
-`tests/test_script_facade.py` 覆盖 09:30 UTC 准点触发、缺少 09:30 bar 时在
-09:31 触发，以及非法时间格式拒绝。
+`tests/test_script_facade.py` 与 `tests/test_scheduler.py` 覆盖 UTC 准点、跨点、
+长 bar 多 occurrence、注册顺序、weekly/monthly 和非法时间格式。
 
 ### 尚未完成
 
-当前没有 `run_weekly`、`run_monthly`、时区参数、occurrence ID、misfire policy、
-checkpoint 后去重或独立 wall-clock timer。
+`run_weekly` 和 `run_monthly` 已使用同一 UTC 跨点机制。当前仍没有时区参数、
+occurrence ID、misfire policy、checkpoint 后去重或独立 wall-clock timer。
 
 ## E. `OrderIntent` 与后端能力
 
@@ -299,3 +303,82 @@ UNKNOWN
 ```
 
 在兼容期内保留 `accepted`，但不能改变其“是否确定拒绝”的现有含义。
+
+## G. state、scheduler 与回调
+
+### 当前实现
+
+- `ctx.state` 是写入即做 JSON 序列化检查的进程内 `MutableMapping`；
+- `context.g` 的属性/键访问与 `ctx.state` 双向可见；
+- `ctx.scheduler.run_daily/weekly/monthly` 按 UTC bar event time 跨点触发；
+- `ctx.on("fill" | "order_update", fn)` 在 bar、L1、demo/live 共用 dispatcher；
+- 回调按时间、engine order ID、累积序号稳定排序，回调中新事件下一轮派发。
+
+### 公共契约
+
+state 只保存策略派生状态，不保存账户、仓位或订单事实。调度发生在 `on_bar`
+之前；回调异常写入 `CALLBACK_ERROR`，不回滚成交事实。
+
+### 验证
+
+`tests/test_scheduler.py`、`tests/test_callbacks.py`、`tests/test_ctx_parity.py` 和
+`tests/test_script_facade.py` 锁定状态互见、序列化拒绝、跨点调度和回调确定性。
+
+### 尚未完成
+
+state checkpoint/schema version、scheduler misfire/occurrence 持久化、统一 Clock、
+L1 tick 级多轮回调和异步派发尚未实现。
+
+## H. funding、维护保证金与强平
+
+### 当前实现
+
+- funding 历史经公共 adapter 拉取并尾部增量缓存，缺失且网络失败时明确报错；
+- `FuturesAccount.settle_funding()` 结算 wallet 与 `totalFunding`；
+- demo 签名 adapter 拉 bracket，BTC/ETH 无凭证时使用标注来源的内置档位；
+- mark-price K 线尾部缓存；缺失时显式标记 ordinary-close fallback；
+- 两条 bar runner 共用维护保证金、强平价、费用和 `LIQUIDATION` 事件逻辑。
+
+### 公共契约
+
+顺序是 funding 后检查强平，mark OHLC 触及强平价时强平优先于止损。报告必须
+记录 funding/bracket/mark 来源和 fallback，不能静默用零费率或普通价格冒充。
+
+### 验证
+
+`tests/test_funding.py` 和 `tests/test_liquidation.py` 覆盖方向、跨点、跨档、
+mark/last 分叉、强平优先级、费用和账户非负。
+
+### 尚未完成
+
+ADL、逐仓独立钱包、多资产保证金、追加保证金、bracket 历史演化和 tick 级
+强平路径尚未实现。
+
+## I. 向上多周期聚合
+
+### 当前实现
+
+`ctx.data.bars(timeframe=...)` 支持 `m/h/d` 基础周期向上整数倍聚合；只输出
+连续且完整收盘的 UTC 桶。`indicator(..., timeframe=...)` 和 façade
+`history/attribute_history(unit=...)` 使用同一缓存序列。
+
+### 公共契约
+
+open/high/low/close/volume 分别为首值/最大/最小/末值/求和。未完成桶不可见，
+向下周期、非整数倍和不支持格式明确报错。
+
+### 验证
+
+`tests/test_multitimeframe.py` 覆盖 5m 到 1h、未完成桶、非法倍数、周期指标和
+单周期兼容路径。
+
+### 尚未完成
+
+独立高周期数据源、向下钻取、跨 symbol 对齐、周/月交易日历和 partial bar
+配置尚未实现。
+
+## J. 报告事件与命名
+
+当前财务/系统事件使用稳定大写 `eventType`：`FUNDING`、`LIQUIDATION`、
+`CALLBACK_ERROR`。订单 `reject_reason` 保持 kebab-case；财务事实不能塞入
+`reject_reason`。完整命名表见 [05-orders-and-risk.md](./05-orders-and-risk.md)。

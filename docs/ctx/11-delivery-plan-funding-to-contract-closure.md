@@ -1,6 +1,6 @@
 # Funding 到策略契约收口实施计划
 
-> 状态：**执行中（阶段 A–E 已完成，阶段 F 待开始）**
+> 状态：**已完成（阶段 A–F，2026-07-10）**
 >
 > 基线日期：2026-07-10
 >
@@ -212,7 +212,7 @@ public REST adapter。
 - `indicator(..., timeframe=...)` 与 façade `history(unit=...)` 共用聚合缓存；
 - 阶段 E 定向测试：6 passed。
 
-## 阶段 F：文档与契约收口
+## 阶段 F：文档与契约收口【已完成：2026-07-10】
 
 1. 更新 `docs/ctx/` 中 state、scheduler、回调、funding、强平、多周期状态与示例。
 2. 同步 [09-roadmap.md](./09-roadmap.md) 的基线和限制清单。
@@ -220,6 +220,16 @@ public REST adapter。
 4. 把每阶段新增的 `reject_reason` 和事件类型加入命名表。
 5. 每个示例都必须能在默认 backtest/demo 安全模式下运行；live 示例只描述门控，
    不自动启用。
+
+实现结果：
+
+- state、scheduler、回调、funding、强平和多周期专题页均已改为当前实现状态；
+- `08-examples.md` 增加当前可运行的状态、调度、回调、多周期和风险读取示例；
+- `09-roadmap.md` 与 `10-current-contract-implementation.md` 同步当前基线和限制；
+- `CLAUDE.md` 已登记 `risk.py`、`resample.py`、`scheduler.py`、`dispatcher.py`；
+- `05-orders-and-risk.md` 收录稳定 `reject_reason` 和报告事件命名表；
+- 文档仍明确保留 checkpoint、misfire、ADL、多 symbol、向下钻取等未完成边界。
+- state/scheduler、回调、funding、强平、多周期和 façade 定向测试：57 passed。
 
 ## 阶段验收门
 

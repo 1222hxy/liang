@@ -41,7 +41,7 @@
 | [08-examples.md](./08-examples.md) | 均线、合约多空、订单追踪和风险示例 |
 | [09-roadmap.md](./09-roadmap.md) | 从当前实现演进到稳定 `ctx` 契约的顺序 |
 | [10-current-contract-implementation.md](./10-current-contract-implementation.md) | A–F 分层记录当前实现、公共契约、测试锚点与剩余边界 |
-| [11-delivery-plan-funding-to-contract-closure.md](./11-delivery-plan-funding-to-contract-closure.md) | 当前执行中的 funding、state/scheduler、回调、强平、多周期和文档收口计划 |
+| [11-delivery-plan-funding-to-contract-closure.md](./11-delivery-plan-funding-to-contract-closure.md) | 已完成的 funding、state/scheduler、回调、强平、多周期和文档收口计划 |
 
 ## 当前顶层对象
 
@@ -52,6 +52,8 @@ ctx.data
 ctx.account
 ctx.positions
 ctx.orders
+ctx.state
+ctx.scheduler
 ctx.symbol
 ctx.instrument_type
 ctx.params
@@ -63,18 +65,18 @@ ctx.index
 
 | 对象 | 状态 | 当前说明 |
 |---|---|---|
-| `ctx.data` | **有限可用** | 单标的 K 线窗口、当前 bar、字段读取、mark、funding 和内置指标 |
+| `ctx.data` | **有限可用** | 单标的 K 线窗口、向上多周期聚合、mark、funding 和周期指标 |
 | `ctx.account` | **有限可用** | 单个 USD-M 合约资金池的只读投影 |
 | `ctx.positions` | **有限可用** | 回测为单个净仓位；实时 Provider 可读取同标的仓位列表 |
 | `ctx.orders` | **当前可用** | 下单、撤单、查询挂单、查询成交、成本估算和 ID 生成 |
 | `ctx.params` | **当前可用** | 运行时传入的策略参数字典；目前未强制不可变 |
 | `ctx.now` / `ctx.index` | **当前可用** | 当前决策点的时间整数和 bar 索引 |
 | `ctx.clock` | **已设计** | 统一事件时间、可见时间和 bar 边界 |
-| `ctx.state` | **已设计** | 策略拥有的跨事件可变状态 |
+| `ctx.state` | **当前可用** | 当前运行内 JSON 可序列化的策略状态；尚无 checkpoint |
 | `ctx.portfolio` | **已设计** | 多账户组合汇总；脚本 façade 当前有单账户兼容视图 |
 | `ctx.accounts` | **规划中** | Spot、USD-M 等账户注册表 |
 | `ctx.risk` | **已设计** | 只读风险状态和预检结果；当前风险引擎位于订单链路内部 |
-| `ctx.scheduler` | **已设计** | 事件时间调度器；脚本 façade 当前只有限支持 `run_daily` |
+| `ctx.scheduler` | **当前可用** | UTC bar event time 驱动的 daily/weekly/monthly 调度；尚无 live misfire 持久化 |
 | `ctx.log` | **已设计** | 结构化策略日志；脚本 façade 当前注入全局 `log` |
 | `ctx.environment` | **已设计** | `backtest` / `demo` / `live`、市场和能力声明 |
 
