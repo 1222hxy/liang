@@ -46,10 +46,21 @@ class LiquidityOrder:
     triggered: bool = False
     resting: bool = False
     queue_ahead_lots: int | None = None
+    activation_applied: bool = False
+    terminal_status: str | None = None
+    book_entry_event_id: str | None = None
+    execution_limit_lots: int | None = None
 
     @property
     def remaining_lots(self) -> int:
         return max(self.quantity_lots - self.executed_lots, 0)
+
+    @property
+    def executable_remaining_lots(self) -> int:
+        remaining = self.remaining_lots
+        if self.execution_limit_lots is None:
+            return remaining
+        return min(remaining, max(self.execution_limit_lots - self.executed_lots, 0))
 
 
 @dataclass(frozen=True, slots=True)

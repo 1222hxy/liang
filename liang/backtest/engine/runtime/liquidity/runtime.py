@@ -280,17 +280,25 @@ class EventOrderGateway(OrderGatewayLike):
         )
         cid = intent.client_order_id or self.next_client_order_id()
         eid = self._eids.next()
+        duplicate = cid in self._views
         reason = (
             "duplicate-client-order-id"
-            if cid in self._views
+            if duplicate
             else validate_order_intent(
                 intent,
                 symbol=self._symbol,
                 capabilities=L1_ORDER_CAPABILITIES,
             )
         )
-        quantity = self._resolved_quantity(intent)
-        intent = replace(intent, quantity=quantity)
+        requested_quantity = self._resolved_quantity(intent)
+        intent = replace(intent, quantity=requested_quantity)
+        quantity_lots = self._precision.quantity_to_lots(requested_quantity)
+        canonical_quantity = (
+            float(self._precision.lots_to_decimal(quantity_lots))
+            if quantity_lots > 0
+            else requested_quantity
+        )
+        intent = replace(intent, quantity=canonical_quantity)
         if not reason:
             reason = self._validate_backend_intent(
                 intent,
@@ -318,7 +326,7 @@ class EventOrderGateway(OrderGatewayLike):
             side=intent.side,
             type=intent.type,
             status=OrderStatus.SUBMITTING,
-            orig_qty=quantity,
+            orig_qty=canonical_quantity,
             price=intent.price,
             reduce_only=intent.reduce_only,
             close_position=intent.close_position,
@@ -329,9 +337,10 @@ class EventOrderGateway(OrderGatewayLike):
             reject_reason=reason,
             tags=list(intent.tags),
         )
-        self._views[cid] = view
-        self._engine_views[eid] = view
-        self._client_to_engine[cid] = eid
+        if not duplicate:
+            self._views[cid] = view
+            self._engine_views[eid] = view
+            self._client_to_engine[cid] = eid
         if reason:
             view.status = OrderStatus.REJECTED
             self.events.append(OrderEvent(
@@ -347,7 +356,7 @@ class EventOrderGateway(OrderGatewayLike):
             symbol=view.symbol,
             side=view.side,
             order_type=view.type,
-            quantity_lots=self._precision.quantity_to_lots(intent.quantity or 0),
+            quantity_lots=quantity_lots,
             accepted_at_ns=self._now_ns,
             sequence_id=self._sequence,
             price_ticks=price_ticks,
@@ -426,6 +435,7 @@ class EventOrderGateway(OrderGatewayLike):
     def on_event(self, event: MarketEvent) -> MatchResult:
         self._now_ns = event.local_receive_ts_ns
         commands = self._commands.drain(event.local_receive_ts_ns)
+        self._refresh_reduction_limits(commands)
         result = self._matcher.on_event(event, commands, self._state)
         for match_slice in result.slices:
             self._apply_slice(event, match_slice)
@@ -441,6 +451,8 @@ class EventOrderGateway(OrderGatewayLike):
                 order = self._state.orders.get(view.engine_order_id)
                 if order is not None:
                     order.active = False
+                    order.resting = False
+                    order.terminal_status = "EXPIRED"
                 self.events.append(OrderEvent(
                     time=now, client_order_id=view.client_order_id,
                     engine_order_id=view.engine_order_id, event_type="EXPIRED",
@@ -483,9 +495,18 @@ class EventOrderGateway(OrderGatewayLike):
             if quantity_lots > max(available_lots, 0):
                 return "close-quantity-exceeds-position"
         notional_price = intent.price or reference_price or 0.0
-        if notional_price > 0 and not self._config.rules.meets_min_notional(
-            notional_price,
-            float(self._precision.lots_to_decimal(quantity_lots)),
+        closing_only = reducing and (
+            self._account.position_mode == "hedge"
+            or intent.reduce_only
+            or intent.close_position
+        )
+        if (
+            not closing_only
+            and notional_price > 0
+            and not self._config.rules.meets_min_notional(
+                notional_price,
+                float(self._precision.lots_to_decimal(quantity_lots)),
+            )
         ):
             return "below-min-notional"
         return ""
@@ -529,9 +550,139 @@ class EventOrderGateway(OrderGatewayLike):
                 reserved += order.remaining_lots
         return reserved
 
+    def _refresh_reduction_limits(
+        self,
+        commands: list[Any],
+    ) -> None:
+        for order in self._state.orders.values():
+            order.execution_limit_lots = None
+
+        active: dict[str, bool] = {}
+        terminal: dict[str, bool] = {}
+        activation_applied: dict[str, bool] = {}
+        activation_time: dict[str, int] = {}
+        for order in self._state.orders.values():
+            active[order.order_id] = (
+                order.active
+                and order.terminal_status is None
+                and order.remaining_lots > 0
+            )
+            terminal[order.order_id] = order.terminal_status is not None
+            activation_applied[order.order_id] = order.activation_applied
+            activation_time[order.order_id] = order.accepted_at_ns
+
+        for command in sorted(
+            commands,
+            key=lambda item: (item.effective_at_ns, item.sequence_id),
+        ):
+            order = self._state.orders.get(command.order_id)
+            if order is None or order.remaining_lots <= 0:
+                continue
+            if command.command_type is EffectiveCommandType.ACTIVATE:
+                if activation_applied[order.order_id]:
+                    continue
+                activation_applied[order.order_id] = True
+                if not terminal[order.order_id]:
+                    active[order.order_id] = True
+                    activation_time[order.order_id] = command.effective_at_ns
+            elif (
+                command.command_type is EffectiveCommandType.CANCEL
+                and not terminal[order.order_id]
+            ):
+                active[order.order_id] = False
+                terminal[order.order_id] = True
+
+        candidates = sorted(
+            (
+                order
+                for order in self._state.orders.values()
+                if active.get(order.order_id, False)
+            ),
+            key=lambda order: (
+                activation_time[order.order_id],
+                order.sequence_id,
+            ),
+        )
+        if self._account.position_mode == "hedge":
+            budgets = {
+                side: self._position_lots(side)
+                for side in ("LONG", "SHORT")
+            }
+            for order in candidates:
+                position_side = order.position_side
+                closing = (
+                    position_side == "LONG" and order.side == "SELL"
+                ) or (
+                    position_side == "SHORT" and order.side == "BUY"
+                )
+                if not closing:
+                    continue
+                available = budgets.get(position_side, 0)
+                allocated = min(order.remaining_lots, available)
+                order.execution_limit_lots = order.executed_lots + allocated
+                budgets[position_side] = available - allocated
+            return
+
+        position = self._account.position("BOTH")
+        signed_lots = 0
+        if position is not None:
+            magnitude = self._precision.quantity_to_lots(abs(position.quantity))
+            signed_lots = magnitude if position.quantity > 0 else -magnitude
+        reducing_side = "SELL" if signed_lots > 0 else "BUY"
+        available = abs(signed_lots)
+        for order in candidates:
+            protected = order.reduce_only or order.close_position
+            if order.side != reducing_side or available <= 0:
+                if protected:
+                    order.execution_limit_lots = order.executed_lots
+                continue
+            allocated = min(order.remaining_lots, available)
+            if protected:
+                order.execution_limit_lots = order.executed_lots + allocated
+            available -= allocated
+
+    def _position_lots(self, position_side: str) -> int:
+        position = self._account.position(position_side)
+        if position is None:
+            return 0
+        return self._precision.quantity_to_lots(abs(position.quantity))
+
+    def _assert_reduction_slice_safe(
+        self,
+        order: LiquidityOrder,
+        quantity_lots: int,
+    ) -> None:
+        if self._account.position_mode == "hedge":
+            closing = (
+                order.position_side == "LONG" and order.side == "SELL"
+            ) or (
+                order.position_side == "SHORT" and order.side == "BUY"
+            )
+            if not closing:
+                return
+            available = self._position_lots(order.position_side)
+        else:
+            if not (order.reduce_only or order.close_position):
+                return
+            position = self._account.position("BOTH")
+            reducing = (
+                position is not None
+                and (
+                    (position.quantity > 0 and order.side == "SELL")
+                    or (position.quantity < 0 and order.side == "BUY")
+                )
+            )
+            available = self._position_lots("BOTH") if reducing else 0
+        if quantity_lots > available:
+            raise RuntimeError(
+                "liquidity matcher violated reduce-only execution bound: "
+                f"order={order.order_id} requested={quantity_lots} available={available}"
+            )
+
     def _apply_slice(self, event: MarketEvent, item: Any) -> None:
         order = self._state.orders[item.order_id]
         view = self._engine_views[item.order_id]
+        self._assert_reduction_slice_safe(order, item.quantity_lots)
         price = float(self._precision.ticks_to_decimal(item.execution_price_ticks))
         reference = float(self._precision.ticks_to_decimal(item.reference_price_ticks))
         quantity = float(self._precision.lots_to_decimal(item.quantity_lots))

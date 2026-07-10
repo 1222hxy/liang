@@ -9,6 +9,7 @@ from liang.backtest.engine.runtime.liquidity import (
     BboUpdate,
     EffectiveCommandType,
     EffectiveOrderCommand,
+    EventOrderGateway,
     EventLatencyModel,
     InstrumentPrecision,
     L1ObservedLiquidityMatcher,
@@ -20,7 +21,8 @@ from liang.backtest.engine.runtime.liquidity import (
     run_l1_backtest,
 )
 from liang.backtest.engine.broker import CostModel, ExchangeRules
-from liang.backtest.engine.runtime.types import OrderIntent
+from liang.backtest.engine.runtime.liquidity.account import ObservedFuturesAccount
+from liang.backtest.engine.runtime.types import OrderIntent, OrderStatus
 
 
 def _command(order: LiquidityOrder, sequence: int = 1) -> EffectiveOrderCommand:
@@ -34,16 +36,23 @@ def _command(order: LiquidityOrder, sequence: int = 1) -> EffectiveOrderCommand:
     )
 
 
-def _bbo(*, seq: int = 1, bid_qty: int = 100, ask_qty: int = 100) -> BboUpdate:
+def _bbo(
+    *,
+    seq: int = 1,
+    bid: int = 100,
+    ask: int = 101,
+    bid_qty: int = 100,
+    ask_qty: int = 100,
+) -> BboUpdate:
     return BboUpdate(
         event_id=f"bbo-{seq}",
         symbol="BTCUSDT",
         exchange_ts_ns=seq,
         local_receive_ts_ns=seq,
         receive_seq=seq,
-        bid_price_ticks=100,
+        bid_price_ticks=bid,
         bid_quantity_lots=bid_qty,
-        ask_price_ticks=101,
+        ask_price_ticks=ask,
         ask_quantity_lots=ask_qty,
         update_id=seq,
     )
@@ -177,7 +186,7 @@ def test_trade_consumes_stale_bbo_capacity_before_next_event():
     assert any(item.status == "EXPIRED" for item in result.transitions)
 
 
-def test_passive_trade_only_fills_at_observed_trade_price():
+def test_passive_trade_through_fills_at_resting_limit_as_maker():
     order = LiquidityOrder("o1", "BTCUSDT", "BUY", "LIMIT", 20, 1, 1, price_ticks=100)
     state = MatchingState(orders={order.order_id: order})
     matcher = L1ObservedLiquidityMatcher(visible_queue_multiplier=0)
@@ -185,7 +194,185 @@ def test_passive_trade_only_fills_at_observed_trade_price():
 
     result = matcher.on_event(_trade(seq=2, side="SELL", price=99, qty=20), [], state)
 
+    assert [
+        (
+            item.quantity_lots,
+            item.reference_price_ticks,
+            item.execution_price_ticks,
+            item.liquidity,
+        )
+        for item in result.slices
+    ] == [(20, 99, 100, "maker")]
+    assert order.terminal_status == "FILLED"
+
+
+def test_passive_trade_must_reach_limit_in_the_adverse_direction():
+    order = LiquidityOrder("o1", "BTCUSDT", "BUY", "LIMIT", 20, 1, 1, price_ticks=100)
+    state = MatchingState(orders={order.order_id: order})
+    matcher = L1ObservedLiquidityMatcher(visible_queue_multiplier=0)
+    matcher.on_event(_bbo(seq=1), [_command(order)], state)
+
+    result = matcher.on_event(_trade(seq=2, side="SELL", price=101, qty=20), [], state)
+
     assert result.slices == []
+    assert order.active is True
+
+
+def test_resting_post_only_order_survives_bbo_cross_and_fills_as_maker():
+    order = LiquidityOrder(
+        "o1",
+        "BTCUSDT",
+        "BUY",
+        "LIMIT",
+        20,
+        1,
+        1,
+        price_ticks=100,
+        post_only=True,
+    )
+    state = MatchingState(orders={order.order_id: order})
+    matcher = L1ObservedLiquidityMatcher(visible_queue_multiplier=0)
+    matcher.on_event(_bbo(seq=1), [_command(order)], state)
+
+    crossed = matcher.on_event(_bbo(seq=2, bid=98, ask=99), [], state)
+
+    assert crossed.slices == []
+    assert not any(item.status == "REJECTED" for item in crossed.transitions)
+    assert order.active is True
+    assert order.resting is True
+
+    filled = matcher.on_event(_trade(seq=3, side="SELL", price=99, qty=20), [], state)
+
+    assert [(item.execution_price_ticks, item.liquidity) for item in filled.slices] == [
+        (100, "maker"),
+    ]
+
+
+def test_new_marketable_post_only_order_is_rejected():
+    order = LiquidityOrder(
+        "o1",
+        "BTCUSDT",
+        "BUY",
+        "LIMIT",
+        20,
+        1,
+        1,
+        price_ticks=101,
+        post_only=True,
+    )
+    state = MatchingState(orders={order.order_id: order})
+
+    result = L1ObservedLiquidityMatcher().on_event(_bbo(seq=1), [_command(order)], state)
+
+    assert result.slices == []
+    assert any(item.status == "REJECTED" for item in result.transitions)
+    assert order.terminal_status == "REJECTED"
+
+
+def test_non_marketable_ioc_expires_without_resting():
+    order = LiquidityOrder(
+        "o1",
+        "BTCUSDT",
+        "BUY",
+        "LIMIT",
+        20,
+        1,
+        1,
+        price_ticks=99,
+        time_in_force="IOC",
+    )
+    state = MatchingState(orders={order.order_id: order})
+
+    result = L1ObservedLiquidityMatcher().on_event(_bbo(seq=1), [_command(order)], state)
+
+    assert result.slices == []
+    assert any(item.status == "EXPIRED" for item in result.transitions)
+    assert order.resting is False
+    assert order.terminal_status == "EXPIRED"
+
+
+def test_ioc_fills_visible_part_and_expires_remainder():
+    order = LiquidityOrder(
+        "o1",
+        "BTCUSDT",
+        "BUY",
+        "LIMIT",
+        10,
+        1,
+        1,
+        price_ticks=101,
+        time_in_force="IOC",
+    )
+    state = MatchingState(orders={order.order_id: order})
+
+    result = L1ObservedLiquidityMatcher().on_event(
+        _bbo(seq=1, ask_qty=4),
+        [_command(order)],
+        state,
+    )
+
+    assert [(item.quantity_lots, item.liquidity) for item in result.slices] == [(4, "taker")]
+    assert order.executed_lots == 4
+    assert order.remaining_lots == 6
+    assert order.terminal_status == "EXPIRED"
+
+
+def test_fok_with_insufficient_visible_capacity_has_zero_fill():
+    order = LiquidityOrder(
+        "o1",
+        "BTCUSDT",
+        "BUY",
+        "LIMIT",
+        10,
+        1,
+        1,
+        price_ticks=101,
+        time_in_force="FOK",
+    )
+    state = MatchingState(orders={order.order_id: order})
+
+    result = L1ObservedLiquidityMatcher().on_event(
+        _bbo(seq=1, ask_qty=4),
+        [_command(order)],
+        state,
+    )
+
+    assert result.slices == []
+    assert order.executed_lots == 0
+    assert order.terminal_status == "EXPIRED"
+
+
+def test_market_order_without_observed_bbo_expires_on_activation_event():
+    order = LiquidityOrder("o1", "BTCUSDT", "BUY", "MARKET", 10, 1, 1)
+    state = MatchingState(orders={order.order_id: order})
+    event = MarkPriceUpdate(
+        event_id="mark-1",
+        symbol="BTCUSDT",
+        exchange_ts_ns=1,
+        local_receive_ts_ns=1,
+        receive_seq=1,
+        price_ticks=100,
+    )
+
+    result = L1ObservedLiquidityMatcher().on_event(event, [_command(order)], state)
+
+    assert result.slices == []
+    assert order.terminal_status == "EXPIRED"
+
+
+def test_queue_level_resets_after_all_local_orders_leave():
+    first = LiquidityOrder("o1", "BTCUSDT", "BUY", "LIMIT", 10, 1, 1, price_ticks=100)
+    state = MatchingState(orders={first.order_id: first})
+    matcher = L1ObservedLiquidityMatcher()
+    matcher.on_event(_bbo(seq=1, bid_qty=50), [_command(first)], state)
+    matcher.on_event(_trade(seq=2, side="SELL", price=100, qty=60), [], state)
+    assert first.terminal_status == "FILLED"
+
+    second = LiquidityOrder("o2", "BTCUSDT", "BUY", "LIMIT", 10, 3, 2, price_ticks=100)
+    state.orders[second.order_id] = second
+    matcher.on_event(_bbo(seq=3, bid_qty=30), [_command(second, 2)], state)
+
+    assert second.queue_ahead_lots == 30
 
 
 def test_activation_priority_uses_effective_time():
@@ -243,6 +430,163 @@ def test_bar_touch_event_budget_is_shared():
         ("o1", 80),
         ("o2", 20),
     ]
+
+
+def test_cancel_effective_before_submit_prevents_late_activation():
+    config = L1EngineConfig(
+        rules=ExchangeRules(1.0, 1.0, 0.0),
+        submit_latency_ms=10.0,
+        cancel_latency_ms=0.0,
+    )
+    gateway = EventOrderGateway(
+        "BTCUSDT",
+        InstrumentPrecision.from_values(1.0, 1.0),
+        ObservedFuturesAccount(1_000.0),
+        config,
+    )
+    gateway.advance_time(0)
+    ticket = gateway.place(
+        OrderIntent(
+            symbol="BTCUSDT",
+            side="BUY",
+            type="MARKET",
+            quantity=10,
+        ),
+        now=0,
+        reference_price=101.0,
+    )
+    assert gateway.cancel(ticket.client_order_id, now=0) is True
+
+    gateway.on_event(_bbo(seq=1))
+    assert gateway.get(ticket.client_order_id).status is OrderStatus.CANCELED
+
+    gateway.on_event(_bbo(seq=20_000_000))
+
+    assert gateway.get(ticket.client_order_id).status is OrderStatus.CANCELED
+    assert gateway.fills(ticket.client_order_id) == []
+
+
+def test_duplicate_client_order_id_does_not_replace_canonical_order():
+    gateway = EventOrderGateway(
+        "BTCUSDT",
+        InstrumentPrecision.from_values(1.0, 1.0),
+        ObservedFuturesAccount(1_000.0),
+        L1EngineConfig(rules=ExchangeRules(1.0, 1.0, 0.0)),
+    )
+    gateway.advance_time(0)
+    first = gateway.place(
+        OrderIntent(
+            symbol="BTCUSDT",
+            side="BUY",
+            type="MARKET",
+            quantity=10,
+            client_order_id="same-id",
+        ),
+        now=0,
+        reference_price=101.0,
+    )
+    duplicate = gateway.place(
+        OrderIntent(
+            symbol="BTCUSDT",
+            side="SELL",
+            type="MARKET",
+            quantity=10,
+            client_order_id="same-id",
+        ),
+        now=0,
+        reference_price=100.0,
+    )
+
+    assert first.accepted is True
+    assert duplicate.accepted is False
+    assert duplicate.reject_reason == "duplicate-client-order-id"
+    assert duplicate.engine_order_id != first.engine_order_id
+    assert gateway.get("same-id").engine_order_id == first.engine_order_id
+
+    gateway.on_event(_bbo(seq=1, ask_qty=20))
+
+    canonical = gateway.get("same-id")
+    assert canonical.engine_order_id == first.engine_order_id
+    assert canonical.status is OrderStatus.FILLED
+    assert canonical.side == "BUY"
+    assert len(gateway.fills("same-id")) == 1
+
+
+def test_l1_gateway_canonicalizes_orig_qty_to_executable_lots():
+    gateway = EventOrderGateway(
+        "BTCUSDT",
+        InstrumentPrecision.from_values(1.0, 1.0),
+        ObservedFuturesAccount(1_000.0),
+        L1EngineConfig(rules=ExchangeRules(1.0, 1.0, 0.0)),
+    )
+    gateway.advance_time(0)
+    ticket = gateway.place(
+        OrderIntent(
+            symbol="BTCUSDT",
+            side="BUY",
+            type="MARKET",
+            quantity=1.9,
+        ),
+        now=0,
+        reference_price=101.0,
+    )
+
+    gateway.on_event(_bbo(seq=1, ask_qty=2))
+
+    view = gateway.get(ticket.client_order_id)
+    assert view.orig_qty == 1.0
+    assert view.executed_qty == 1.0
+    assert view.status is OrderStatus.FILLED
+
+
+def test_l1_reducing_small_position_bypasses_min_notional():
+    account = ObservedFuturesAccount(1_000.0)
+    account.apply_fill(
+        symbol="BTCUSDT",
+        side="BUY",
+        position_side="BOTH",
+        price=100.0,
+        quantity=0.5,
+        fee=0.0,
+        is_maker=False,
+        execution_slippage=0.0,
+        time=0,
+        sequence=0,
+        reason="seed",
+    )
+    gateway = EventOrderGateway(
+        "BTCUSDT",
+        InstrumentPrecision.from_values(1.0, 0.1),
+        account,
+        L1EngineConfig(rules=ExchangeRules(1.0, 0.1, 100.0)),
+    )
+    gateway.advance_time(0)
+
+    opening = gateway.place(
+        OrderIntent(
+            symbol="BTCUSDT",
+            side="BUY",
+            type="MARKET",
+            quantity=0.5,
+        ),
+        now=0,
+        reference_price=100.0,
+    )
+    closing = gateway.place(
+        OrderIntent(
+            symbol="BTCUSDT",
+            side="SELL",
+            type="MARKET",
+            quantity=0.5,
+            reduce_only=True,
+        ),
+        now=0,
+        reference_price=100.0,
+    )
+
+    assert opening.accepted is False
+    assert opening.reject_reason == "below-min-notional"
+    assert closing.accepted is True
 
 
 def test_l1_runtime_runs_tick_strategy_and_fills_on_next_event():
@@ -393,6 +737,61 @@ def test_l1_runtime_rejects_competing_reduce_only_quantity():
     assert strategy.second.accepted is False
     assert rejected[0]["reason"] == "close-quantity-exceeds-position"
     assert result.positions[0]["quantity"] == 1.0
+
+
+def test_l1_close_position_is_clamped_against_fill_time_position():
+    class Strategy:
+        params = {}
+
+        def on_market_event(self, ctx, event):
+            del event
+            step = getattr(self, "step", 0)
+            if step == 0:
+                ctx.orders.place(OrderIntent(
+                    symbol="BTCUSDT",
+                    side="BUY",
+                    type="MARKET",
+                    quantity=5,
+                ))
+            elif step == 1:
+                self.plain = ctx.orders.place(OrderIntent(
+                    symbol="BTCUSDT",
+                    side="SELL",
+                    type="MARKET",
+                    quantity=4,
+                ))
+                self.close = ctx.orders.place(OrderIntent(
+                    symbol="BTCUSDT",
+                    side="SELL",
+                    type="MARKET",
+                    quantity=5,
+                    close_position=True,
+                ))
+            elif step == 2:
+                self.close_view = ctx.orders.get(self.close.client_order_id)
+            self.step = step + 1
+
+    strategy = Strategy()
+    result = run_l1_backtest(
+        [_bbo(seq=1), _bbo(seq=2), _bbo(seq=3)],
+        strategy,
+        L1EngineConfig(
+            rules=ExchangeRules(1.0, 1.0, 0.0),
+            cost=CostModel(0.0, 0.0, "percent", 0.0),
+        ),
+        symbol="BTCUSDT",
+    )
+
+    close_fills = [
+        fill
+        for fill in result.fills
+        if fill["engineOrderId"] == strategy.close.engine_order_id
+    ]
+    assert close_fills[0]["quantity"] == 1.0
+    assert strategy.close_view.orig_qty == 5.0
+    assert strategy.close_view.executed_qty == 1.0
+    assert strategy.close_view.status is OrderStatus.EXPIRED
+    assert result.positions == []
 
 
 def test_l1_runtime_rejects_quantity_below_lot_step_as_order_event():

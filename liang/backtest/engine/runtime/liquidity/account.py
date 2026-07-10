@@ -58,10 +58,12 @@ class ObservedFuturesAccount:
         )
 
     def exposure(self, mark_price: float) -> float:
+        notional = sum(abs(position.quantity) * mark_price for position in self.positions.values())
+        if notional <= 0:
+            return 0.0
         equity = self.equity(mark_price)
         if equity <= 0:
-            return 0.0
-        notional = sum(abs(position.quantity) * mark_price for position in self.positions.values())
+            return float("inf")
         return notional / equity
 
     def apply_fill(

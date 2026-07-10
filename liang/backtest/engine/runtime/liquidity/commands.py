@@ -40,12 +40,22 @@ def apply_commands(
         if order is None:
             continue
         if command.command_type is EffectiveCommandType.ACTIVATE:
-            if order.remaining_lots > 0:
+            if order.activation_applied:
+                continue
+            order.activation_applied = True
+            if order.terminal_status is None and order.remaining_lots > 0:
                 order.accepted_at_ns = command.effective_at_ns
                 order.active = True
+                order.book_entry_event_id = event_id
                 transitions.append(OrderTransition(order.order_id, "ACCEPTED", "activate", event_id))
-        elif command.command_type is EffectiveCommandType.CANCEL and order.active:
+        elif (
+            command.command_type is EffectiveCommandType.CANCEL
+            and order.terminal_status is None
+            and order.remaining_lots > 0
+        ):
             order.active = False
+            order.resting = False
+            order.terminal_status = "CANCELED"
             transitions.append(OrderTransition(order.order_id, "CANCELED", "cancel-effective", event_id))
     return transitions
 

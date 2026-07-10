@@ -41,7 +41,44 @@ class BarTouchLiquidityMatcher:
         for order in state.active_orders(event.symbol):
             match = self._candidate(order, event)
             if match is None:
-                if order.order_type in {"LIMIT", "STOP", "TAKE_PROFIT"}:
+                conditional_ready = order.order_type not in {
+                    "STOP",
+                    "STOP_MARKET",
+                    "TAKE_PROFIT",
+                    "TAKE_PROFIT_MARKET",
+                } or order.triggered
+                marketable = (
+                    order.price_ticks is not None
+                    and (
+                        order.price_ticks >= event.open_ticks
+                        if order.side == "BUY"
+                        else order.price_ticks <= event.open_ticks
+                    )
+                )
+                if conditional_ready and order.post_only and not order.resting and marketable:
+                    _terminate(order, "REJECTED")
+                    result.transitions.append(
+                        OrderTransition(
+                            order.order_id,
+                            "REJECTED",
+                            "post-only-would-take",
+                            event.event_id,
+                        )
+                    )
+                elif (
+                    conditional_ready
+                    and order.time_in_force.upper() in {"IOC", "FOK"}
+                ):
+                    _terminate(order, "EXPIRED")
+                    result.transitions.append(
+                        OrderTransition(
+                            order.order_id,
+                            "EXPIRED",
+                            "immediate-order-unfilled",
+                            event.event_id,
+                        )
+                    )
+                elif order.order_type in {"LIMIT", "STOP", "TAKE_PROFIT"}:
                     order.resting = True
                     result.transitions.append(OrderTransition(order.order_id, "WORKING", "rest", event.event_id))
                 continue
@@ -51,15 +88,28 @@ class BarTouchLiquidityMatcher:
             bypass = self.market_fill_policy == "unlimited_fast" and order.order_type in {
                 "MARKET", "STOP_MARKET", "TAKE_PROFIT_MARKET",
             }
-            available = order.remaining_lots if bypass else capacity
-            if order.time_in_force.upper() == "FOK" and available < order.remaining_lots:
-                order.active = False
+            available = order.executable_remaining_lots if bypass else capacity
+            if order.time_in_force.upper() == "FOK" and (
+                order.executable_remaining_lots < order.remaining_lots
+                or available < order.remaining_lots
+            ):
+                _terminate(order, "EXPIRED")
                 result.transitions.append(OrderTransition(order.order_id, "EXPIRED", "FOK-unfilled", event.event_id))
                 continue
-            quantity = min(order.remaining_lots, available)
+            quantity = min(order.executable_remaining_lots, available)
             if quantity <= 0:
-                if order.order_type in {"MARKET", "STOP_MARKET", "TAKE_PROFIT_MARKET"} or order.time_in_force.upper() in {"IOC", "FOK"}:
-                    order.active = False
+                if order.executable_remaining_lots == 0:
+                    _terminate(order, "EXPIRED")
+                    result.transitions.append(
+                        OrderTransition(
+                            order.order_id,
+                            "EXPIRED",
+                            "reduction-limit-exhausted",
+                            event.event_id,
+                        )
+                    )
+                elif order.order_type in {"MARKET", "STOP_MARKET", "TAKE_PROFIT_MARKET"} or order.time_in_force.upper() in {"IOC", "FOK"}:
+                    _terminate(order, "EXPIRED")
                     result.transitions.append(OrderTransition(order.order_id, "EXPIRED", "liquidity-exhausted", event.event_id))
                 else:
                     order.resting = True
@@ -84,10 +134,20 @@ class BarTouchLiquidityMatcher:
                 )
             )
             if order.remaining_lots == 0:
-                order.active = False
+                _terminate(order, "FILLED")
                 result.transitions.append(OrderTransition(order.order_id, "FILLED", "fill", event.event_id))
+            elif order.executable_remaining_lots == 0:
+                _terminate(order, "EXPIRED")
+                result.transitions.append(
+                    OrderTransition(
+                        order.order_id,
+                        "EXPIRED",
+                        "reduction-limit-exhausted",
+                        event.event_id,
+                    )
+                )
             elif order.order_type in {"MARKET", "STOP_MARKET", "TAKE_PROFIT_MARKET"} or order.time_in_force.upper() == "IOC":
-                order.active = False
+                _terminate(order, "EXPIRED")
                 result.transitions.append(OrderTransition(order.order_id, "EXPIRED", "remainder-expired", event.event_id))
             else:
                 order.resting = True
@@ -125,7 +185,16 @@ class BarTouchLiquidityMatcher:
             return None
         if order.post_only and not order.resting and marketable:
             return None
-        return order.price_ticks, not (marketable and not order.resting), frozenset(flags)
+        is_maker = not (marketable and not order.resting)
+        execution = order.price_ticks if is_maker else event.open_ticks
+        return execution, is_maker, frozenset(flags)
+
+
+def _terminate(order: LiquidityOrder, status: str) -> None:
+    order.active = False
+    order.resting = False
+    order.terminal_status = status
+    order.queue_ahead_lots = None
 
 
 def _bar_triggered(order: LiquidityOrder, event: BarLiquidityPulse) -> bool:
