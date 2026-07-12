@@ -10,6 +10,8 @@ of the spot / declarative-futures engines is guarded by their own test modules.
 from __future__ import annotations
 
 from copy import deepcopy
+import json
+from dataclasses import replace
 
 import pytest
 
@@ -363,6 +365,237 @@ def test_runtime_forwards_mark_bars_to_trailing_orders_end_to_end():
         and event["eventType"] == "FILLED"
         for event in runtime.order_events
     )
+
+
+class _CheckpointParityStrategy:
+    params = {}
+
+    def prepare(self, bars):
+        self.bar_count = len(bars)
+
+    def initialize(self, ctx):
+        ctx.state.setdefault("decisions", 0)
+        ctx.state.setdefault("scheduled", 0)
+        ctx.state.setdefault("fillCallbacks", 0)
+        ctx.scheduler.run_daily(
+            lambda callback_ctx: callback_ctx.state.__setitem__(
+                "scheduled",
+                callback_ctx.state["scheduled"] + 1,
+            ),
+            time="every_bar",
+        )
+        ctx.on(
+            "fill",
+            lambda callback_ctx, _fill: callback_ctx.state.__setitem__(
+                "fillCallbacks",
+                callback_ctx.state["fillCallbacks"] + 1,
+            ),
+        )
+
+    def on_bar(self, ctx):
+        ctx.state["decisions"] += 1
+        if ctx.index == 0:
+            ctx.orders.place(OrderIntent(
+                symbol=ctx.symbol,
+                side="BUY",
+                type="LIMIT",
+                price=101.0,
+                quantity=5.0,
+                tags=["checkpoint-open"],
+            ))
+        elif ctx.index == 4 and ctx.state["fillCallbacks"] == 3:
+            ctx.orders.place(OrderIntent(
+                symbol=ctx.symbol,
+                side="SELL",
+                type="MARKET",
+                quantity=5.0,
+                close_position=True,
+                tags=["checkpoint-close"],
+            ))
+
+
+def _checkpoint_config():
+    return FuturesEngineConfig(
+        initial_capital=100_000.0,
+        rules=ExchangeRules(0.01, 0.01, 0.0),
+        cost=CostModel(0.0, 0.0, "percent", 0.0),
+        leverage=1.0,
+        max_position_fraction=1.0,
+        max_total_exposure=1.0,
+        max_participation=0.2,
+    )
+
+
+def test_runtime_checkpoint_resumes_byte_identically_from_every_bar_boundary():
+    bars = _bars([100.0] * 10, spread=1.0, volume=10.0)
+    uninterrupted = run_runtime_backtest(
+        bars,
+        _CheckpointParityStrategy(),
+        _checkpoint_config(),
+        symbol="BTCUSDT",
+    )
+
+    for cursor in range(len(bars) - 1):
+        partial = run_runtime_backtest(
+            bars,
+            _CheckpointParityStrategy(),
+            _checkpoint_config(),
+            symbol="BTCUSDT",
+            checkpoint_at=cursor,
+        )
+        checkpoint = json.loads(json.dumps(
+            partial.checkpoint,
+            allow_nan=False,
+            sort_keys=True,
+        ))
+        resumed = run_runtime_backtest(
+            bars,
+            _CheckpointParityStrategy(),
+            _checkpoint_config(),
+            symbol="BTCUSDT",
+            resume_from=checkpoint,
+        )
+
+        assert resumed == uninterrupted, f"checkpoint cursor {cursor} diverged"
+
+
+class _MultiCheckpointParityStrategy:
+    params = {}
+
+    def prepare(self, bars):
+        pass
+
+    def initialize(self, ctx):
+        ctx.state.setdefault("callbacks", 0)
+        ctx.on(
+            "fill",
+            lambda callback_ctx, _fill: callback_ctx.state.__setitem__(
+                "callbacks",
+                callback_ctx.state["callbacks"] + 1,
+            ),
+        )
+
+    def on_bar(self, ctx):
+        if ctx.index == 1:
+            for symbol in ("BTCUSDT", "ETHUSDT"):
+                ctx.orders.place(OrderIntent(
+                    symbol=symbol,
+                    side="BUY",
+                    quantity=2.0,
+                    tags=["multi-checkpoint-open"],
+                ))
+        elif ctx.index == 5 and ctx.state["callbacks"] == 2:
+            for position in ctx.positions.list():
+                ctx.orders.place(OrderIntent(
+                    symbol=position.symbol,
+                    side="SELL",
+                    quantity=abs(position.qty),
+                    close_position=True,
+                    tags=["multi-checkpoint-close"],
+                ))
+
+
+def test_multi_runtime_checkpoint_resumes_sparse_timeline_byte_identically():
+    start = 1_700_000_000
+    btc = _bars([100.0] * 8, start=start, volume=100.0)
+    eth = _bars([10.0] * 7, start=start + 3600, volume=100.0)
+    del eth[2]
+    bars = {"BTCUSDT": btc, "ETHUSDT": eth}
+    config = _checkpoint_config()
+
+    uninterrupted = run_runtime_backtest(
+        bars,
+        _MultiCheckpointParityStrategy(),
+        config,
+        symbol="BTCUSDT",
+    )
+    for cursor in range(7):
+        partial = run_runtime_backtest(
+            bars,
+            _MultiCheckpointParityStrategy(),
+            _checkpoint_config(),
+            symbol="BTCUSDT",
+            checkpoint_at=cursor,
+        )
+        checkpoint = json.loads(json.dumps(partial.checkpoint, allow_nan=False))
+        resumed = run_runtime_backtest(
+            bars,
+            _MultiCheckpointParityStrategy(),
+            _checkpoint_config(),
+            symbol="BTCUSDT",
+            resume_from=checkpoint,
+        )
+
+        assert resumed == uninterrupted, f"multi checkpoint cursor {cursor} diverged"
+
+
+def test_runtime_checkpoint_is_strict_json_and_rejects_mismatched_inputs():
+    bars = _bars([100.0] * 6, spread=1.0, volume=10.0)
+    partial = run_runtime_backtest(
+        bars,
+        _CheckpointParityStrategy(),
+        _checkpoint_config(),
+        symbol="BTCUSDT",
+        checkpoint_at=2,
+    )
+    checkpoint = json.loads(json.dumps(partial.checkpoint, allow_nan=False))
+
+    changed_bars = [dict(bar) for bar in bars]
+    changed_bars[0]["close"] = 99.0
+    with pytest.raises(ValueError, match="dataFingerprint"):
+        run_runtime_backtest(
+            changed_bars,
+            _CheckpointParityStrategy(),
+            _checkpoint_config(),
+            symbol="BTCUSDT",
+            resume_from=checkpoint,
+        )
+
+    changed_config = replace(_checkpoint_config(), leverage=2.0)
+    with pytest.raises(ValueError, match="configFingerprint"):
+        run_runtime_backtest(
+            bars,
+            _CheckpointParityStrategy(),
+            changed_config,
+            symbol="BTCUSDT",
+            resume_from=checkpoint,
+        )
+
+
+def test_runtime_checkpoint_rejects_changed_scheduler_registration():
+    class ChangedScheduleStrategy(_CheckpointParityStrategy):
+        def initialize(self, ctx):
+            ctx.scheduler.run_daily(lambda _ctx: None, time="12:00")
+
+    bars = _bars([100.0] * 6, spread=1.0, volume=10.0)
+    partial = run_runtime_backtest(
+        bars,
+        _CheckpointParityStrategy(),
+        _checkpoint_config(),
+        symbol="BTCUSDT",
+        checkpoint_at=2,
+    )
+
+    with pytest.raises(ValueError, match="scheduler checkpoint registrations"):
+        run_runtime_backtest(
+            bars,
+            ChangedScheduleStrategy(),
+            _checkpoint_config(),
+            symbol="BTCUSDT",
+            resume_from=partial.checkpoint,
+        )
+
+
+@pytest.mark.parametrize("checkpoint_at", [True, 1.5, -1, 6])
+def test_runtime_checkpoint_rejects_invalid_cursor(checkpoint_at):
+    with pytest.raises(ValueError, match="checkpoint_at"):
+        run_runtime_backtest(
+            _bars([100.0] * 6),
+            _CheckpointParityStrategy(),
+            _checkpoint_config(),
+            symbol="BTCUSDT",
+            checkpoint_at=checkpoint_at,
+        )
 
 
 def test_native_ctx_universe_controls_the_active_risk_subset():

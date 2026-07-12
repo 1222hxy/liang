@@ -417,6 +417,14 @@ class OrderIdGenerator:
         self._counter += 1
         return f"{self._prefix}-{self._counter:06d}"
 
+    def snapshot(self) -> int:
+        return self._counter
+
+    def restore(self, counter: int) -> None:
+        if isinstance(counter, bool) or not isinstance(counter, int) or counter < 0:
+            raise ValueError("order id checkpoint counter must be non-negative")
+        self._counter = counter
+
 
 # Back-compat alias: the generator used to be client-specific.
 ClientOrderIdGenerator = OrderIdGenerator

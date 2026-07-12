@@ -303,3 +303,17 @@ markers/trades` 等旧键，**并新增**：`exposureSeries`、`indicatorSeries`
 - 显式 active 集合存为 `ctx.state["active_universe"]`，可从 JSON state 恢复；每次实际变化
   向报告 `events[]` 追加 `{eventType:"UNIVERSE", candidateSymbols,
   previousActiveSymbols, activeSymbols}`。从不调用时不新增 state 字段或事件，守住旧路径 parity。
+
+### 10.8 Checkpoint 与调度缺口【现状 · 约束】
+
+- `ctx.state.snapshot()/restore()` 只接受严格 JSON-native 值，拒绝非有限浮点、tuple、
+  自定义对象、非字符串对象键与循环引用；脚本 `g` 与 `ctx.state` 是同一份持久状态。
+- 标准 bar runtime 支持 `checkpoint_at=<绝对 bar/clock index>`，在该 bar 完整处理后保存
+  账户、订单簿与 ID、回调消费游标、scheduler 游标、事件、报告序列前缀、mark/funding
+  游标及脚本 custom series/log。非末 bar checkpoint 不做强平或挂单过期。
+- `resume_from` 从下一根继续，并校验 engine/version、单/多标的模式、主标的、数据与配置
+  fingerprint、scheduler 注册规格。callback 由同一策略代码重新初始化注册，不序列化；
+  任意策略实例 `self.*` 不自动持久化，需续跑的用户状态必须放 `ctx.state` / `g`。
+- `run_daily/run_weekly/run_monthly` 不传 `misfire` 时保留旧版逐次 catch-up；显式
+  `skip` 丢弃数据缺口内触发，`fire_once` 合并补偿一次，并向报告 `events[]` 写入
+  `MISFIRE`（policy/action/missedCount/firstScheduledTime/lastScheduledTime）。

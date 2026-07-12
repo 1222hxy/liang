@@ -345,7 +345,9 @@ class FacadeRuntime:
         self.log = _Log()
         self._ctx: Any = None
         self._context = _Context(self)
-        self._pending_schedules: list[tuple[str, Callable[[Any], None], int, str]] = []
+        self._pending_schedules: list[
+            tuple[str, Callable[[Any], None], int, str, str | None]
+        ] = []
         self._custom_series: dict[str, dict[int, float]] = {}
 
     # --- runner glue -----------------------------------------------------
@@ -373,8 +375,8 @@ class FacadeRuntime:
         if self._pending_schedules:
             pending = self._pending_schedules
             self._pending_schedules = []
-            for kind, func, day, when in pending:
-                self._register_schedule(kind, func, day, when)
+            for kind, func, day, when, misfire in pending:
+                self._register_schedule(kind, func, day, when, misfire)
         if self._pending_active_universe is not None:
             pending_active = self._pending_active_universe
             self._pending_active_universe = None
@@ -412,6 +414,36 @@ class FacadeRuntime:
             for name, points in sorted(self._custom_series.items())
             if points
         }
+
+    def reset_for_resume(self) -> None:
+        """Drop process-local bindings before a checkpoint reinitialization."""
+        self._ctx = None
+        self._pending_schedules = []
+        self._pending_active_universe = None
+        self._custom_series = {}
+        _raw_get(self.log, "_records").clear()
+
+    def checkpoint_state(self) -> dict[str, Any]:
+        return {
+            "customSeries": self.custom_series,
+            "logs": [list(item) for item in self.log.records],
+        }
+
+    def restore_checkpoint_state(self, snapshot: Mapping[str, Any]) -> None:
+        custom = snapshot.get("customSeries") or {}
+        if not isinstance(custom, Mapping):
+            raise ValueError("script checkpoint customSeries must be an object")
+        self._custom_series = {
+            str(name): {
+                int(point["time"]): float(point["value"])
+                for point in points
+            }
+            for name, points in custom.items()
+        }
+        logs = snapshot.get("logs") or []
+        records = _raw_get(self.log, "_records")
+        records.clear()
+        records.extend((str(item[0]), str(item[1])) for item in logs)
 
     # --- helpers ---------------------------------------------------------
     def _data_for(self, security: str) -> Any:
@@ -622,17 +654,55 @@ class FacadeRuntime:
         # separate benchmark to track.
         return None
 
-    def run_daily(self, func: Callable[[Any], None], time: str = "every_bar") -> None:
+    def run_daily(
+        self,
+        func: Callable[[Any], None],
+        time: str = "every_bar",
+        *,
+        misfire: str | None = None,
+    ) -> None:
         when = _normalize_schedule_time(time, allow_every_bar=True, api="run_daily")
-        self._schedule("daily", func, 1, when)
+        self._schedule(
+            "daily",
+            func,
+            1,
+            when,
+            _normalize_schedule_misfire(misfire),
+        )
 
-    def run_weekly(self, func: Callable[[Any], None], weekday: int = 1, time: str = "00:00") -> None:
+    def run_weekly(
+        self,
+        func: Callable[[Any], None],
+        weekday: int = 1,
+        time: str = "00:00",
+        *,
+        misfire: str | None = None,
+    ) -> None:
         when = _normalize_schedule_time(time, allow_every_bar=False, api="run_weekly")
-        self._schedule("weekly", func, weekday, when)
+        self._schedule(
+            "weekly",
+            func,
+            weekday,
+            when,
+            _normalize_schedule_misfire(misfire),
+        )
 
-    def run_monthly(self, func: Callable[[Any], None], monthday: int = 1, time: str = "00:00") -> None:
+    def run_monthly(
+        self,
+        func: Callable[[Any], None],
+        monthday: int = 1,
+        time: str = "00:00",
+        *,
+        misfire: str | None = None,
+    ) -> None:
         when = _normalize_schedule_time(time, allow_every_bar=False, api="run_monthly")
-        self._schedule("monthly", func, monthday, when)
+        self._schedule(
+            "monthly",
+            func,
+            monthday,
+            when,
+            _normalize_schedule_misfire(misfire),
+        )
 
     def _schedule(
         self,
@@ -640,13 +710,14 @@ class FacadeRuntime:
         func: Callable[[Any], None],
         day: int,
         when: str,
+        misfire: str | None,
     ) -> None:
         if not callable(func):
             raise TypeError(f"run_{kind} expects a callable")
         if self._ctx is None:
-            self._pending_schedules.append((kind, func, day, when))
+            self._pending_schedules.append((kind, func, day, when, misfire))
             return
-        self._register_schedule(kind, func, day, when)
+        self._register_schedule(kind, func, day, when, misfire)
 
     def _register_schedule(
         self,
@@ -654,16 +725,27 @@ class FacadeRuntime:
         func: Callable[[Any], None],
         day: int,
         when: str,
+        misfire: str | None,
     ) -> None:
         def callback(_ctx: Any) -> None:
             func(self.context)
 
         if kind == "daily":
-            self.ctx.scheduler.run_daily(callback, time=when)
+            self.ctx.scheduler.run_daily(callback, time=when, misfire=misfire)
         elif kind == "weekly":
-            self.ctx.scheduler.run_weekly(callback, weekday=day, time=when)
+            self.ctx.scheduler.run_weekly(
+                callback,
+                weekday=day,
+                time=when,
+                misfire=misfire,
+            )
         else:
-            self.ctx.scheduler.run_monthly(callback, monthday=day, time=when)
+            self.ctx.scheduler.run_monthly(
+                callback,
+                monthday=day,
+                time=when,
+                misfire=misfire,
+            )
 
 
 def _as_symbol_list(security: str | Sequence[str]) -> list[str]:
@@ -695,6 +777,15 @@ def _normalize_schedule_time(
         parse_utc_time(normalized)
     except ValueError as exc:
         raise ValueError(f"invalid {api} time {value!r}; expected UTC 'HH:MM'") from exc
+    return normalized
+
+
+def _normalize_schedule_misfire(value: Any) -> str | None:
+    if value is None:
+        return None
+    normalized = str(value).strip().lower()
+    if normalized not in {"skip", "fire_once"}:
+        raise ValueError("misfire must be 'skip' or 'fire_once'")
     return normalized
 
 

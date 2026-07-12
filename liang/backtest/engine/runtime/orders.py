@@ -16,6 +16,7 @@ order lifecycle transitions for the script-style ``order_target_*`` façade.
 from __future__ import annotations
 
 from collections.abc import Collection, Mapping
+from dataclasses import asdict
 from typing import Any
 
 from ..broker import Broker, Side
@@ -272,6 +273,111 @@ class BacktestOrderGateway(OrderGatewayLike):
                 + ", ".join(unknown)
             )
         self._active_symbols = active
+
+    def snapshot_state(self) -> dict[str, Any]:
+        """Return the complete deterministic order-book and audit state."""
+        return {
+            "version": 1,
+            "barIndex": self._bar_index,
+            "markPrices": dict(sorted(self._mark_prices.items())),
+            "activeSymbols": (
+                None
+                if self._active_symbols is None
+                else sorted(self._active_symbols)
+            ),
+            "orderSequence": self._order_sequence,
+            "idCounters": {
+                "engine": self._eids.snapshot(),
+                "client": self._cids.snapshot(),
+                "fill": self._fids.snapshot(),
+            },
+            "orders": [
+                {
+                    "view": _snapshot_order_view_state(live.view),
+                    "intent": asdict(live.intent),
+                    "earliestMatchIndex": live.earliest_match_index,
+                    "acceptedAt": live.accepted_at,
+                    "sequenceId": live.sequence_id,
+                }
+                for live in self._orders.values()
+            ],
+            "events": [_snapshot_order_event_state(event) for event in self.events],
+            "orderRecords": [dict(item) for item in self.order_records],
+            "fills": [asdict(fill) for fill in self.fill_records],
+            "markers": [dict(item) for item in self.markers],
+        }
+
+    def restore_state(self, snapshot: Mapping[str, Any]) -> None:
+        """Restore state into a gateway configured with the same runtime rules."""
+        state = dict(snapshot)
+        if state.get("version") != 1:
+            raise ValueError("unsupported order gateway checkpoint version")
+        counters = state.get("idCounters")
+        rows = state.get("orders")
+        if not isinstance(counters, Mapping) or not isinstance(rows, list):
+            raise ValueError("invalid order gateway checkpoint")
+
+        self._orders.clear()
+        self._active_orders.clear()
+        self._active_orders_by_symbol.clear()
+        self._cid_index.clear()
+        for row in rows:
+            if not isinstance(row, Mapping):
+                raise ValueError("invalid checkpoint order row")
+            view = _restore_order_view_state(row["view"])
+            live = _LiveOrder(view, OrderIntent(**dict(row["intent"])))
+            live.earliest_match_index = int(row.get("earliestMatchIndex", 0))
+            live.accepted_at = int(row.get("acceptedAt", 0))
+            live.sequence_id = int(row.get("sequenceId", 0))
+            self._orders[view.engine_order_id] = live
+            self._cid_index[view.client_order_id] = view.engine_order_id
+            if view.status.is_active:
+                self._active_orders[view.engine_order_id] = live
+                self._active_orders_by_symbol.setdefault(view.symbol, {})[
+                    view.engine_order_id
+                ] = live
+
+        self.events.clear()
+        self.events.extend(
+            _restore_order_event_state(row)
+            for row in state.get("events") or []
+        )
+        self.order_records.clear()
+        self.order_records.extend(
+            dict(item) for item in state.get("orderRecords") or []
+        )
+        self.fill_records.clear()
+        self.fill_records.extend(
+            FillView(**dict(item)) for item in state.get("fills") or []
+        )
+        self.markers.clear()
+        self.markers.extend(dict(item) for item in state.get("markers") or [])
+        self._fills_by_client_id.clear()
+        for fill in self.fill_records:
+            self._fills_by_client_id.setdefault(fill.client_order_id, []).append(fill)
+
+        self._bar_index = int(state.get("barIndex", 0))
+        self._mark_prices = {
+            str(symbol).upper(): float(price)
+            for symbol, price in dict(state.get("markPrices") or {}).items()
+        }
+        active = state.get("activeSymbols")
+        self._active_symbols = (
+            None
+            if active is None
+            else frozenset(str(symbol).upper() for symbol in active)
+        )
+        if (
+            self._active_symbols is not None
+            and not self._active_symbols <= self._allowed_symbols
+        ):
+            raise ValueError("checkpoint active symbols exceed runtime universe")
+        self._order_sequence = int(state.get("orderSequence", 0))
+        self._eids.restore(int(counters.get("engine", 0)))
+        self._cids.restore(int(counters.get("client", 0)))
+        self._fids.restore(int(counters.get("fill", 0)))
+        self._executions.clear()
+        self._execution = self._execution_for(self._symbol)
 
     def _ticket(self, live: _LiveOrder) -> OrderTicket:
         v = live.view
@@ -700,6 +806,47 @@ def _expires_without_capacity(live: _LiveOrder) -> bool:
         "TAKE_PROFIT_MARKET",
         "TRAILING_STOP_MARKET",
     }
+
+
+def _snapshot_order_view_state(view: OrderView) -> dict[str, Any]:
+    state = asdict(view)
+    state["status"] = view.status.value
+    return state
+
+
+def _restore_order_view_state(snapshot: Any) -> OrderView:
+    state = dict(snapshot)
+    state["status"] = OrderStatus(str(state["status"]))
+    return OrderView(**state)
+
+
+def _snapshot_order_event_state(event: OrderEvent) -> dict[str, Any]:
+    return {
+        "time": event.time,
+        "client_order_id": event.client_order_id,
+        "event_type": event.event_type,
+        "status": event.status.value,
+        "symbol": event.symbol,
+        "side": event.side,
+        "order_type": event.order_type,
+        "price": event.price,
+        "quantity": event.quantity,
+        "reason": event.reason,
+        "engine_order_id": event.engine_order_id,
+        "order_view": (
+            None
+            if event.order_view is None
+            else _snapshot_order_view_state(event.order_view)
+        ),
+    }
+
+
+def _restore_order_event_state(snapshot: Any) -> OrderEvent:
+    state = dict(snapshot)
+    state["status"] = OrderStatus(str(state["status"]))
+    if state.get("order_view") is not None:
+        state["order_view"] = _restore_order_view_state(state["order_view"])
+    return OrderEvent(**state)
 
 
 def _ordered_match_candidates(

@@ -10,7 +10,8 @@ preloaded candidate pool without changing which market data remains readable.
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator, MutableMapping
+import math
+from collections.abc import Iterator, Mapping, MutableMapping
 from dataclasses import dataclass, field, fields
 from typing import Any, Callable, Sequence
 
@@ -21,7 +22,7 @@ from .universe import RuntimeUniverse
 
 
 class StrategyState(MutableMapping[str, Any]):
-    """JSON-safe per-strategy state, currently held in memory for one run."""
+    """JSON-native per-strategy state with explicit snapshot/restore support."""
 
     def __init__(self, initial: dict[str, Any] | None = None) -> None:
         self._values: dict[str, Any] = {}
@@ -35,7 +36,7 @@ class StrategyState(MutableMapping[str, Any]):
         if not isinstance(key, str):
             raise TypeError("ctx.state keys must be strings for JSON persistence")
         try:
-            json.dumps(value)
+            _validate_json_native(value, path=f"ctx.state[{key!r}]")
         except (TypeError, ValueError) as exc:
             raise TypeError(
                 f"ctx.state[{key!r}] must be JSON serializable: {exc}"
@@ -50,6 +51,91 @@ class StrategyState(MutableMapping[str, Any]):
 
     def __len__(self) -> int:
         return len(self._values)
+
+    def snapshot(self) -> dict[str, Any]:
+        """Return a detached, strict-JSON snapshot of the current state."""
+        try:
+            _validate_json_native(self._values, path="ctx.state")
+            encoded = json.dumps(
+                self._values,
+                allow_nan=False,
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+        except (TypeError, ValueError) as exc:
+            raise TypeError(
+                f"ctx.state snapshot must be JSON serializable: {exc}"
+            ) from exc
+        return json.loads(encoded)
+
+    def restore(self, snapshot: Mapping[str, Any]) -> None:
+        """Replace state in-place from a strict-JSON mapping snapshot."""
+        if not isinstance(snapshot, Mapping):
+            raise TypeError("ctx.state restore expects a JSON object")
+        candidate = dict(snapshot)
+        try:
+            _validate_json_native(candidate, path="ctx.state")
+            encoded = json.dumps(
+                candidate,
+                allow_nan=False,
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+        except (TypeError, ValueError) as exc:
+            raise TypeError(
+                f"ctx.state restore expects JSON-serializable values: {exc}"
+            ) from exc
+        restored = json.loads(encoded)
+        self._values.clear()
+        self._values.update(restored)
+
+
+def _validate_json_native(
+    value: Any,
+    *,
+    path: str,
+    seen: set[int] | None = None,
+) -> None:
+    """Reject values whose JSON round-trip would change their Python shape."""
+    if value is None or isinstance(value, (str, bool, int)):
+        return
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"{path} contains a non-finite number")
+        return
+    if seen is None:
+        seen = set()
+    if isinstance(value, list):
+        identity = id(value)
+        if identity in seen:
+            raise ValueError(f"{path} contains a reference cycle")
+        seen.add(identity)
+        try:
+            for index, item in enumerate(value):
+                _validate_json_native(item, path=f"{path}[{index}]", seen=seen)
+        finally:
+            seen.remove(identity)
+        return
+    if isinstance(value, dict):
+        identity = id(value)
+        if identity in seen:
+            raise ValueError(f"{path} contains a reference cycle")
+        seen.add(identity)
+        try:
+            for key, item in value.items():
+                if not isinstance(key, str):
+                    raise TypeError(f"{path} contains a non-string object key")
+                _validate_json_native(
+                    item,
+                    path=f"{path}[{key!r}]",
+                    seen=seen,
+                )
+        finally:
+            seen.remove(identity)
+        return
+    raise TypeError(f"{path} contains unsupported type {type(value).__name__}")
 
 
 class OrdersFacade:

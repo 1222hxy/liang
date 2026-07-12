@@ -110,6 +110,20 @@ class RuntimeUniverse:
         )
         return active
 
+    def restore_from_state(self) -> tuple[str, ...]:
+        """Reapply checkpoint state without emitting a synthetic change event."""
+        restored = self._state.get(ACTIVE_UNIVERSE_STATE_KEY)
+        if restored is None:
+            active = self._candidates
+            self._restored = False
+        else:
+            active = self._validated_active(restored)
+            self._state[ACTIVE_UNIVERSE_STATE_KEY] = list(active)
+            self._restored = True
+        self._apply_active(active)
+        self._active = active
+        return active
+
     def _validated_active(self, symbols: Any) -> tuple[str, ...]:
         if isinstance(symbols, str):
             raw = [symbols]

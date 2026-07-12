@@ -104,6 +104,26 @@ class MarkPriceSchedule:
             "fallbackRatio": ratio,
         }
 
+    def snapshot(self) -> dict[str, int]:
+        return {
+            "barCount": self._bar_count,
+            "fallbackBarCount": self._fallback_bar_count,
+        }
+
+    def restore(self, snapshot: dict[str, Any]) -> None:
+        bar_count = snapshot.get("barCount")
+        fallback_count = snapshot.get("fallbackBarCount")
+        if (
+            not isinstance(bar_count, int)
+            or not isinstance(fallback_count, int)
+            or bar_count < 0
+            or fallback_count < 0
+            or fallback_count > bar_count
+        ):
+            raise ValueError("invalid mark-price schedule checkpoint")
+        self._bar_count = bar_count
+        self._fallback_bar_count = fallback_count
+
 
 def liquidate_if_needed(
     account: FuturesAccount,

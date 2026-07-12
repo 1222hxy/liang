@@ -15,6 +15,7 @@ Two layers:
 from __future__ import annotations
 
 import datetime as dt
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -223,6 +224,72 @@ def handle_data(context, data):
             for bar in bars[:-1]
         ],
     }
+
+
+def test_script_checkpoint_restores_g_record_and_scheduler_from_fresh_instance():
+    source = """
+def scheduled(context):
+    g.scheduled += 1
+
+def initialize(context):
+    g.bars = 0
+    g.scheduled = 0
+    g.before = 0
+    run_daily(scheduled, time="every_bar")
+
+def before_trading_start(context):
+    g.before += 1
+
+def handle_data(context, data):
+    g.bars += 1
+    log.info("bar", g.bars)
+    record(bars=g.bars, scheduled=g.scheduled)
+    if g.bars == 1:
+        order("BTCUSDT", 5)
+    elif g.bars == 5:
+        order_target("BTCUSDT", 0)
+"""
+    bars = _bars([100.0] * 9, volume=10.0)
+    uninterrupted_strategy = load_script_strategy(
+        source=source,
+        filename="checkpoint.py",
+    )
+    uninterrupted = run_runtime_backtest(
+        bars,
+        uninterrupted_strategy,
+        _cfg(),
+        symbol="BTCUSDT",
+    )
+
+    for cursor in range(len(bars) - 1):
+        partial = run_runtime_backtest(
+            bars,
+            load_script_strategy(source=source, filename="checkpoint.py"),
+            _cfg(),
+            symbol="BTCUSDT",
+            checkpoint_at=cursor,
+        )
+        checkpoint = json.loads(json.dumps(partial.checkpoint, allow_nan=False))
+        resumed_strategy = load_script_strategy(
+            source=source,
+            filename="checkpoint.py",
+        )
+        resumed = run_runtime_backtest(
+            bars,
+            resumed_strategy,
+            _cfg(),
+            symbol="BTCUSDT",
+            resume_from=checkpoint,
+        )
+
+        assert resumed == uninterrupted, f"script checkpoint cursor {cursor} diverged"
+        assert resumed_strategy.runtime.g.bars == len(bars) - 1
+        assert resumed_strategy.runtime.g.scheduled == len(bars) - 1
+        assert resumed_strategy.runtime.g.before == uninterrupted_strategy.runtime.g.before
+        assert (
+            resumed_strategy.runtime.log.records
+            == uninterrupted_strategy.runtime.log.records
+        )
 
 
 def test_record_enforces_series_limit_atomically():
@@ -580,6 +647,57 @@ def handle_data(context, data):
         "2024-01-01T09:30:00+00:00",
         "2024-01-02T09:31:00+00:00",
     ]
+
+
+@pytest.mark.parametrize(
+    ("misfire", "expected_calls", "expected_action"),
+    [
+        (None, 4, None),
+        ("skip", 0, "skipped"),
+        ("fire_once", 1, "fired-once"),
+    ],
+)
+def test_run_daily_misfire_policy_is_reported_by_runner(
+    misfire,
+    expected_calls,
+    expected_action,
+):
+    argument = "" if misfire is None else f", misfire={misfire!r}"
+    source = f"""
+def scheduled(context):
+    g.calls += 1
+
+def initialize(context):
+    g.calls = 0
+    run_daily(scheduled, time="09:30"{argument})
+
+def handle_data(context, data):
+    pass
+"""
+    timestamps = [
+        dt.datetime(2024, 1, 1, 9, 0, tzinfo=dt.timezone.utc),
+        dt.datetime(2024, 1, 4, 10, 0, tzinfo=dt.timezone.utc),
+        dt.datetime(2024, 1, 4, 11, 0, tzinfo=dt.timezone.utc),
+    ]
+    bars = _bars([100.0] * len(timestamps))
+    for bar, timestamp in zip(bars, timestamps):
+        bar["time"] = int(timestamp.timestamp())
+
+    strategy = load_script_strategy(source=source, filename="misfire.py")
+    runtime = run_runtime_backtest(bars, strategy, _cfg(), symbol="BTCUSDT")
+
+    assert strategy.runtime.g.calls == expected_calls
+    misfires = [
+        event for event in runtime.result.events
+        if event.get("eventType") == "MISFIRE"
+    ]
+    if expected_action is None:
+        assert misfires == []
+    else:
+        assert len(misfires) == 1
+        assert misfires[0]["policy"] == misfire
+        assert misfires[0]["action"] == expected_action
+        assert misfires[0]["missedCount"] == 4
 
 
 @pytest.mark.parametrize("value", ["", "9:30", "24:00", "12:60", "noon", None])

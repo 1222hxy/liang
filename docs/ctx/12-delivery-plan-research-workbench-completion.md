@@ -141,6 +141,11 @@ Ruff 通过。
 
 ## 阶段 F：`ctx.state` checkpoint + 调度 misfire（实盘前置）
 
+实施状态：**已完成**。`ctx.state` 已提供 strict JSON snapshot/restore；标准 runtime
+可在单标的或稀疏多标的任意非末 bar 边界保存并用 fresh strategy 实例恢复，账户、
+订单、ID、回调游标、调度游标、报告前缀与脚本 `g`/custom series 均逐位一致；显式
+`skip`/`fire_once` 已接入 daily/weekly/monthly façade 并写入 `MISFIRE` 审计事件。
+
 目标：同一份策略未来能在实时环境中断续跑；回测先把语义定死。
 
 1. `ctx.state` 增 snapshot/restore（JSON-safe 校验，拒绝不可序列化值并给出稳定错误）。

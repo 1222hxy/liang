@@ -82,3 +82,25 @@ The shared futures config/result finalizer lives in
   favourable intrabar path.
 - Capability differences are enforced before adapter submission. Adding the
   bar-only trailing type does not widen the demo/live or L1 surfaces.
+
+## Checkpoint and scheduler contract
+
+- `ctx.state` is the strategy-owned persistence boundary. It accepts only
+  strict JSON-native values: null, strings, booleans, integers, finite floats,
+  lists, and string-keyed objects. Snapshot and restore reject tuples, custom
+  objects, non-finite numbers, non-string object keys, and reference cycles.
+- `run_runtime_backtest(..., checkpoint_at=index)` captures state after the
+  indexed bar is fully processed. A non-final checkpoint does not expire open
+  orders or force-close positions. `resume_from=checkpoint` continues at the
+  next absolute bar/clock index and rejects a different engine version, mode,
+  symbol, data fingerprint, config fingerprint, or scheduler registration.
+- Checkpoints contain only data: account ledger, orders and identifiers,
+  dispatcher cursors, scheduler occurrence cursors, report prefixes, runtime
+  audit events, and script façade state. Python callbacks are re-registered by
+  equivalent strategy initialization during restore. Arbitrary strategy
+  instance attributes are not persisted; durable user state belongs in
+  `ctx.state` (script `g`).
+- Scheduled callbacks preserve legacy catch-up behavior when `misfire` is not
+  supplied. Explicit `misfire="skip"` drops occurrences crossed by a data gap;
+  `misfire="fire_once"` coalesces them into one callback. Both policies append
+  additive `MISFIRE` audit events with the missed range and action.

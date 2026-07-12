@@ -69,3 +69,26 @@ class ScriptStrategy(RuntimeStrategy):
 
     def custom_series(self) -> dict[str, list[dict[str, float | int]]]:
         return self.runtime.custom_series
+
+    def reset_for_resume(self) -> None:
+        self.runtime.reset_for_resume()
+        self._initialized = False
+        self._last_day = None
+
+    def checkpoint_runtime_state(self) -> dict[str, Any]:
+        return {
+            "version": 1,
+            "lastDay": self._last_day.isoformat() if self._last_day else None,
+            "facade": self.runtime.checkpoint_state(),
+        }
+
+    def restore_runtime_state(self, snapshot: dict[str, Any]) -> None:
+        if snapshot.get("version") != 1:
+            raise ValueError("unsupported script runtime checkpoint version")
+        last_day = snapshot.get("lastDay")
+        self._last_day = (
+            _dt.date.fromisoformat(str(last_day))
+            if last_day is not None
+            else None
+        )
+        self.runtime.restore_checkpoint_state(snapshot.get("facade") or {})

@@ -79,6 +79,34 @@ class RuntimeEventDispatcher:
                         "traceback": traceback.format_exc(),
                     })
 
+    def snapshot(self) -> dict[str, int]:
+        return {
+            "version": 1,
+            "orderCursor": self._order_cursor,
+            "fillCursor": self._fill_cursor,
+            "sequence": self._sequence,
+        }
+
+    def restore(self, snapshot: dict[str, Any]) -> None:
+        if snapshot.get("version") != 1:
+            raise ValueError("unsupported dispatcher checkpoint version")
+        order_cursor = snapshot.get("orderCursor")
+        fill_cursor = snapshot.get("fillCursor")
+        sequence = snapshot.get("sequence")
+        if not all(
+            not isinstance(value, bool) and isinstance(value, int) and value >= 0
+            for value in (order_cursor, fill_cursor, sequence)
+        ):
+            raise ValueError("invalid dispatcher checkpoint cursor")
+        if order_cursor > len(getattr(self._gateway, "events", ())):
+            raise ValueError("dispatcher order cursor exceeds restored event log")
+        fills = getattr(self._gateway, "fill_records", ())
+        if fill_cursor > len(fills):
+            raise ValueError("dispatcher fill cursor exceeds restored fill log")
+        self._order_cursor = order_cursor
+        self._fill_cursor = fill_cursor
+        self._sequence = sequence
+
     @staticmethod
     def _callback_payload(payload: OrderView | FillView) -> OrderView | FillView:
         if isinstance(payload, OrderView):

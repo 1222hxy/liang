@@ -11,6 +11,7 @@ machine. The declarative runner is left completely untouched (zero regression).
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -23,7 +24,17 @@ from ..futures.common import (
 from ..futures.funding import FundingSchedule, settle_funding_points
 from ..futures.position import FuturesAccount
 from ..futures.risk import MarkPriceSchedule, liquidate_if_needed, normalize_brackets
-from .context import OrdersFacade, RuntimeContext
+from .checkpoint import (
+    RUNTIME_CHECKPOINT_ENGINE,
+    RUNTIME_CHECKPOINT_VERSION,
+    checkpoint_fingerprint,
+    config_fingerprint,
+    json_clone,
+    normalize_checkpoint,
+    restore_account,
+    snapshot_account,
+)
+from .context import OrdersFacade, RuntimeContext, StrategyState
 from .dispatcher import RuntimeEventDispatcher
 from .latency import BarLatencyEngine
 from .matching import BarMatcher
@@ -40,12 +51,15 @@ class RuntimeEngineResult:
     order_events: list[dict[str, Any]]
     order_fills: list[dict[str, Any]]
     custom_series: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    checkpoint: dict[str, Any] | None = None
 
 
 def run_runtime_backtest(bars: list[dict[str, Any]] | dict[str, list[dict[str, Any]]],
                          strategy: Any, config: FuturesEngineConfig,
                          *, symbol: str = "",
-                         on_progress: Callable[[int, int], None] | None = None) -> RuntimeEngineResult:
+                         on_progress: Callable[[int, int], None] | None = None,
+                         checkpoint_at: int | None = None,
+                         resume_from: Mapping[str, Any] | None = None) -> RuntimeEngineResult:
     """Run an imperative ``on_bar(ctx)`` strategy over the bar series.
 
     ``strategy`` must expose ``prepare(bars)`` and ``on_bar(ctx)`` (see
@@ -53,10 +67,38 @@ def run_runtime_backtest(bars: list[dict[str, Any]] | dict[str, list[dict[str, A
     """
     if isinstance(bars, dict):
         return _run_multi_runtime_backtest(
-            bars, strategy, config, symbol=symbol, on_progress=on_progress
+            bars,
+            strategy,
+            config,
+            symbol=symbol,
+            on_progress=on_progress,
+            checkpoint_at=checkpoint_at,
+            resume_from=resume_from,
         )
     if len(bars) < 2:
         raise ValueError("Need at least 2 bars to run the engine.")
+    normalized_symbol = str(symbol).upper()
+    data_signature = checkpoint_fingerprint(bars)
+    engine_signature = config_fingerprint(config)
+    checkpoint_state = _load_runtime_checkpoint(
+        resume_from,
+        mode="single",
+        symbol=normalized_symbol,
+        data_signature=data_signature,
+        config_signature=engine_signature,
+        total=len(bars),
+    )
+    stop_index = _validate_checkpoint_at(
+        checkpoint_at,
+        total=len(bars),
+        resumed_cursor=(
+            int(checkpoint_state["cursor"])
+            if checkpoint_state is not None
+            else None
+        ),
+    )
+    if checkpoint_state is not None:
+        _reset_strategy_for_resume(strategy)
     strategy.prepare(bars)
 
     broker = Broker(config.rules, config.cost)
@@ -71,6 +113,8 @@ def run_runtime_backtest(bars: list[dict[str, Any]] | dict[str, list[dict[str, A
             if config.maintenance_brackets else []
         ),
     )
+    if checkpoint_state is not None:
+        restore_account(account, checkpoint_state["account"])
     matcher = BarMatcher(
         max_participation=config.max_participation,
         market_fill_policy=config.market_fill_policy,
@@ -85,6 +129,8 @@ def run_runtime_backtest(bars: list[dict[str, Any]] | dict[str, list[dict[str, A
     )
     gateway = BacktestOrderGateway(symbol, account, config.leverage, broker=broker,
                                    matcher=matcher, latency=latency, risk=risk)
+    if checkpoint_state is not None:
+        gateway.restore_state(checkpoint_state["orders"])
     data = DataProvider(bars, symbol, "usdm_futures")
     account_prov = AccountProvider(account, config.cost)
     pos_prov = PositionProvider(account, symbol)
@@ -92,17 +138,31 @@ def run_runtime_backtest(bars: list[dict[str, Any]] | dict[str, list[dict[str, A
     ctx = RuntimeContext(
         data=data, account=account_prov, positions=pos_prov, orders=orders_facade,
         symbol=symbol, instrument_type="usdm_futures", params=getattr(strategy, "params", {}) or {},
+        state=StrategyState(
+            checkpoint_state["strategyState"]
+            if checkpoint_state is not None
+            else None
+        ),
         candidate_symbols=(symbol,),
     )
     dispatcher = RuntimeEventDispatcher(
         gateway, ctx, report_events=ctx.runtime_events
     )
 
-    equity_series: list[dict[str, Any]] = []
-    drawdown_series: list[dict[str, Any]] = []
-    exposure_series: list[dict[str, Any]] = []
-    leverage_series: list[dict[str, Any]] = []
-    peak_equity = config.initial_capital
+    prefix = (
+        checkpoint_state.get("series") or {}
+        if checkpoint_state is not None
+        else {}
+    )
+    equity_series: list[dict[str, Any]] = list(prefix.get("equity") or [])
+    drawdown_series: list[dict[str, Any]] = list(prefix.get("drawdown") or [])
+    exposure_series: list[dict[str, Any]] = list(prefix.get("exposure") or [])
+    leverage_series: list[dict[str, Any]] = list(prefix.get("leverage") or [])
+    peak_equity = (
+        float(checkpoint_state["runner"]["peakEquity"])
+        if checkpoint_state is not None
+        else config.initial_capital
+    )
     total = len(bars)
     progress_step = max(1, total // 100)          # ~100 progress ticks, not one per bar
     funding = FundingSchedule(
@@ -112,8 +172,31 @@ def run_runtime_backtest(bars: list[dict[str, Any]] | dict[str, list[dict[str, A
     )
     marks = MarkPriceSchedule(config.mark_price_bars)
     initialized = False
+    start_index = 0
+    if checkpoint_state is not None:
+        runner_state = checkpoint_state["runner"]
+        cursor = int(checkpoint_state["cursor"])
+        marks.restore(runner_state["markSchedule"])
+        restored_mark = float(runner_state["lastMark"])
+        restored_time = int(bars[cursor]["time"])
+        data._advance(cursor, restored_mark, funding.rate_at(restored_time))
+        account_prov._advance(restored_mark, gateway.reserved_margin())
+        pos_prov._advance(restored_mark, restored_time)
+        orders_facade._advance(restored_time, restored_mark, symbol)
+        _restore_runtime_objects(
+            strategy,
+            ctx,
+            account,
+            gateway,
+            dispatcher,
+            checkpoint_state,
+        )
+        initialized = True
+        start_index = cursor + 1
 
-    for index, bar in enumerate(bars):
+    emitted_checkpoint: dict[str, Any] | None = None
+    for index in range(start_index, len(bars)):
+        bar = bars[index]
         close = float(bar["close"])
         volume = float(bar.get("volume", 0.0))
         time = int(bar["time"])
@@ -164,11 +247,7 @@ def run_runtime_backtest(bars: list[dict[str, Any]] | dict[str, list[dict[str, A
             gateway.expire_all(now=time)
         else:
             if not initialized:
-                initialize = getattr(strategy, "initialize_context", None)
-                if not callable(initialize):
-                    initialize = getattr(strategy, "initialize", None)
-                if callable(initialize):
-                    initialize(ctx)
+                _initialize_strategy(strategy, ctx)
                 initialized = True
             dispatcher.dispatch_once()
             ctx.scheduler.advance(previous_time, time, ctx)
@@ -190,6 +269,30 @@ def run_runtime_backtest(bars: list[dict[str, Any]] | dict[str, list[dict[str, A
 
         if on_progress is not None and (index % progress_step == 0 or index == total - 1):
             on_progress(index + 1, total)
+        if stop_index == index:
+            emitted_checkpoint = _build_runtime_checkpoint(
+                mode="single",
+                symbol=normalized_symbol,
+                cursor=index,
+                total=total,
+                data_signature=data_signature,
+                config_signature=engine_signature,
+                ctx=ctx,
+                account=account,
+                gateway=gateway,
+                dispatcher=dispatcher,
+                strategy=strategy,
+                equity_series=equity_series,
+                drawdown_series=drawdown_series,
+                exposure_series=exposure_series,
+                leverage_series=leverage_series,
+                runner_state={
+                    "peakEquity": peak_equity,
+                    "lastMark": float(mark_bar["close"]),
+                    "markSchedule": marks.snapshot(),
+                },
+            )
+            break
 
     indicator_accum = _build_indicator_series(strategy, bars)
     result = finalize_futures_result(
@@ -204,6 +307,7 @@ def run_runtime_backtest(bars: list[dict[str, Any]] | dict[str, list[dict[str, A
         order_events=[event.to_dict() for event in gateway.events],
         order_fills=[fill.to_dict() for fill in gateway.fill_records],
         custom_series=_build_custom_series(strategy),
+        checkpoint=emitted_checkpoint,
     )
 
 
@@ -221,6 +325,170 @@ def _liquidation_marker(event: dict[str, Any], count: int) -> dict[str, Any]:
     return marker
 
 
+def _load_runtime_checkpoint(
+    resume_from: Mapping[str, Any] | None,
+    *,
+    mode: str,
+    symbol: str,
+    data_signature: str,
+    config_signature: str,
+    total: int,
+) -> dict[str, Any] | None:
+    if resume_from is None:
+        return None
+    checkpoint = normalize_checkpoint(resume_from)
+    expected = {
+        "mode": mode,
+        "symbol": symbol,
+        "dataFingerprint": data_signature,
+        "configFingerprint": config_signature,
+        "totalBars": total,
+    }
+    for key, value in expected.items():
+        if checkpoint.get(key) != value:
+            raise ValueError(f"checkpoint {key} does not match this runtime input")
+    cursor = checkpoint.get("cursor")
+    if isinstance(cursor, bool) or not isinstance(cursor, int) or not 0 <= cursor < total:
+        raise ValueError("checkpoint cursor is outside the runtime timeline")
+    series = checkpoint.get("series")
+    if not isinstance(series, dict) or any(
+        len(series.get(name) or []) != cursor + 1
+        for name in ("equity", "drawdown", "exposure", "leverage")
+    ):
+        raise ValueError("checkpoint report series do not match its cursor")
+    return checkpoint
+
+
+def _validate_checkpoint_at(
+    checkpoint_at: int | None,
+    *,
+    total: int,
+    resumed_cursor: int | None,
+) -> int | None:
+    if checkpoint_at is None:
+        return None
+    if isinstance(checkpoint_at, bool) or not isinstance(checkpoint_at, int):
+        raise ValueError("checkpoint_at must be a zero-based integer bar index")
+    if not 0 <= checkpoint_at < total:
+        raise ValueError("checkpoint_at is outside the runtime timeline")
+    if resumed_cursor is not None and checkpoint_at <= resumed_cursor:
+        raise ValueError("checkpoint_at must be after the resumed checkpoint cursor")
+    return checkpoint_at
+
+
+def _initialize_strategy(strategy: Any, ctx: RuntimeContext) -> None:
+    initialize = getattr(strategy, "initialize_context", None)
+    if not callable(initialize):
+        initialize = getattr(strategy, "initialize", None)
+    if callable(initialize):
+        initialize(ctx)
+
+
+def _reset_strategy_for_resume(strategy: Any) -> None:
+    reset = getattr(strategy, "reset_for_resume", None)
+    if callable(reset):
+        reset()
+
+
+def _snapshot_strategy_runtime(strategy: Any) -> dict[str, Any]:
+    snapshot = getattr(strategy, "checkpoint_runtime_state", None)
+    if not callable(snapshot):
+        return {}
+    state = snapshot()
+    if not isinstance(state, Mapping):
+        raise ValueError("strategy runtime checkpoint hook must return an object")
+    return json_clone(dict(state), label="strategy runtime checkpoint")
+
+
+def _restore_strategy_runtime(
+    strategy: Any,
+    snapshot: Mapping[str, Any],
+) -> None:
+    if not snapshot:
+        return
+    restore = getattr(strategy, "restore_runtime_state", None)
+    if not callable(restore):
+        raise ValueError(
+            "strategy runtime checkpoint cannot be restored by this strategy"
+        )
+    restore(dict(snapshot))
+
+
+def _restore_runtime_objects(
+    strategy: Any,
+    ctx: RuntimeContext,
+    account: FuturesAccount,
+    gateway: BacktestOrderGateway,
+    dispatcher: RuntimeEventDispatcher,
+    checkpoint: dict[str, Any],
+) -> None:
+    """Re-register code-owned callbacks, then replace every data-owned cursor."""
+    _initialize_strategy(strategy, ctx)
+    ctx.state.restore(checkpoint["strategyState"])
+    restore_account(account, checkpoint["account"])
+    gateway.restore_state(checkpoint["orders"])
+    ctx.universe.restore_from_state()
+    ctx.runtime_events.clear()
+    ctx.runtime_events.extend(
+        json_clone(
+            checkpoint.get("runtimeEvents") or [],
+            label="runtime event checkpoint",
+        )
+    )
+    ctx.scheduler.restore(checkpoint["scheduler"])
+    _restore_strategy_runtime(
+        strategy,
+        checkpoint.get("strategyRuntime") or {},
+    )
+    dispatcher.restore(checkpoint["dispatcher"])
+
+
+def _build_runtime_checkpoint(
+    *,
+    mode: str,
+    symbol: str,
+    cursor: int,
+    total: int,
+    data_signature: str,
+    config_signature: str,
+    ctx: RuntimeContext,
+    account: FuturesAccount,
+    gateway: BacktestOrderGateway,
+    dispatcher: RuntimeEventDispatcher,
+    strategy: Any,
+    equity_series: list[dict[str, Any]],
+    drawdown_series: list[dict[str, Any]],
+    exposure_series: list[dict[str, Any]],
+    leverage_series: list[dict[str, Any]],
+    runner_state: dict[str, Any],
+) -> dict[str, Any]:
+    checkpoint = {
+        "engine": RUNTIME_CHECKPOINT_ENGINE,
+        "version": RUNTIME_CHECKPOINT_VERSION,
+        "mode": mode,
+        "symbol": symbol,
+        "cursor": cursor,
+        "totalBars": total,
+        "dataFingerprint": data_signature,
+        "configFingerprint": config_signature,
+        "strategyState": ctx.state.snapshot(),
+        "strategyRuntime": _snapshot_strategy_runtime(strategy),
+        "account": snapshot_account(account),
+        "orders": gateway.snapshot_state(),
+        "scheduler": ctx.scheduler.snapshot(),
+        "dispatcher": dispatcher.snapshot(),
+        "runtimeEvents": list(ctx.runtime_events),
+        "series": {
+            "equity": equity_series,
+            "drawdown": drawdown_series,
+            "exposure": exposure_series,
+            "leverage": leverage_series,
+        },
+        "runner": runner_state,
+    }
+    return json_clone(checkpoint, label="runtime checkpoint")
+
+
 def _run_multi_runtime_backtest(
     bars_by_symbol: dict[str, list[dict[str, Any]]],
     strategy: Any,
@@ -228,6 +496,8 @@ def _run_multi_runtime_backtest(
     *,
     symbol: str,
     on_progress: Callable[[int, int], None] | None,
+    checkpoint_at: int | None,
+    resume_from: Mapping[str, Any] | None,
 ) -> RuntimeEngineResult:
     normalized = {
         str(key).upper(): sorted(value, key=lambda row: int(row["time"]))
@@ -241,6 +511,29 @@ def _run_multi_runtime_backtest(
     alignment = data.alignment
     if alignment is None or len(alignment.timeline) < 2:
         raise ValueError("Need at least 2 aligned clock points to run the engine.")
+    data_signature = checkpoint_fingerprint({
+        item: normalized[item] for item in sorted(normalized)
+    })
+    engine_signature = config_fingerprint(config)
+    checkpoint_state = _load_runtime_checkpoint(
+        resume_from,
+        mode="multi",
+        symbol=primary,
+        data_signature=data_signature,
+        config_signature=engine_signature,
+        total=len(alignment.timeline),
+    )
+    stop_index = _validate_checkpoint_at(
+        checkpoint_at,
+        total=len(alignment.timeline),
+        resumed_cursor=(
+            int(checkpoint_state["cursor"])
+            if checkpoint_state is not None
+            else None
+        ),
+    )
+    if checkpoint_state is not None:
+        _reset_strategy_for_resume(strategy)
     strategy.prepare(normalized[primary])
 
     brokers = {
@@ -260,6 +553,8 @@ def _run_multi_runtime_backtest(
             rows = config.maintenance_brackets
         if rows:
             account.set_maintenance_brackets(item, normalize_brackets(rows))
+    if checkpoint_state is not None:
+        restore_account(account, checkpoint_state["account"])
     gateway = BacktestOrderGateway(
         primary, account, config.leverage, broker=brokers,
         matcher=BarMatcher(
@@ -275,6 +570,8 @@ def _run_multi_runtime_backtest(
             max_total_notional=config.risk_max_total_notional,
         ),
     )
+    if checkpoint_state is not None:
+        gateway.restore_state(checkpoint_state["orders"])
     account_prov = AccountProvider(account, config.cost)
     pos_prov = PositionProvider(account, [primary, *symbols])
     orders_facade = OrdersFacade(gateway)
@@ -282,6 +579,11 @@ def _run_multi_runtime_backtest(
         data=data, account=account_prov, positions=pos_prov, orders=orders_facade,
         symbol=primary, instrument_type="usdm_futures",
         params=getattr(strategy, "params", {}) or {},
+        state=StrategyState(
+            checkpoint_state["strategyState"]
+            if checkpoint_state is not None
+            else None
+        ),
         candidate_symbols=tuple(dict.fromkeys((primary, *symbols))),
     )
     dispatcher = RuntimeEventDispatcher(
@@ -303,19 +605,74 @@ def _run_multi_runtime_backtest(
             item, config.mark_price_bars if item == primary else []
         )) for item in symbols
     }
-    last_marks: dict[str, float] = {}
-    last_bars: dict[str, dict[str, Any]] = {}
-    previous_symbol_time: dict[str, int | None] = {item: None for item in symbols}
-    equity_series: list[dict[str, Any]] = []
-    drawdown_series: list[dict[str, Any]] = []
-    exposure_series: list[dict[str, Any]] = []
-    leverage_series: list[dict[str, Any]] = []
-    peak_equity = config.initial_capital
+    runner_checkpoint = (
+        checkpoint_state.get("runner") or {}
+        if checkpoint_state is not None
+        else {}
+    )
+    last_marks: dict[str, float] = {
+        str(item): float(mark)
+        for item, mark in dict(runner_checkpoint.get("lastMarks") or {}).items()
+    }
+    last_bars: dict[str, dict[str, Any]] = {
+        str(item): dict(bar)
+        for item, bar in dict(runner_checkpoint.get("lastBars") or {}).items()
+    }
+    restored_symbol_times = dict(
+        runner_checkpoint.get("previousSymbolTime") or {}
+    )
+    previous_symbol_time: dict[str, int | None] = {
+        item: (
+            None
+            if restored_symbol_times.get(item) is None
+            else int(restored_symbol_times[item])
+        )
+        for item in symbols
+    }
+    prefix = (
+        checkpoint_state.get("series") or {}
+        if checkpoint_state is not None
+        else {}
+    )
+    equity_series: list[dict[str, Any]] = list(prefix.get("equity") or [])
+    drawdown_series: list[dict[str, Any]] = list(prefix.get("drawdown") or [])
+    exposure_series: list[dict[str, Any]] = list(prefix.get("exposure") or [])
+    leverage_series: list[dict[str, Any]] = list(prefix.get("leverage") or [])
+    peak_equity = (
+        float(runner_checkpoint["peakEquity"])
+        if checkpoint_state is not None
+        else config.initial_capital
+    )
     initialized = False
     total = len(alignment.timeline)
     progress_step = max(1, total // 100)
+    start_index = 0
+    if checkpoint_state is not None:
+        cursor = int(checkpoint_state["cursor"])
+        mark_schedules = dict(runner_checkpoint.get("markSchedules") or {})
+        for item in symbols:
+            marks[item].restore(mark_schedules[item])
+        restored_time = int(alignment.timeline[cursor])
+        data._advance(cursor, last_marks, {
+            item: funding[item].rate_at(restored_time) for item in symbols
+        })
+        account_prov._advance(last_marks, gateway.reserved_margin())
+        pos_prov._advance(last_marks, restored_time)
+        orders_facade._advance(restored_time, last_marks, primary)
+        _restore_runtime_objects(
+            strategy,
+            ctx,
+            account,
+            gateway,
+            dispatcher,
+            checkpoint_state,
+        )
+        initialized = True
+        start_index = cursor + 1
 
-    for clock_index, time in enumerate(alignment.timeline):
+    emitted_checkpoint: dict[str, Any] | None = None
+    for clock_index in range(start_index, total):
+        time = alignment.timeline[clock_index]
         fresh: dict[str, tuple[dict[str, Any], dict[str, float]]] = {}
         for item in symbols:
             if alignment.stale[item][clock_index]:
@@ -413,11 +770,7 @@ def _run_multi_runtime_backtest(
             gateway.expire_all(now=int(time))
         else:
             if not initialized:
-                initialize = getattr(strategy, "initialize_context", None)
-                if not callable(initialize):
-                    initialize = getattr(strategy, "initialize", None)
-                if callable(initialize):
-                    initialize(ctx)
+                _initialize_strategy(strategy, ctx)
                 initialized = True
             dispatcher.dispatch_once()
             previous_clock = alignment.timeline[clock_index - 1] if clock_index else None
@@ -445,6 +798,38 @@ def _run_multi_runtime_backtest(
             clock_index % progress_step == 0 or clock_index == total - 1
         ):
             on_progress(clock_index + 1, total)
+        if stop_index == clock_index:
+            emitted_checkpoint = _build_runtime_checkpoint(
+                mode="multi",
+                symbol=primary,
+                cursor=clock_index,
+                total=total,
+                data_signature=data_signature,
+                config_signature=engine_signature,
+                ctx=ctx,
+                account=account,
+                gateway=gateway,
+                dispatcher=dispatcher,
+                strategy=strategy,
+                equity_series=equity_series,
+                drawdown_series=drawdown_series,
+                exposure_series=exposure_series,
+                leverage_series=leverage_series,
+                runner_state={
+                    "peakEquity": peak_equity,
+                    "lastMarks": dict(sorted(last_marks.items())),
+                    "lastBars": {
+                        item: dict(last_bars[item]) for item in sorted(last_bars)
+                    },
+                    "previousSymbolTime": {
+                        item: previous_symbol_time[item] for item in symbols
+                    },
+                    "markSchedules": {
+                        item: marks[item].snapshot() for item in symbols
+                    },
+                },
+            )
+            break
 
     audits = [marks[item].audit() for item in symbols]
     mark_count = sum(int(item["barCount"]) for item in audits)
@@ -467,6 +852,7 @@ def _run_multi_runtime_backtest(
         order_events=[event.to_dict() for event in gateway.events],
         order_fills=[fill.to_dict() for fill in gateway.fill_records],
         custom_series=_build_custom_series(strategy),
+        checkpoint=emitted_checkpoint,
     )
 
 
