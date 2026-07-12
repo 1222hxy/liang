@@ -159,20 +159,15 @@ class BinanceUsdmL1Adapter:
         return precision, rules
 
     def stream_urls(self, symbols: list[str], interval: str) -> dict[str, str]:
+        del interval
         public_streams: list[str] = []
         market_streams: list[str] = []
         for symbol in sorted({item.lower() for item in symbols}):
-            public_streams.extend(
-                [
-                    f"{symbol}@depth@100ms",
-                    f"{symbol}@bookTicker",
-                ]
-            )
+            public_streams.append(f"{symbol}@bookTicker")
             market_streams.extend(
                 [
                     f"{symbol}@aggTrade",
                     f"{symbol}@markPrice@1s",
-                    f"{symbol}@kline_{interval}",
                 ]
             )
         base_url = self.ws_url.removesuffix("/stream").rstrip("/")

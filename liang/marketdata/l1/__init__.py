@@ -1,7 +1,13 @@
 """Observed L1 collection, storage, validation, and replay."""
 
+from .aggregator import BucketAggregator, BucketRow
 from .binance_usdm import BinanceUsdmL1Adapter, DepthBook, SequenceGap
 from .collector import CollectorConfig, L1CollectorService
+from .feature_store import (
+    inventory_l1_features,
+    missing_buckets,
+    read_range,
+)
 from .storage import (
     L1DatasetError,
     ParquetEventWriter,
@@ -14,6 +20,8 @@ from .storage import (
 
 __all__ = [
     "BinanceUsdmL1Adapter",
+    "BucketAggregator",
+    "BucketRow",
     "CollectorConfig",
     "DepthBook",
     "L1CollectorService",
@@ -23,6 +31,9 @@ __all__ = [
     "compact_partition",
     "compact_closed_partitions",
     "inventory_l1_datasets",
+    "inventory_l1_features",
     "load_l1_events",
+    "missing_buckets",
+    "read_range",
     "validate_l1_dataset",
 ]

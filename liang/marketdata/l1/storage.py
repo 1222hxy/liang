@@ -200,6 +200,7 @@ class _Buffer:
 
 
 class ParquetEventWriter:
+    """Deprecated tick writer retained for historical L1 compatibility."""
     def __init__(
         self,
         root: Path,

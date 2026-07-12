@@ -64,6 +64,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output-root", default="data/l1")
     parser.add_argument("--symbols", default="BTCUSDT")
     parser.add_argument("--interval", default="1m")
+    parser.add_argument("--flush-seconds", type=int, default=1800)
+    parser.add_argument("--bucket-seconds", type=int, default=10)
     parser.add_argument("--proxy-url", default=os.getenv("LIANG_MARKETDATA_PROXY"))
     args = parser.parse_args(argv)
     if args.host not in {"127.0.0.1", "localhost", "::1"}:
@@ -72,6 +74,8 @@ def main(argv: list[str] | None = None) -> int:
         output_root=Path(args.output_root),
         symbols=[item for item in args.symbols.split(",") if item.strip()],
         interval=args.interval,
+        flush_seconds=args.flush_seconds,
+        bucket_seconds=args.bucket_seconds,
         proxy_url=args.proxy_url,
     )
     import uvicorn
