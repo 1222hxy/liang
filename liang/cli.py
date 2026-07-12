@@ -302,6 +302,8 @@ def cmd_l1_collect(args: argparse.Namespace) -> None:
         "--output-root", args.data_dir,
         "--symbols", ",".join(args.symbols),
         "--interval", args.interval,
+        "--flush-seconds", str(args.flush_seconds),
+        "--bucket-seconds", str(args.bucket_seconds),
     ]
     if args.proxy_url:
         collector_args.extend(["--proxy-url", args.proxy_url])
@@ -360,9 +362,63 @@ def cmd_l1_watchlist(args: argparse.Namespace) -> None:
 
 
 def cmd_l1_inventory(args: argparse.Namespace) -> None:
-    from .marketdata.l1 import inventory_l1_datasets
+    from .marketdata.l1 import inventory_l1_datasets, inventory_l1_features
 
-    print_json({"datasets": inventory_l1_datasets(Path(args.data_dir))})
+    root = Path(args.data_dir)
+    print_json({
+        "datasets": [
+            *inventory_l1_datasets(root),
+            *inventory_l1_features(root),
+        ]
+    })
+
+
+def cmd_l1_features_coverage(args: argparse.Namespace) -> None:
+    from .marketdata.l1 import inventory_l1_features, missing_buckets, read_range
+    from .marketdata.l1.feature_store import validate_manifest
+
+    root = Path(args.data_dir)
+    symbol = args.symbol.upper()
+    dataset = next(
+        (
+            item
+            for item in inventory_l1_features(root)
+            if item.get("symbol") == symbol
+        ),
+        None,
+    )
+    start = (
+        (_cli_timestamp_ns(args.start, end=False) or 0) // 1_000_000_000
+        if args.start
+        else dataset.get("firstTime") if dataset else None
+    )
+    end = (
+        (_cli_timestamp_ns(args.end, end=True) or 0) // 1_000_000_000
+        if args.end
+        else dataset.get("lastTime") if dataset else None
+    )
+    rows = (
+        read_range(symbol, int(start), int(end), root=root)
+        if start is not None and end is not None and int(end) >= int(start)
+        else []
+    )
+    gaps = (
+        missing_buckets(symbol, int(start), int(end), root=root)
+        if start is not None and end is not None and int(end) >= int(start)
+        else []
+    )
+    print_json({
+        "symbol": symbol,
+        "interval": "10s",
+        "rows": len(rows),
+        "firstTime": rows[0]["time"] if rows else None,
+        "lastTime": rows[-1]["time"] if rows else None,
+        "missingBuckets": [
+            {"start": gap_start, "end": gap_end}
+            for gap_start, gap_end in gaps
+        ],
+        "manifestErrors": validate_manifest(symbol, root=root),
+    })
 
 
 def cmd_l1_validate(args: argparse.Namespace) -> None:
@@ -559,6 +615,8 @@ def build_parser() -> argparse.ArgumentParser:
     l1_collect.add_argument("--data-dir", default="data/l1")
     l1_collect.add_argument("--symbols", nargs="+", default=["BTCUSDT"])
     l1_collect.add_argument("--interval", default="1m")
+    l1_collect.add_argument("--flush-seconds", type=int, default=1800)
+    l1_collect.add_argument("--bucket-seconds", type=int, default=10)
     l1_collect.add_argument("--proxy-url", default=os.getenv("LIANG_MARKETDATA_PROXY"))
     set_handler(l1_collect, cmd_l1_collect)
 
@@ -575,6 +633,19 @@ def build_parser() -> argparse.ArgumentParser:
     l1_inventory = l1_subparsers.add_parser("inventory", help="List local L1 Parquet datasets")
     l1_inventory.add_argument("--data-dir", default="data/l1")
     set_handler(l1_inventory, cmd_l1_inventory)
+
+    l1_features = l1_subparsers.add_parser("features", help="Inspect L1 feature datasets")
+    l1_features_subparsers = l1_features.add_subparsers(
+        dest="l1_features_command", required=True
+    )
+    l1_features_coverage = l1_features_subparsers.add_parser(
+        "coverage", help="Report 10-second feature coverage and manifest integrity"
+    )
+    l1_features_coverage.add_argument("--data-dir", default="data/l1")
+    l1_features_coverage.add_argument("--symbol", default="BTCUSDT")
+    l1_features_coverage.add_argument("--start", help="UTC date or ISO timestamp")
+    l1_features_coverage.add_argument("--end", help="UTC date or ISO timestamp")
+    set_handler(l1_features_coverage, cmd_l1_features_coverage)
 
     l1_validate = l1_subparsers.add_parser("validate", help="Validate checksums and collection gaps")
     l1_validate.add_argument("--data-dir", default="data/l1")

@@ -1979,10 +1979,11 @@ def analysis_datasets() -> dict[str, Any]:
 
 @app.get("/api/market-data/l1/datasets")
 def l1_datasets() -> dict[str, Any]:
-    from .marketdata.l1 import inventory_l1_datasets
+    from .marketdata.l1 import inventory_l1_datasets, inventory_l1_features
 
     try:
-        items = inventory_l1_datasets(DATA_ROOT / "l1")
+        root = DATA_ROOT / "l1"
+        items = [*inventory_l1_datasets(root), *inventory_l1_features(root)]
         return {"datasets": _client_dataset_inventory({"l1Datasets": items})["l1Datasets"]}
     except (OSError, RuntimeError, ValueError) as exc:
         raise _http_error(exc)
