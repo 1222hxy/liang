@@ -114,6 +114,60 @@ def test_fetch_futures_exchange_rules_parses_public_filters(tmp_path):
     assert Path(rules["cachePath"]).exists()
 
 
+def _raw_kline(open_time_ms: int, value: int) -> list:
+    return [
+        open_time_ms, str(value), str(value + 2), str(value - 1),
+        str(value + 1), str(value * 10), open_time_ms + 59_999,
+        str(value * 100), value, str(value * 4), "0", "0",
+    ]
+
+
+def test_fetch_klines_paginates_normalizes_and_reports_no_gaps(monkeypatch):
+    monkeypatch.setattr(binance_data, "SPOT_KLINE_PAGE_LIMIT", 2)
+    calls = []
+
+    class Adapter:
+        def fetch_page(self, **kwargs):
+            calls.append(kwargs)
+            start = kwargs["start_time"]
+            end = min(kwargs["end_time"], start + 60_000)
+            return [_raw_kline(ts, ts // 60_000) for ts in range(start, end + 1, 60_000)]
+
+    result = binance_data.fetch_klines(
+        "btcusdt", "1m", 0, 180, market="spot", adapter=Adapter()
+    )
+
+    assert [row["time"] for row in result["rows"]] == [0, 60, 120, 180]
+    assert result["rows"][0]["quoteVolume"] == 0.0
+    assert result["missingRanges"] == []
+    assert [call["start_time"] for call in calls] == [0, 120_000]
+
+
+def test_fetch_klines_reports_precise_missing_ranges():
+    class Adapter:
+        def fetch_page(self, **kwargs):
+            return [_raw_kline(0, 1), _raw_kline(120_000, 3)]
+
+    result = binance_data.fetch_klines(
+        "BTCUSDT", "1m", 0, 180, adapter=Adapter()
+    )
+
+    assert result["missingRanges"] == [[60, 60], [180, 180]]
+
+
+def test_binance_public_kline_adapter_selects_market_endpoint(monkeypatch):
+    urls = []
+    monkeypatch.setattr(binance_data, "fetch_json", lambda url: urls.append(url) or [])
+    adapter = binance_data.BinancePublicKlineAdapter()
+
+    adapter.fetch_page(
+        symbol="BTCUSDT", interval="1m", start_time=0, end_time=60_000,
+        limit=1000, market="futures",
+    )
+
+    assert urls[0].startswith("https://fapi.binance.com/fapi/v1/klines?")
+
+
 def test_fetch_futures_exchange_rules_recovers_from_corrupt_cache(tmp_path):
     cache = tmp_path / "ETHUSDT.json"
     cache.write_text("{not-json", encoding="utf-8")

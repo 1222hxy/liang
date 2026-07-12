@@ -4,12 +4,13 @@ import io
 import json
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 from datetime import date, datetime, timezone
 from pathlib import Path
 from threading import Thread
-from typing import Any, Awaitable, Callable, Iterable, TypeVar
+from typing import Any, Awaitable, Callable, Iterable, Protocol, TypeVar
 
 from liang.futures_adapter import FuturesExchangeAdapter
 from liang.futures_gateway import (
@@ -20,7 +21,9 @@ from liang.network import ensure_binance_no_proxy
 from .engine.futures.risk import BUILTIN_LEVERAGE_BRACKETS, normalize_brackets
 
 BINANCE_REST_BASE_URL = "https://api.binance.com"
+BINANCE_FUTURES_REST_BASE_URL = "https://fapi.binance.com"
 BINANCE_PUBLIC_DATA_BASE_URL = "https://data.binance.vision/data/spot"
+BINANCE_FUTURES_PUBLIC_DATA_BASE_URL = "https://data.binance.vision/data/futures/um"
 BINANCE_WS_BASE_URL = "wss://stream.binance.com:9443/stream"
 
 BINANCE_RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
@@ -29,6 +32,8 @@ BINANCE_RETRY_BACKOFF_SECONDS = 1.0
 FUNDING_DEFAULT_INTERVAL_HOURS = 8
 FUNDING_PAGE_LIMIT = 1000
 MARK_KLINE_PAGE_LIMIT = 1500
+SPOT_KLINE_PAGE_LIMIT = 1000
+FUTURES_KLINE_PAGE_LIMIT = 1500
 FUTURES_RULES_CACHE_TTL_SECONDS = 24 * 60 * 60
 
 _T = TypeVar("_T")
@@ -40,6 +45,51 @@ class FundingDataUnavailableError(RuntimeError):
 
 class MarkPriceDataUnavailableError(RuntimeError):
     """Historical mark-price bars are unavailable or incomplete."""
+
+
+class PublicKlineAdapter(Protocol):
+    """Swappable boundary for public historical OHLCV pages."""
+
+    def fetch_page(
+        self,
+        *,
+        symbol: str,
+        interval: str,
+        start_time: int,
+        end_time: int,
+        limit: int,
+        market: str,
+    ) -> list[Any]: ...
+
+
+class BinancePublicKlineAdapter:
+    def fetch_page(
+        self,
+        *,
+        symbol: str,
+        interval: str,
+        start_time: int,
+        end_time: int,
+        limit: int,
+        market: str,
+    ) -> list[Any]:
+        if market == "spot":
+            base_url, path = BINANCE_REST_BASE_URL, "/api/v3/klines"
+        elif market == "futures":
+            base_url, path = BINANCE_FUTURES_REST_BASE_URL, "/fapi/v1/klines"
+        else:
+            raise ValueError("market must be 'spot' or 'futures'")
+        query = urllib.parse.urlencode({
+            "symbol": symbol,
+            "interval": interval,
+            "startTime": start_time,
+            "endTime": end_time,
+            "limit": limit,
+        })
+        payload = fetch_json(f"{base_url}{path}?{query}")
+        if not isinstance(payload, list):
+            raise ValueError("public K-line response must be a list")
+        return payload
 
 
 def _parse_retry_after_seconds(value: str | None) -> float | None:
@@ -487,6 +537,100 @@ def _mark_interval_ms(interval: str) -> int:
         raise ValueError(f"unsupported mark-price interval: {interval}") from exc
 
 
+def _normalize_public_kline_rows(rows: list[Any], symbol: str) -> list[dict[str, Any]]:
+    normalized: list[dict[str, Any]] = []
+    for row in rows:
+        if not isinstance(row, (list, tuple)) or len(row) < 10:
+            continue
+        timestamp = int(row[0]) // 1000
+        normalized.append({
+            "time": timestamp,
+            "open": float(row[1]),
+            "high": float(row[2]),
+            "low": float(row[3]),
+            "close": float(row[4]),
+            "volume": float(row[5]),
+            "quoteVolume": float(row[7]),
+            "trades": int(row[8]),
+            "takerBuyVolume": float(row[9]),
+            "symbol": symbol,
+            "interval": "1m",
+        })
+    return sorted(normalized, key=lambda item: int(item["time"]))
+
+
+def _minute_gaps(times: set[int], start: int, end: int) -> list[list[int]]:
+    gaps: list[list[int]] = []
+    gap_start: int | None = None
+    for timestamp in range(start, end + 1, 60):
+        if timestamp not in times and gap_start is None:
+            gap_start = timestamp
+        elif timestamp in times and gap_start is not None:
+            gaps.append([gap_start, timestamp - 60])
+            gap_start = None
+    if gap_start is not None:
+        gaps.append([gap_start, end])
+    return gaps
+
+
+def fetch_klines(
+    symbol: str,
+    interval: str,
+    start: int | float | str | date | datetime,
+    end: int | float | str | date | datetime,
+    *,
+    market: str = "spot",
+    adapter: PublicKlineAdapter | None = None,
+) -> dict[str, Any]:
+    """Fetch public K-lines through a swappable adapter and report all gaps."""
+    if interval != "1m":
+        raise ValueError("bar warehouse collection requires interval='1m'")
+    normalized_symbol = str(symbol).strip().upper()
+    normalized_market = str(market).strip().lower()
+    if normalized_market not in {"spot", "futures"}:
+        raise ValueError("market must be 'spot' or 'futures'")
+    start_seconds = ((_funding_time_ms(start) + 59_999) // 60_000) * 60
+    end_seconds = (_funding_time_ms(end) // 60_000) * 60
+    if end_seconds < start_seconds:
+        return {"rows": [], "missingRanges": [], "market": normalized_market}
+    boundary = adapter or BinancePublicKlineAdapter()
+    limit = (
+        SPOT_KLINE_PAGE_LIMIT
+        if normalized_market == "spot"
+        else FUTURES_KLINE_PAGE_LIMIT
+    )
+    cursor = start_seconds * 1000
+    end_ms = end_seconds * 1000
+    by_time: dict[int, dict[str, Any]] = {}
+    while cursor <= end_ms:
+        raw = boundary.fetch_page(
+            symbol=normalized_symbol,
+            interval=interval,
+            start_time=cursor,
+            end_time=end_ms,
+            limit=limit,
+            market=normalized_market,
+        )
+        page = [
+            row for row in _normalize_public_kline_rows(raw, normalized_symbol)
+            if cursor // 1000 <= int(row["time"]) <= end_seconds
+        ]
+        if not page:
+            break
+        for row in page:
+            by_time[int(row["time"])] = row
+        last_time = int(page[-1]["time"])
+        if last_time * 1000 < cursor:
+            raise RuntimeError("public K-line pagination did not advance")
+        cursor = (last_time + 60) * 1000
+    rows = [by_time[key] for key in sorted(by_time)]
+    return {
+        "rows": rows,
+        "missingRanges": _minute_gaps(set(by_time), start_seconds, end_seconds),
+        "market": normalized_market,
+    }
+
+
 def _validate_mark_range(
     rows: list[dict[str, Any]],
     start: int,
@@ -780,6 +924,8 @@ def load_multi_symbol_market_data(
     include_mark_prices: bool = True,
     include_brackets: bool = True,
     include_rules: bool = True,
+    use_warehouse: bool = False,
+    warehouse_market: str = "spot",
 ) -> dict[str, dict[str, Any]]:
     """Load existing USD-M datasets once per symbol in dictionary order."""
     start_date = datetime.fromtimestamp(
@@ -793,19 +939,42 @@ def load_multi_symbol_market_data(
         raise ValueError("symbols must contain at least one non-empty symbol")
     result: dict[str, dict[str, Any]] = {}
     for symbol in normalized:
-        kline_dir = output_dir / "binance" / "klines" / symbol / interval
-        paths = [
-            download_public_zip(
-                dataset="klines", symbol=symbol, interval=interval,
-                day=day, output_dir=kline_dir,
+        if use_warehouse:
+            from .bar_collector import on_demand
+            from .warehouse import load_bars, parquet_files
+
+            start_time = int(datetime.combine(start_date, datetime.min.time(), tzinfo=timezone.utc).timestamp())
+            end_time = int(datetime.combine(end_date, datetime.max.time(), tzinfo=timezone.utc).timestamp()) // 60 * 60
+            collected = on_demand(
+                symbol, start_time, end_time,
+                root=output_dir / "bars", market=warehouse_market,
             )
-            for day in date_range(start_date, end_date)
-        ]
-        bars_by_time: dict[int, dict[str, Any]] = {}
-        for path in paths:
-            for bar in _read_kline_zip(path, symbol=symbol, interval=interval):
-                bars_by_time[int(bar["time"])] = bar
-        bars = [bars_by_time[key] for key in sorted(bars_by_time)]
+            if collected["missingRanges"]:
+                raise ValueError(
+                    f"Warehouse remains incomplete for {symbol}: {collected['missingRanges']}"
+                )
+            bars = load_bars(
+                symbol, interval, start_time, end_time,
+                root=output_dir / "bars", market=warehouse_market,
+            )
+            paths = parquet_files(
+                symbol, start_time, end_time,
+                root=output_dir / "bars", market=warehouse_market,
+            )
+        else:
+            kline_dir = output_dir / "binance" / "klines" / symbol / interval
+            paths = [
+                download_public_zip(
+                    dataset="klines", symbol=symbol, interval=interval,
+                    day=day, output_dir=kline_dir,
+                )
+                for day in date_range(start_date, end_date)
+            ]
+            bars_by_time: dict[int, dict[str, Any]] = {}
+            for path in paths:
+                for bar in _read_kline_zip(path, symbol=symbol, interval=interval):
+                    bars_by_time[int(bar["time"])] = bar
+            bars = [bars_by_time[key] for key in sorted(bars_by_time)]
         if not bars:
             raise ValueError(f"No price bars found for {symbol} {interval}")
         data_start = int(bars[0]["time"])
@@ -854,6 +1023,9 @@ def _read_kline_zip(path: Path, *, symbol: str, interval: str) -> list[dict[str,
                     "time": timestamp, "open": float(raw[1]),
                     "high": float(raw[2]), "low": float(raw[3]),
                     "close": float(raw[4]), "volume": float(raw[5]),
+                    "quoteVolume": float(raw[7]) if len(raw) > 7 else 0.0,
+                    "trades": int(raw[8]) if len(raw) > 8 else 0,
+                    "takerBuyVolume": float(raw[9]) if len(raw) > 9 else 0.0,
                     "symbol": symbol, "interval": interval,
                 })
     return rows
@@ -865,23 +1037,34 @@ def download_public_zip(
     day: date,
     output_dir: Path,
     interval: str | None = None,
+    market: str = "spot",
 ) -> Path:
     symbol = symbol.upper()
     output_dir.mkdir(parents=True, exist_ok=True)
 
+    normalized_market = str(market).strip().lower()
+    if normalized_market not in {"spot", "futures"}:
+        raise ValueError("market must be 'spot' or 'futures'")
+    base_url = (
+        BINANCE_PUBLIC_DATA_BASE_URL
+        if normalized_market == "spot"
+        else BINANCE_FUTURES_PUBLIC_DATA_BASE_URL
+    )
     if dataset == "klines":
         if not interval:
             raise ValueError("klines downloads require --interval")
         name = f"{symbol}-{interval}-{day:%Y-%m-%d}.zip"
-        url = f"{BINANCE_PUBLIC_DATA_BASE_URL}/daily/klines/{symbol}/{interval}/{name}"
+        url = f"{base_url}/daily/klines/{symbol}/{interval}/{name}"
     elif dataset in {"aggTrades", "trades"}:
         name = f"{symbol}-{dataset}-{day:%Y-%m-%d}.zip"
-        url = f"{BINANCE_PUBLIC_DATA_BASE_URL}/daily/{dataset}/{symbol}/{name}"
+        url = f"{base_url}/daily/{dataset}/{symbol}/{name}"
     else:
         raise ValueError("dataset must be one of: klines, aggTrades, trades")
 
     ensure_binance_no_proxy()
     path = output_dir / name
+    if path.is_file() and path.stat().st_size:
+        return path
     request = urllib.request.Request(url, headers={"User-Agent": "liang/0.1"})
     with _urlopen_with_retry(request, timeout=60) as response:
         path.write_bytes(response.read())

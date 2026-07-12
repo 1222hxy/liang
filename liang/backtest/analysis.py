@@ -350,6 +350,8 @@ def generate_analysis_bundle(
     reports_root: Path,
     data_root: Path,
     use_binance_data: bool = True,
+    use_warehouse_data: bool = False,
+    local_data_path: Path | None = None,
     strategies: list[str] | None = None,
     custom_strategies: list[dict[str, Any]] | None = None,
     universe: str | Iterable[str] | None = None,
@@ -373,26 +375,63 @@ def generate_analysis_bundle(
     )
     funding_data = None
     risk_data = None
-    if len(symbols) > 1 and use_binance_data:
-        loaded = load_multi_symbol_market_data(
-            symbols,
-            interval=interval,
-            start=start_date,
-            end=end_date,
-            output_dir=data_root,
-            include_funding=requires_futures_data,
-            include_mark_prices=requires_futures_data,
-            include_brackets=requires_futures_data,
-            include_rules=requires_futures_data,
-        )
+    if local_data_path is not None:
+        if len(symbols) > 1:
+            raise ValueError("A single local K-line dataset supports one symbol per backtest.")
+        if local_data_path.suffix.lower() == ".zip":
+            bars = read_klines_from_zip(local_data_path, symbol=symbol, interval=interval)
+        elif local_data_path.suffix.lower() == ".csv":
+            bars = read_standard_kline_csv(local_data_path, symbol=symbol, interval=interval)
+        else:
+            raise ValueError("Local K-line replay supports .csv and .zip files only.")
+        start_ts = int(datetime.strptime(start_date, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp())
+        end_ts = int(datetime.strptime(end_date, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp()) + 86400
+        bars = [item for item in bars if start_ts <= int(item["time"]) < end_ts]
+        data_files = [local_data_path.as_posix()]
+        mode = "local-kline"
+        fallback_reason = None
+    elif len(symbols) > 1 and (use_binance_data or use_warehouse_data):
+        warehouse_error = None
+        try:
+            loaded = load_multi_symbol_market_data(
+                symbols,
+                interval=interval,
+                start=start_date,
+                end=end_date,
+                output_dir=data_root,
+                include_funding=requires_futures_data,
+                include_mark_prices=requires_futures_data,
+                include_brackets=requires_futures_data,
+                include_rules=requires_futures_data,
+                use_warehouse=use_warehouse_data,
+                warehouse_market="futures" if requires_futures_data else "spot",
+            )
+        except Exception as exc:
+            if not use_warehouse_data:
+                raise
+            warehouse_error = str(exc)
+            loaded = load_multi_symbol_market_data(
+                symbols,
+                interval=interval,
+                start=start_date,
+                end=end_date,
+                output_dir=data_root,
+                include_funding=requires_futures_data,
+                include_mark_prices=requires_futures_data,
+                include_brackets=requires_futures_data,
+                include_rules=requires_futures_data,
+            )
         bars, data_files, funding_data, risk_data = _multi_market_inputs(
             loaded, symbol
         )
         if not requires_futures_data:
             funding_data = None
             risk_data = None
-        mode = "binance-download"
-        fallback_reason = None
+        mode = "warehouse" if warehouse_error is None and use_warehouse_data else "binance-download"
+        fallback_reason = (
+            f"Warehouse load failed; used public archive fallback: {warehouse_error}"
+            if warehouse_error else None
+        )
     elif len(symbols) > 1:
         bars = {
             item: build_mock_price_bars(
@@ -414,9 +453,11 @@ def generate_analysis_bundle(
             end_date=end_date,
             data_root=data_root,
             use_binance_data=use_binance_data,
+            use_warehouse_data=use_warehouse_data,
+            warehouse_market="futures" if requires_futures_data else "spot",
         )
     reports_root.mkdir(parents=True, exist_ok=True)
-    if funding_data is None and mode == "binance-download" and requires_futures_data:
+    if funding_data is None and mode in {"binance-download", "warehouse"} and requires_futures_data:
         primary_bars = _primary_bar_series(bars, symbol)
         funding_data = fetch_funding_rates(
             symbol,
@@ -634,7 +675,13 @@ def _create_l1_strategy(strategy: dict[str, Any]) -> Any:
         from .engine.runtime.facade import load_script_strategy
 
         source, filename = _load_script_source(strategy, strategy["parameters"])
-        return load_script_strategy(source=source, filename=filename, params=strategy["parameters"])
+        params = strategy["parameters"]
+        return load_script_strategy(
+            source=source,
+            filename=filename,
+            params=params,
+            trusted=params.get("sourceKind") == "local",
+        )
     raise ValueError(
         "L1 observed replay requires a runtime or script strategy with on_bar/on_market_event"
     )
@@ -650,6 +697,8 @@ def generate_validation_bundle(
     reports_root: Path,
     data_root: Path,
     use_binance_data: bool = True,
+    use_warehouse_data: bool = False,
+    local_data_path: Path | None = None,
     strategies: list[str] | None = None,
     custom_strategies: list[dict[str, Any]] | None = None,
     universe: str | Iterable[str] | None = None,
@@ -673,26 +722,63 @@ def generate_validation_bundle(
     )
     funding_data = None
     risk_data = None
-    if len(symbols) > 1 and use_binance_data:
-        loaded = load_multi_symbol_market_data(
-            symbols,
-            interval=interval,
-            start=start_date,
-            end=end_date,
-            output_dir=data_root,
-            include_funding=requires_futures_data,
-            include_mark_prices=requires_futures_data,
-            include_brackets=requires_futures_data,
-            include_rules=requires_futures_data,
-        )
+    if local_data_path is not None:
+        if len(symbols) > 1:
+            raise ValueError("A single local K-line dataset supports one symbol per validation.")
+        if local_data_path.suffix.lower() == ".zip":
+            bars = read_klines_from_zip(local_data_path, symbol=symbol, interval=interval)
+        elif local_data_path.suffix.lower() == ".csv":
+            bars = read_standard_kline_csv(local_data_path, symbol=symbol, interval=interval)
+        else:
+            raise ValueError("Local K-line replay supports .csv and .zip files only.")
+        start_ts = int(datetime.strptime(start_date, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp())
+        end_ts = int(datetime.strptime(end_date, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp()) + 86400
+        bars = [item for item in bars if start_ts <= int(item["time"]) < end_ts]
+        data_files = [local_data_path.as_posix()]
+        mode = "local-kline"
+        fallback_reason = None
+    elif len(symbols) > 1 and (use_binance_data or use_warehouse_data):
+        warehouse_error = None
+        try:
+            loaded = load_multi_symbol_market_data(
+                symbols,
+                interval=interval,
+                start=start_date,
+                end=end_date,
+                output_dir=data_root,
+                include_funding=requires_futures_data,
+                include_mark_prices=requires_futures_data,
+                include_brackets=requires_futures_data,
+                include_rules=requires_futures_data,
+                use_warehouse=use_warehouse_data,
+                warehouse_market="futures" if requires_futures_data else "spot",
+            )
+        except Exception as exc:
+            if not use_warehouse_data:
+                raise
+            warehouse_error = str(exc)
+            loaded = load_multi_symbol_market_data(
+                symbols,
+                interval=interval,
+                start=start_date,
+                end=end_date,
+                output_dir=data_root,
+                include_funding=requires_futures_data,
+                include_mark_prices=requires_futures_data,
+                include_brackets=requires_futures_data,
+                include_rules=requires_futures_data,
+            )
         bars, data_files, funding_data, risk_data = _multi_market_inputs(
             loaded, symbol
         )
         if not requires_futures_data:
             funding_data = None
             risk_data = None
-        mode = "binance-download"
-        fallback_reason = None
+        mode = "warehouse" if warehouse_error is None and use_warehouse_data else "binance-download"
+        fallback_reason = (
+            f"Warehouse load failed; used public archive fallback: {warehouse_error}"
+            if warehouse_error else None
+        )
     elif len(symbols) > 1:
         bars = {
             item: build_mock_price_bars(
@@ -714,9 +800,11 @@ def generate_validation_bundle(
             end_date=end_date,
             data_root=data_root,
             use_binance_data=use_binance_data,
+            use_warehouse_data=use_warehouse_data,
+            warehouse_market="futures" if requires_futures_data else "spot",
         )
     reports_root.mkdir(parents=True, exist_ok=True)
-    if funding_data is None and mode == "binance-download" and requires_futures_data:
+    if funding_data is None and mode in {"binance-download", "warehouse"} and requires_futures_data:
         primary_bars = _primary_bar_series(bars, symbol)
         funding_data = fetch_funding_rates(
             symbol,
@@ -832,6 +920,7 @@ def list_hft_datasets(data_root: Path) -> list[dict[str, Any]]:
 
 def dataset_inventory(data_root: Path) -> dict[str, Any]:
     from liang.marketdata.l1 import inventory_l1_datasets
+    from .warehouse import inventory as warehouse_inventory
 
     def collect_raw_feeds(root: Path) -> list[dict[str, Any]]:
         root.mkdir(parents=True, exist_ok=True)
@@ -877,6 +966,7 @@ def dataset_inventory(data_root: Path) -> dict[str, Any]:
         "hftDatasets": [],
         "l1Datasets": inventory_l1_datasets(data_root / "l1"),
         "rawFeeds": collect_raw_feeds(data_root / "binance" / "raw"),
+        "warehouseBars": warehouse_inventory(data_root / "bars"),
         "binanceKlines": list_binance_kline_zips(data_root),
         "csvKlines": list_csv_kline_files(data_root),
     }
@@ -2022,7 +2112,7 @@ def build_analysis_report(
         "configSnapshot": snapshot,
         "logs": logs,
         "meta": {
-            "mock": source_mode != "binance-download",
+            "mock": source_mode == "mock",
             "engine": "liang-bar-engine-v2",
             "engineFeatures": [
                 "next-open-execution",
@@ -2032,7 +2122,11 @@ def build_analysis_report(
                 "percent-fixed-volume-slippage",
                 "exposure-and-total-exposure-caps",
             ],
-            "downloadedFrom": "https://data.binance.vision" if source_mode == "binance-download" else "synthetic",
+            "downloadedFrom": (
+                "https://data.binance.vision"
+                if source_mode == "binance-download"
+                else "local-parquet" if source_mode == "warehouse" else "synthetic"
+            ),
             "tags": [symbol, interval, strategy["id"], strategy["parameterSetId"]],
         },
     }
@@ -2412,13 +2506,14 @@ def build_config_snapshot(
             "strategyId": strategy_id,
             "strategyName": strategy_name,
             "strategyVersion": "v1",
-            "strategyHash": stable_hash({"id": strategy_id, "params": strategy_params}),
+            "strategyHash": strategy_params.get("sourceSha256")
+            or stable_hash({"id": strategy_id, "params": strategy_params}),
             "params": strategy_params,
         },
         "dataset": {
             "datasetId": stable_hash({"symbol": symbol, "interval": interval, "files": data_files})[:16],
             "datasetVersion": stable_hash({"files": data_files, "start": start_time, "end": end_time})[:16],
-            "exchange": "Binance" if source_mode == "binance-download" else "Local",
+            "exchange": "Binance" if source_mode in {"binance-download", "warehouse"} else "Local",
             "marketType": "spot",
             "symbol": symbol,
             "timeframe": interval,
@@ -3196,7 +3291,12 @@ def _simulate_script_strategy(
     # are the user's, not the engine's — surface them as a clean ValueError so the
     # API returns a 400 with the reason, never a 500.
     try:
-        engine_strategy = load_script_strategy(source=source, filename=filename, params=params)
+        engine_strategy = load_script_strategy(
+            source=source,
+            filename=filename,
+            params=params,
+            trusted=params.get("sourceKind") == "local",
+        )
     except (SyntaxError, ImportError, ValueError, TypeError, NameError) as exc:
         raise ValueError(f"策略脚本加载失败：{exc}") from exc
 
@@ -3653,8 +3753,37 @@ def load_price_bars(
     end_date: str,
     data_root: Path,
     use_binance_data: bool,
+    use_warehouse_data: bool = False,
+    warehouse_market: str = "spot",
 ) -> tuple[list[dict[str, Any]], list[str], str, str | None]:
-    if use_binance_data:
+    fallback_reason = None
+    if use_warehouse_data:
+        try:
+            from .bar_collector import on_demand
+            from .warehouse import load_bars, parquet_files
+
+            start_time = int(datetime.strptime(start_date, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp())
+            end_time = int(datetime.strptime(end_date, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp()) + 86400 - 60
+            collected = on_demand(
+                symbol, start_time, end_time,
+                root=data_root / "bars", market=warehouse_market,
+            )
+            if collected["missingRanges"]:
+                raise ValueError(f"remaining gaps: {collected['missingRanges']}")
+            bars = load_bars(
+                symbol, interval, start_time, end_time,
+                root=data_root / "bars", market=warehouse_market,
+            )
+            if not bars:
+                raise ValueError("warehouse returned no complete bars")
+            files = parquet_files(
+                symbol, start_time, end_time,
+                root=data_root / "bars", market=warehouse_market,
+            )
+            return bars, [path.as_posix() for path in files], "warehouse", None
+        except Exception as exc:
+            fallback_reason = f"Warehouse load failed: {exc}"
+    if use_binance_data or use_warehouse_data:
         try:
             zip_paths = []
             output_dir = data_root / "binance" / "klines" / symbol.upper() / interval
@@ -3674,12 +3803,13 @@ def load_price_bars(
             if bars:
                 deduped = {item["time"]: item for item in bars}
                 ordered = [deduped[key] for key in sorted(deduped)]
-                return ordered, [str(path.as_posix()) for path in zip_paths], "binance-download", None
-            fallback_reason = "Binance public kline download returned no bars for the requested range."
+                return ordered, [str(path.as_posix()) for path in zip_paths], "binance-download", fallback_reason
+            archive_reason = "Binance public kline download returned no bars for the requested range."
         except Exception as exc:
-            fallback_reason = f"Binance public kline download failed: {exc}"
-    else:
-        fallback_reason = None
+            archive_reason = f"Binance public kline download failed: {exc}"
+        fallback_reason = "; ".join(
+            item for item in [fallback_reason, archive_reason] if item
+        )
     bars = build_mock_price_bars(symbol=symbol, interval=interval, start_date=start_date, end_date=end_date)
     return bars, [], "mock", fallback_reason
 

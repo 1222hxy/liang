@@ -63,11 +63,12 @@ def _safe_builtins() -> dict[str, Any]:
 
 
 def load_script_strategy(*, source: str, filename: str = "<strategy>",
-                         params: dict[str, Any] | None = None) -> ScriptStrategy:
+                         params: dict[str, Any] | None = None,
+                         trusted: bool = False) -> ScriptStrategy:
     """Compile a script-style strategy file and return a runnable ``ScriptStrategy``."""
     runtime = FacadeRuntime(params)
     ns = build_namespace(runtime)
-    ns["__builtins__"] = _safe_builtins()
+    ns["__builtins__"] = _builtins.__dict__ if trusted else _safe_builtins()
     ns["__name__"] = "script_strategy"
 
     code = compile(source, filename, "exec")

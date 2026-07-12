@@ -8,7 +8,7 @@ describe('CsvImportResult', () => {
     const result: UploadCsvResponse = {
       dataset: { name: 'custom-btc.csv', path: 'data/csv/klines/BTCUSDT/1h/custom-btc.csv' },
       fieldMapping: { timestamp: 'open_time', open: 'open', close: 'close' },
-      inventory: { binanceKlines: [], csvKlines: [], hftDatasets: [], l1Datasets: [], rawFeeds: [] },
+      inventory: { binanceKlines: [], csvKlines: [], hftDatasets: [], l1Datasets: [], rawFeeds: [], warehouseBars: [] },
       preview: [
         { open_time: '2026-07-01T00:00:00Z', open: 100, close: 105 },
         { open_time: '2026-07-01T01:00:00Z', open: 105, close: 108 },

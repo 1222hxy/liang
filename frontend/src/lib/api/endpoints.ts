@@ -14,12 +14,14 @@ import {
   l1DatasetValidationSchema,
   l1DatasetsResponseSchema,
   l1WatchlistResponseSchema,
+  localStrategiesResponseSchema,
   prepareDataResponseSchema,
   strategiesResponseSchema,
   uploadCsvResponseSchema,
 } from '@/schemas'
 import type {
   AnalysisExportFormat,
+  BarWarehouseSyncRequest,
   CreateBacktestRequest,
   GenerateAnalysisSampleRequest,
   L1DatasetValidateRequest,
@@ -36,6 +38,7 @@ export const healthApi = {
 export const backtestsApi = {
   list: (signal?: AbortSignal) => apiGet('/api/backtests', backtestsResponseSchema, undefined, signal),
   strategies: (signal?: AbortSignal) => apiGet('/api/backtests/strategies', strategiesResponseSchema, undefined, signal),
+  localStrategies: (signal?: AbortSignal) => apiGet('/api/strategies/local', localStrategiesResponseSchema, undefined, signal),
   create: (request: CreateBacktestRequest, signal?: AbortSignal) => apiPost('/api/backtests', request, backtestTaskCreatedSchema, signal),
   validate: (request: CreateBacktestRequest, signal?: AbortSignal) => apiPost('/api/backtests/validate', request, backtestTaskCreatedSchema, signal),
   status: (id: string, signal?: AbortSignal) => apiGet(`/api/backtests/${encodeURIComponent(id)}/status`, backtestTaskStatusSchema, undefined, signal),
@@ -60,4 +63,8 @@ export const l1Api = {
   validate: (request: L1DatasetValidateRequest, signal?: AbortSignal) => apiPost('/api/market-data/l1/validate', request, l1DatasetValidationSchema, signal),
   collector: (signal?: AbortSignal) => apiGet('/api/market-data/l1/collector', l1CollectorStatusSchema, undefined, signal),
   updateWatchlist: (request: L1WatchlistRequest, signal?: AbortSignal) => apiPut('/api/market-data/l1/collector/watchlist', request, l1WatchlistResponseSchema, signal),
+}
+
+export const barsApi = {
+  sync: (request: BarWarehouseSyncRequest, signal?: AbortSignal) => apiPost('/api/market-data/bars/sync', request, backtestTaskCreatedSchema, signal),
 }

@@ -1,5 +1,5 @@
 import { Activity, CheckCircle2, Database, FileUp, HardDriveDownload, RefreshCw, Save, SearchCheck, ServerCog, XCircle } from 'lucide-react'
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { toast } from 'sonner'
 import { PageHeader } from '@/components/layout/page-header'
 import { StatTile } from '@/components/layout/stat-tile'
@@ -11,11 +11,11 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
-import { useDatasetsQuery, useL1CollectorQuery, usePrepareDataMutation, useUpdateL1WatchlistMutation, useUploadCsvMutation, useValidateL1DatasetMutation } from '@/lib/api'
+import { useBacktestStatusQuery, useBarWarehouseSyncMutation, useDatasetsQuery, useL1CollectorQuery, usePrepareDataMutation, useUpdateL1WatchlistMutation, useUploadCsvMutation, useValidateL1DatasetMutation } from '@/lib/api'
 import { formatNumber, statusLabel } from '@/lib/format'
 import type { KlineInterval } from '@/types'
 import { CsvImportResult } from './csv-import-result'
-import { DatasetInventoryTable, rowsFromDatasetInventory } from './dataset-inventory-table'
+import { DatasetInventoryTable, rowsFromDatasetInventory, type DatasetInventoryRow } from './dataset-inventory-table'
 
 export function DataPage() {
   const datasets = useDatasetsQuery()
@@ -24,6 +24,10 @@ export function DataPage() {
   const prepare = usePrepareDataMutation()
   const validateL1 = useValidateL1DatasetMutation()
   const updateWatchlist = useUpdateL1WatchlistMutation()
+  const syncWarehouse = useBarWarehouseSyncMutation()
+  const [syncTaskId, setSyncTaskId] = useState('')
+  const [syncingPath, setSyncingPath] = useState('')
+  const syncTask = useBacktestStatusQuery(syncTaskId, Boolean(syncTaskId))
   const [csvFile, setCsvFile] = useState<File | null>(null)
   const [csvSymbol, setCsvSymbol] = useState('BTCUSDT')
   const [csvInterval, setCsvInterval] = useState<KlineInterval>('1h')
@@ -32,8 +36,60 @@ export function DataPage() {
   const [prepareStart, setPrepareStart] = useState('')
   const [prepareEnd, setPrepareEnd] = useState('')
   const [watchlist, setWatchlist] = useState('')
+  const [barSymbol, setBarSymbol] = useState('BTCUSDT')
+  const [barMarket, setBarMarket] = useState<'spot' | 'futures'>('spot')
+  const [barMode, setBarMode] = useState<'increment' | 'backfill'>('increment')
+  const [barStart, setBarStart] = useState('')
+  const [barEnd, setBarEnd] = useState('')
   const inventoryRows = useMemo(() => rowsFromDatasetInventory(datasets.data?.inventory), [datasets.data?.inventory])
   const collectorWatchlist = watchlist || collector.data?.watchlist?.join(', ') || ''
+
+  useEffect(() => {
+    if (syncTask.data?.status === 'completed') {
+      toast.success(syncTask.data.message)
+      void datasets.refetch()
+      setSyncTaskId('')
+      setSyncingPath('')
+    } else if (syncTask.data?.status === 'failed' || syncTask.data?.status === 'cancelled') {
+      toast.error(syncTask.data.message)
+      setSyncTaskId('')
+      setSyncingPath('')
+    }
+  }, [datasets, syncTask.data?.message, syncTask.data?.status])
+
+  async function startWarehouseSync(request: { symbol: string; startTime: string | number; endTime?: string | number; market: 'spot' | 'futures'; mode: 'increment' | 'backfill' }, path = '') {
+    try {
+      const task = await syncWarehouse.mutateAsync(request)
+      setSyncTaskId(task.backtestId)
+      setSyncingPath(path)
+      toast.info('Bar 仓库同步任务已创建。')
+    } catch (error) {
+      setSyncingPath('')
+      toast.error(error instanceof Error ? error.message : 'Bar 仓库同步失败。')
+    }
+  }
+
+  function syncWarehouseRow(row: DatasetInventoryRow) {
+    const lastTime = Number(row.item.lastTime || 0)
+    if (!lastTime) return toast.error('该仓库条目没有可用的覆盖终点。')
+    void startWarehouseSync({
+      symbol: row.item.symbol || '',
+      startTime: lastTime + 60,
+      market: row.item.marketType === 'futures' ? 'futures' : 'spot',
+      mode: 'increment',
+    }, row.item.path)
+  }
+
+  function syncWarehouseRange() {
+    if (!barStart || (barMode === 'backfill' && !barEnd)) return toast.error('请选择完整的数据区间。')
+    void startWarehouseSync({
+      symbol: barSymbol.trim().toUpperCase(),
+      startTime: barStart,
+      ...(barEnd ? { endTime: barEnd } : {}),
+      market: barMarket,
+      mode: barMode,
+    })
+  }
 
   async function uploadCsv() {
     if (!csvFile) return toast.error('请先选择 CSV 文件。')
@@ -70,12 +126,13 @@ export function DataPage() {
 
         <TabsContent value="inventory" className="space-y-[var(--section-gap)]">
           {datasets.error ? <Alert variant="destructive"><XCircle className="size-4" /><AlertTitle>无法读取数据清单</AlertTitle><AlertDescription>{datasets.error.message}</AlertDescription></Alert> : null}
-          <DatasetInventoryTable isLoading={datasets.isLoading} rows={inventoryRows} />
+          <DatasetInventoryTable isLoading={datasets.isLoading} onSyncWarehouse={syncWarehouseRow} rows={inventoryRows} syncingPath={syncingPath} />
         </TabsContent>
 
         <TabsContent value="import" className="grid gap-[var(--section-gap)] xl:grid-cols-2">
           <Card className="shadow-none"><CardHeader><CardTitle className="flex items-center gap-2 text-base"><FileUp className="size-4 text-info" />导入 CSV</CardTitle><CardDescription>上传本地 K 线数据，文件内容仅发送到配置的量化服务。</CardDescription></CardHeader><CardContent className="space-y-5"><div className="grid gap-2"><Label htmlFor="csv-file">CSV 文件</Label><Input id="csv-file" type="file" accept=".csv,text/csv" onChange={(event) => setCsvFile(event.target.files?.[0] ?? null)} /></div><div className="grid gap-4 sm:grid-cols-2"><div className="grid gap-2"><Label htmlFor="csv-symbol">标的</Label><Input id="csv-symbol" value={csvSymbol} onChange={(event) => setCsvSymbol(event.target.value)} className="font-mono uppercase" /></div><IntervalSelect value={csvInterval} onChange={setCsvInterval} /></div><Button onClick={uploadCsv} disabled={upload.isPending || !csvFile}>{upload.isPending ? '导入中…' : '导入数据集'}<FileUp className="size-4" /></Button></CardContent></Card>
           <Card className="shadow-none"><CardHeader><CardTitle className="flex items-center gap-2 text-base"><HardDriveDownload className="size-4 text-success" />适配器数据准备</CardTitle><CardDescription>请求后端数据适配器准备指定区间，不由浏览器直接访问外部服务。</CardDescription></CardHeader><CardContent className="space-y-5"><div className="grid gap-4 sm:grid-cols-2"><div className="grid gap-2"><Label htmlFor="prepare-symbol">标的</Label><Input id="prepare-symbol" value={prepareSymbol} onChange={(event) => setPrepareSymbol(event.target.value)} className="font-mono uppercase" /></div><IntervalSelect value={prepareInterval} onChange={setPrepareInterval} /></div><div className="grid gap-4 sm:grid-cols-2"><div className="grid gap-2"><Label htmlFor="prepare-start">开始日期</Label><Input id="prepare-start" type="date" value={prepareStart} onChange={(event) => setPrepareStart(event.target.value)} /></div><div className="grid gap-2"><Label htmlFor="prepare-end">结束日期</Label><Input id="prepare-end" type="date" value={prepareEnd} onChange={(event) => setPrepareEnd(event.target.value)} /></div></div><Button onClick={prepareData} disabled={prepare.isPending}>{prepare.isPending ? '准备中…' : '准备数据'}<HardDriveDownload className="size-4" /></Button></CardContent></Card>
+          <Card className="shadow-none"><CardHeader><CardTitle className="flex items-center gap-2 text-base"><Database className="size-4 text-info" />1min 仓库同步</CardTitle><CardDescription>按区间回补归档，或通过公共 REST 增量补齐缺口。</CardDescription></CardHeader><CardContent className="space-y-5"><div className="grid gap-4 sm:grid-cols-3"><div className="grid gap-2"><Label htmlFor="bar-symbol">标的</Label><Input id="bar-symbol" value={barSymbol} onChange={(event) => setBarSymbol(event.target.value)} className="font-mono uppercase" /></div><div className="grid gap-2"><Label>市场</Label><Select value={barMarket} onValueChange={(value) => setBarMarket(value as 'spot' | 'futures')}><SelectTrigger><SelectValue /></SelectTrigger><SelectContent><SelectItem value="spot">现货</SelectItem><SelectItem value="futures">U 本位合约</SelectItem></SelectContent></Select></div><div className="grid gap-2"><Label>模式</Label><Select value={barMode} onValueChange={(value) => setBarMode(value as 'increment' | 'backfill')}><SelectTrigger><SelectValue /></SelectTrigger><SelectContent><SelectItem value="increment">增量补缺</SelectItem><SelectItem value="backfill">归档回补</SelectItem></SelectContent></Select></div></div><div className="grid gap-4 sm:grid-cols-2"><div className="grid gap-2"><Label htmlFor="bar-start">开始日期</Label><Input id="bar-start" type="date" value={barStart} onChange={(event) => setBarStart(event.target.value)} /></div><div className="grid gap-2"><Label htmlFor="bar-end">结束日期</Label><Input id="bar-end" type="date" value={barEnd} onChange={(event) => setBarEnd(event.target.value)} /></div></div><Button onClick={syncWarehouseRange} disabled={syncWarehouse.isPending || Boolean(syncTaskId)}><RefreshCw className={syncTaskId ? 'size-4 animate-spin' : 'size-4'} />{syncTaskId ? syncTask.data?.message || '同步中…' : barMode === 'backfill' ? '开始回补' : '开始同步'}</Button></CardContent></Card>
           {upload.data ? <CsvImportResult result={upload.data} /> : null}
         </TabsContent>
 

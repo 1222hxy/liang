@@ -47,6 +47,41 @@ def test_health_reports_demo_environment():
     assert payload["baseUrl"] == "https://demo-api.binance.com"
 
 
+def test_bar_warehouse_sync_reuses_task_status_and_stream(monkeypatch):
+    BACKTEST_TASKS.clear()
+    monkeypatch.setattr(
+        "liang.backtest.bar_collector.on_demand",
+        lambda *args, **kwargs: {
+            "writtenRows": 3,
+            "missingRanges": [],
+            "months": ["2026-07"],
+        },
+    )
+    with TestClient(app) as client:
+        created = client.post(
+            "/api/market-data/bars/sync",
+            json={
+                "symbol": "BTCUSDT",
+                "startTime": "2026-07-01",
+                "endTime": "2026-07-01",
+                "market": "spot",
+                "mode": "increment",
+            },
+        )
+        assert created.status_code == 200
+        task_id = created.json()["backtestId"]
+        body = client.get(f"/api/backtests/{task_id}/stream").text
+        status = client.get(f"/api/backtests/{task_id}/status").json()
+
+        assert "event: completed" in body
+        assert status["status"] == "completed"
+        assert status["processedBars"] == 3
+        assert all(
+            item["backtestId"] != task_id
+            for item in client.get("/api/backtests").json()["items"]
+        )
+
+
 def test_binance_coverage_lists_backend_data_sources():
     client = TestClient(app)
 

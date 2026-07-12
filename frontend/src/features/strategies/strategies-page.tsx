@@ -1,4 +1,4 @@
-import { ArrowRight, Bot, CheckCircle2, Layers3, RefreshCw, Search } from 'lucide-react'
+import { ArrowRight, Bot, CheckCircle2, FileCode2, RefreshCw, Search } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { PageHeader } from '@/components/layout/page-header'
@@ -14,8 +14,10 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Skeleton } from '@/components/ui/skeleton'
-import { useStrategiesQuery } from '@/lib/api'
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import { useLocalStrategiesQuery, useStrategiesQuery } from '@/lib/api'
 import type { BacktestStrategy } from '@/types'
+import { LocalStrategiesTable } from './local-strategies-table'
 
 type MarketFilter = 'all' | 'spot' | 'futures' | 'runtime'
 
@@ -115,6 +117,8 @@ function createExperimentPath(strategy: BacktestStrategy) {
 
 export function StrategiesPage() {
   const strategiesQuery = useStrategiesQuery()
+  const localStrategiesQuery = useLocalStrategiesQuery()
+  const [catalogTab, setCatalogTab] = useState('local')
   const [search, setSearch] = useState('')
   const [marketFilter, setMarketFilter] = useState<MarketFilter>('all')
   const strategies = useMemo(() => strategiesQuery.data?.strategies ?? [], [strategiesQuery.data?.strategies])
@@ -128,52 +132,67 @@ export function StrategiesPage() {
   }, [marketFilter, search, strategies])
 
   const runtimeCount = strategies.filter((strategy) => strategy.interface === 'runtime').length
-  const parameterSetCount = new Set(strategies.map((strategy) => strategy.parameterSetId).filter(Boolean)).size
+  const localStrategies = localStrategiesQuery.data?.strategies ?? []
+  const validLocalCount = localStrategies.filter((strategy) => strategy.syntaxOk).length
 
   return (
     <WorkspacePage>
       <PageHeader title="策略中心" actions={<Button asChild><Link to="/experiments/new">新建空白实验<ArrowRight data-icon="inline-end" /></Link></Button>} />
 
-      {!strategiesQuery.isLoading && !strategiesQuery.error ? (
+      {!localStrategiesQuery.isLoading && !localStrategiesQuery.error && !strategiesQuery.isLoading && !strategiesQuery.error ? (
         <section className="grid gap-3 sm:grid-cols-3" aria-label="策略目录摘要">
-          <StatTile icon={Layers3} label="可用策略" value={strategies.length} tone="success" />
-          <StatTile icon={Bot} label="运行时策略" value={runtimeCount} tone="violet" />
-          <StatTile icon={CheckCircle2} label="参数方案" value={parameterSetCount} tone="info" />
+          <StatTile icon={FileCode2} label="本地策略" value={localStrategies.length} tone="info" />
+          <StatTile icon={CheckCircle2} label="语法通过" value={validLocalCount} tone="success" />
+          <StatTile icon={Bot} label="内置策略" value={strategies.length} tone="violet" />
         </section>
       ) : null}
 
-      <SectionToolbar
-        title="策略目录"
-        description={`${filteredStrategies.length} / ${strategies.length} 个策略`}
-        actions={(
-          <>
-            <div className="relative w-full sm:w-72">
-              <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" aria-hidden="true" />
-              <Label htmlFor="strategy-search" className="sr-only">搜索策略</Label>
-              <Input id="strategy-search" value={search} onChange={(event) => setSearch(event.target.value)} placeholder="搜索名称、说明或策略标识" className="pl-8" />
-            </div>
-            <Select value={marketFilter} onValueChange={(value) => setMarketFilter(value as MarketFilter)}>
-              <SelectTrigger className="w-full sm:w-44" aria-label="按数据类型筛选"><SelectValue /></SelectTrigger>
-              <SelectContent>
-                <SelectItem value="all">全部策略</SelectItem>
-                <SelectItem value="spot">现货数据策略</SelectItem>
-                <SelectItem value="futures">衍生品数据策略</SelectItem>
-                <SelectItem value="runtime">运行时接口</SelectItem>
-              </SelectContent>
-            </Select>
-          </>
-        )}
-      />
+      <Tabs value={catalogTab} onValueChange={setCatalogTab}>
+        <TabsList><TabsTrigger value="local">本地策略</TabsTrigger><TabsTrigger value="builtin">内置策略</TabsTrigger></TabsList>
 
-      {strategiesQuery.error ? (
+        <TabsContent value="local" className="space-y-[var(--section-gap)]">
+          {localStrategiesQuery.error ? (
+            <Alert variant="destructive">
+              <AlertTitle>本地策略暂时不可用</AlertTitle>
+              <AlertDescription>{localStrategiesQuery.error.message}</AlertDescription>
+              <Button variant="outline" size="sm" className="mt-3 w-fit" onClick={() => localStrategiesQuery.refetch()} disabled={localStrategiesQuery.isFetching}><RefreshCw className={localStrategiesQuery.isFetching ? 'animate-spin' : ''} />重新加载</Button>
+            </Alert>
+          ) : <LocalStrategiesTable isLoading={localStrategiesQuery.isLoading} strategies={localStrategies} />}
+        </TabsContent>
+
+        <TabsContent value="builtin" className="space-y-[var(--section-gap)]">
+          <SectionToolbar
+            title="内置策略"
+            description={`${filteredStrategies.length} / ${strategies.length} 个策略 · ${runtimeCount} 个运行时接口`}
+            actions={(
+              <>
+                <div className="relative w-full sm:w-72">
+                  <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" aria-hidden="true" />
+                  <Label htmlFor="strategy-search" className="sr-only">搜索策略</Label>
+                  <Input id="strategy-search" value={search} onChange={(event) => setSearch(event.target.value)} placeholder="搜索名称、说明或策略标识" className="pl-8" />
+                </div>
+                <Select value={marketFilter} onValueChange={(value) => setMarketFilter(value as MarketFilter)}>
+                  <SelectTrigger className="w-full sm:w-44" aria-label="按数据类型筛选"><SelectValue /></SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="all">全部策略</SelectItem>
+                    <SelectItem value="spot">现货数据策略</SelectItem>
+                    <SelectItem value="futures">衍生品数据策略</SelectItem>
+                    <SelectItem value="runtime">运行时接口</SelectItem>
+                  </SelectContent>
+                </Select>
+              </>
+            )}
+          />
+
+          {strategiesQuery.error ? (
         <Alert variant="destructive">
           <AlertTitle>策略目录暂时不可用</AlertTitle>
           <AlertDescription>{strategiesQuery.error.message}</AlertDescription>
           <Button variant="outline" size="sm" className="mt-3 w-fit" onClick={() => strategiesQuery.refetch()} disabled={strategiesQuery.isFetching}><RefreshCw className={strategiesQuery.isFetching ? 'animate-spin' : ''} />重新加载</Button>
         </Alert>
-      ) : null}
+          ) : null}
 
-      {strategiesQuery.isLoading ? (
+          {strategiesQuery.isLoading ? (
         <StrategySkeletons />
       ) : filteredStrategies.length ? (
         <section className="grid gap-[var(--section-gap)] md:grid-cols-2 xl:grid-cols-3" aria-live="polite">
@@ -186,7 +205,9 @@ export function StrategiesPage() {
           <p className="mt-1 text-xs text-muted-foreground">调整关键词或数据类型筛选后再试。</p>
           <Button variant="outline" size="sm" className="mt-4" onClick={() => { setSearch(''); setMarketFilter('all') }}>清除筛选</Button>
         </div>
-      ) : null}
+          ) : null}
+        </TabsContent>
+      </Tabs>
     </WorkspacePage>
   )
 }

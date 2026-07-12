@@ -16,6 +16,31 @@ export const strategiesResponseSchema = z
   .object({ strategies: z.array(strategySchema) })
   .catchall(z.unknown())
 
+export const localStrategySchema = z
+  .object({
+    declaredUniverse: z.array(z.string()),
+    docstring: z.string(),
+    id: z.string(),
+    modifiedAt: z.string().nullable(),
+    name: z.string(),
+    path: z.string(),
+    sizeBytes: z.number(),
+    sourceSha256: z.string(),
+    syntaxError: z
+      .object({
+        column: z.number().nullable(),
+        line: z.number().nullable(),
+        message: z.string(),
+      })
+      .nullable(),
+    syntaxOk: z.boolean(),
+  })
+  .catchall(z.unknown())
+
+export const localStrategiesResponseSchema = z
+  .object({ strategies: z.array(localStrategySchema) })
+  .catchall(z.unknown())
+
 export const backtestTaskCreatedSchema = z
   .object({
     backtestId: z.string(),

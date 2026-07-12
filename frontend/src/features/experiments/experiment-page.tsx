@@ -1,8 +1,8 @@
 import { zodResolver } from '@hookform/resolvers/zod'
 import { ArrowLeft, ArrowRight, Check, Database, FlaskConical, Settings2 } from 'lucide-react'
-import { useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { type Resolver, useForm } from 'react-hook-form'
-import { useNavigate, useSearchParams } from 'react-router-dom'
+import { useLocation, useNavigate, useSearchParams } from 'react-router-dom'
 import { toast } from 'sonner'
 import { z } from 'zod'
 import { PageHeader } from '@/components/layout/page-header'
@@ -18,15 +18,16 @@ import { Separator } from '@/components/ui/separator'
 import { Switch } from '@/components/ui/switch'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Textarea } from '@/components/ui/textarea'
-import { useCreateBacktestMutation, useCreateValidationMutation, useDatasetsQuery, useStrategiesQuery } from '@/lib/api'
+import { useCreateBacktestMutation, useCreateValidationMutation, useDatasetsQuery, useLocalStrategiesQuery, useStrategiesQuery } from '@/lib/api'
 import { cn } from '@/lib/utils'
-import type { BacktestConfigSnapshot, BacktestStrategy, DatasetItem } from '@/types'
+import type { BacktestConfigSnapshot, BacktestStrategy, DatasetItem, LocalStrategy } from '@/types'
 
 export const experimentSchema = z.object({
   name: z.string().trim().min(2, '请输入实验名称。').max(80),
   taskType: z.enum(['backtest', 'validation']),
-  strategyMode: z.enum(['preset', 'script']),
+  strategyMode: z.enum(['preset', 'local', 'inline']),
   strategyId: z.string().trim().min(1, '请选择策略。'),
+  sourcePath: z.string(),
   scriptName: z.string(),
   scriptSource: z.string(),
   primarySymbol: z.string().trim().min(2).transform((value) => value.toUpperCase()),
@@ -34,7 +35,8 @@ export const experimentSchema = z.object({
   interval: z.enum(['1m', '5m', '15m', '1h', '4h', '1d']),
   startDate: z.string().min(1, '请选择开始日期。'),
   endDate: z.string().min(1, '请选择结束日期。'),
-  dataSource: z.enum(['mock', 'binance-download', 'l1-parquet']),
+  dataSource: z.enum(['mock', 'warehouse', 'binance-download', 'local-kline', 'l1-parquet']),
+  datasetPath: z.string(),
   l1DatasetPath: z.string(),
   allowIncompleteData: z.boolean(),
   initialCapital: z.coerce.number().positive('初始资金必须大于 0。'),
@@ -55,12 +57,19 @@ export const experimentSchema = z.object({
   pboBlocks: z.coerce.number().int().min(2).max(32),
 }).superRefine((values, context) => {
   if (new Date(values.endDate) < new Date(values.startDate)) context.addIssue({ code: 'custom', path: ['endDate'], message: '结束日期不能早于开始日期。' })
-  if (values.strategyMode === 'script' && !values.scriptSource.includes('handle_data')) context.addIssue({ code: 'custom', path: ['scriptSource'], message: '脚本需要定义 handle_data。' })
+  if (values.strategyMode === 'local' && !values.sourcePath) context.addIssue({ code: 'custom', path: ['sourcePath'], message: '请选择本地策略。' })
+  if (values.strategyMode === 'inline' && !values.scriptSource.includes('handle_data')) context.addIssue({ code: 'custom', path: ['scriptSource'], message: '脚本需要定义 handle_data。' })
   if (values.dataSource === 'l1-parquet' && !values.l1DatasetPath) context.addIssue({ code: 'custom', path: ['l1DatasetPath'], message: '请选择 L1 数据集。' })
+  if (values.dataSource === 'local-kline' && !values.datasetPath) context.addIssue({ code: 'custom', path: ['datasetPath'], message: '请选择已有 K 线数据集。' })
   if (values.dataSource === 'l1-parquet' && values.taskType === 'validation') context.addIssue({ code: 'custom', path: ['dataSource'], message: 'L1 观测回放暂不支持基于 K 线的稳健性验证。' })
 })
 
 export type ExperimentValues = z.infer<typeof experimentSchema>
+
+interface CloneNavigationState {
+  configSnapshot?: BacktestConfigSnapshot
+  reportName?: string
+}
 
 const steps = [
   { title: '策略', description: '任务与决策逻辑', icon: FlaskConical },
@@ -83,18 +92,46 @@ def handle_data(context, data):
     pass
 `
 
+function objectValue(value: unknown): Record<string, unknown> {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}
+}
+
+function stringValue(value: unknown): string {
+  return value === null || value === undefined ? '' : String(value)
+}
+
+function numberValue(value: unknown, fallback: number): number {
+  const parsed = Number(value)
+  return Number.isFinite(parsed) ? parsed : fallback
+}
+
+function datasetDate(value: unknown): string {
+  if (value === null || value === undefined || value === '') return ''
+  const numeric = Number(value)
+  let date: Date
+  if (Number.isFinite(numeric)) {
+    const milliseconds = numeric > 1_000_000_000_000_000 ? numeric / 1_000_000 : numeric < 10_000_000_000 ? numeric * 1000 : numeric
+    date = new Date(milliseconds)
+  } else {
+    date = new Date(String(value))
+  }
+  return Number.isFinite(date.getTime()) ? date.toISOString().slice(0, 10) : ''
+}
+
 function experimentSymbols(primarySymbol: string, universe: string) {
   const secondary = universe.split(/[,，\s]+/).map((item) => item.trim().toUpperCase()).filter(Boolean)
   return [...new Set([primarySymbol.trim().toUpperCase(), ...secondary])].filter(Boolean)
 }
 
-export function buildExperimentSnapshot(data: ExperimentValues, selectedStrategy?: BacktestStrategy, selectedL1Dataset?: DatasetItem): BacktestConfigSnapshot {
+export function buildExperimentSnapshot(data: ExperimentValues, selectedStrategy?: BacktestStrategy, selectedL1Dataset?: DatasetItem, selectedLocalStrategy?: LocalStrategy): BacktestConfigSnapshot {
   const isL1 = data.dataSource === 'l1-parquet'
   const primarySymbol = (selectedL1Dataset?.symbol || data.primarySymbol).toUpperCase()
   const symbols = isL1 ? [primarySymbol] : experimentSymbols(primarySymbol, data.universe)
-  const strategyName = data.strategyMode === 'script' ? data.scriptName : selectedStrategy?.name || data.strategyId
+  const strategyName = data.strategyMode === 'local' ? selectedLocalStrategy?.name || data.sourcePath : data.strategyMode === 'inline' ? data.scriptName : selectedStrategy?.name || data.strategyId
   const snapshot: BacktestConfigSnapshot = {
-    strategy: data.strategyMode === 'script'
+    strategy: data.strategyMode === 'local'
+      ? { strategyId: `local-${selectedLocalStrategy?.id || 'strategy'}`, strategyName, interface: 'script', params: { sourcePath: data.sourcePath, leverage: data.leverage, interface: 'script' } }
+      : data.strategyMode === 'inline'
       ? { strategyId: 'script-strategy', strategyName, interface: 'script', params: { sourceCode: data.scriptSource, leverage: data.leverage, interface: 'script' } }
       : { strategyId: data.strategyId, strategyName, strategyVersion: 'v1', params: {} },
     dataset: {
@@ -106,6 +143,7 @@ export function buildExperimentSnapshot(data: ExperimentValues, selectedStrategy
       dataSource: data.dataSource,
       allowIncompleteData: isL1 ? data.allowIncompleteData : false,
       ...(isL1 ? { datasetId: data.l1DatasetPath, dataPath: data.l1DatasetPath } : {}),
+      ...(data.dataSource === 'local-kline' ? { datasetId: data.datasetPath, dataPath: data.datasetPath } : {}),
     },
     capital: { initialBalance: data.initialCapital, quoteCurrency: 'USDT', maxTotalExposurePercent: 100 },
     cost: { makerFeeRate: data.makerFee, takerFeeRate: data.takerFee, slippageModel: isL1 ? 'observed' : 'fixed', buySlippageRate: isL1 ? 0 : data.slippage, sellSlippageRate: isL1 ? 0 : data.slippage },
@@ -135,28 +173,37 @@ function FieldError({ message }: { message?: string }) {
 
 export function ExperimentPage() {
   const navigate = useNavigate()
+  const location = useLocation()
   const submitLock = useRef(false)
   const [params] = useSearchParams()
   const strategiesQuery = useStrategiesQuery()
+  const localStrategiesQuery = useLocalStrategiesQuery()
   const datasetsQuery = useDatasetsQuery()
   const createBacktest = useCreateBacktestMutation()
   const createValidation = useCreateValidationMutation()
-  const [step, setStep] = useState(0)
+  const requestedSourcePath = params.get('sourcePath') || ''
+  const requestedDatasetPath = params.get('datasetPath') || ''
+  const [step, setStep] = useState(params.get('step') === 'data' ? 1 : 0)
+  const cloneState = location.state as CloneNavigationState | null
+  const cloneSnapshot = cloneState?.configSnapshot
+  const [cloneWarning, setCloneWarning] = useState('')
   const form = useForm<ExperimentValues>({
     resolver: zodResolver(experimentSchema) as Resolver<ExperimentValues>,
     defaultValues: {
       name: '策略研究实验',
       taskType: params.get('mode') === 'validation' ? 'validation' : 'backtest',
-      strategyMode: 'preset',
+      strategyMode: requestedSourcePath ? 'local' : 'preset',
       strategyId: params.get('strategy') || '',
+      sourcePath: requestedSourcePath,
       scriptName: '脚本策略',
       scriptSource: scriptTemplate,
-      primarySymbol: 'BTCUSDT',
+      primarySymbol: params.get('symbol') || 'BTCUSDT',
       universe: '',
-      interval: '1h',
-      startDate: isoDate(-7),
-      endDate: isoDate(-1),
-      dataSource: 'mock',
+      interval: (params.get('interval') as ExperimentValues['interval']) || '1h',
+      startDate: params.get('startDate') || isoDate(-7),
+      endDate: params.get('endDate') || isoDate(-1),
+      dataSource: 'warehouse',
+      datasetPath: requestedDatasetPath,
       l1DatasetPath: '',
       allowIncompleteData: false,
       initialCapital: 10_000,
@@ -179,24 +226,134 @@ export function ExperimentPage() {
   })
   const values = form.watch()
   const strategies = useMemo(() => strategiesQuery.data?.strategies ?? [], [strategiesQuery.data?.strategies])
+  const localStrategies = useMemo(() => localStrategiesQuery.data?.strategies ?? [], [localStrategiesQuery.data?.strategies])
   const l1Datasets = useMemo(() => datasetsQuery.data?.inventory.l1Datasets ?? [], [datasetsQuery.data?.inventory.l1Datasets])
+  const klineDatasets = useMemo(() => [...(datasetsQuery.data?.inventory.binanceKlines ?? []), ...(datasetsQuery.data?.inventory.csvKlines ?? [])], [datasetsQuery.data?.inventory.binanceKlines, datasetsQuery.data?.inventory.csvKlines])
   const isL1 = values.dataSource === 'l1-parquet'
   const isValidation = values.taskType === 'validation'
   const selectableStrategies = isL1 ? strategies.filter((item) => item.interface === 'runtime') : strategies
   const selectedStrategy = strategies.find((item) => item.id === values.strategyId)
+  const selectedLocalStrategy = localStrategies.find((item) => item.path === values.sourcePath)
   const selectedL1Dataset = l1Datasets.find((item) => item.path === values.l1DatasetPath)
+  const selectedKlineDataset = klineDatasets.find((item) => item.path === values.datasetPath)
   const symbols = useMemo(() => experimentSymbols(values.primarySymbol, values.universe), [values.primarySymbol, values.universe])
   const creating = createBacktest.isPending || createValidation.isPending
+  const localPrefillApplied = useRef(false)
+  const cloneApplied = useRef(false)
+  const datasetPrefillApplied = useRef(false)
+  const cloneStrategyParams = objectValue(objectValue(cloneSnapshot?.strategy).params)
+  const cloneFrozenSource = stringValue(cloneStrategyParams.sourceCode)
+
+  useEffect(() => {
+    if (!requestedSourcePath || !selectedLocalStrategy || localPrefillApplied.current) return
+    localPrefillApplied.current = true
+    const [primary, ...secondary] = selectedLocalStrategy.declaredUniverse
+    if (primary) form.setValue('primarySymbol', primary)
+    form.setValue('universe', secondary.join(', '))
+    form.setValue('name', `${selectedLocalStrategy.name} 回测`)
+  }, [form, requestedSourcePath, selectedLocalStrategy])
+
+  useEffect(() => {
+    if (!requestedDatasetPath || !selectedKlineDataset || datasetPrefillApplied.current) return
+    datasetPrefillApplied.current = true
+    form.setValue('dataSource', 'local-kline')
+    form.setValue('datasetPath', selectedKlineDataset.path)
+    if (selectedKlineDataset.symbol) form.setValue('primarySymbol', selectedKlineDataset.symbol)
+    if (selectedKlineDataset.interval && ['1m', '5m', '15m', '1h', '4h', '1d'].includes(selectedKlineDataset.interval)) form.setValue('interval', selectedKlineDataset.interval as ExperimentValues['interval'])
+    const firstDate = datasetDate(selectedKlineDataset.firstTime)
+    const lastDate = datasetDate(selectedKlineDataset.lastTime)
+    if (firstDate) form.setValue('startDate', firstDate)
+    if (lastDate) form.setValue('endDate', lastDate)
+  }, [form, requestedDatasetPath, selectedKlineDataset])
+
+  useEffect(() => {
+    if (!cloneSnapshot || cloneApplied.current) return
+    const strategy = objectValue(cloneSnapshot.strategy)
+    const strategyParams = objectValue(strategy.params)
+    const sourcePath = stringValue(strategyParams.sourcePath)
+    if (sourcePath && localStrategiesQuery.isLoading) return
+
+    const local = localStrategies.find((item) => item.path === sourcePath)
+    const frozenSource = stringValue(strategyParams.sourceCode)
+    const frozenHash = stringValue(strategyParams.sourceSha256)
+    let strategyMode: ExperimentValues['strategyMode'] = 'preset'
+    if (sourcePath && local) {
+      strategyMode = 'local'
+      if (frozenHash && frozenHash !== local.sourceSha256) setCloneWarning('本地策略已在该报告之后修改，当前将使用磁盘上的最新版本。')
+    } else if (sourcePath || frozenSource) {
+      strategyMode = 'inline'
+      if (sourcePath && !local) setCloneWarning('报告引用的本地策略文件已不存在，已回填历史冻结源码。')
+    }
+
+    const dataset = objectValue(cloneSnapshot.dataset)
+    const cost = objectValue(cloneSnapshot.cost)
+    const execution = objectValue(cloneSnapshot.execution)
+    const risk = objectValue(cloneSnapshot.risk)
+    const futures = objectValue(cloneSnapshot.futures)
+    const validation = objectValue(cloneSnapshot.validation)
+    const capital = objectValue(cloneSnapshot.capital)
+    const rawSymbols = Array.isArray(dataset.symbols) ? dataset.symbols.map(String) : []
+    const primarySymbol = stringValue(dataset.symbol) || rawSymbols[0] || 'BTCUSDT'
+    const rawDataSource = stringValue(dataset.dataSource)
+    const dataSource: ExperimentValues['dataSource'] = rawDataSource === 'l1-parquet' || rawDataSource.includes('l1-observed') ? 'l1-parquet' : rawDataSource === 'warehouse' ? 'warehouse' : rawDataSource === 'binance-download' ? 'binance-download' : 'mock'
+    const rawInterval = stringValue(dataset.timeframe || dataset.interval)
+    const interval = ['1m', '5m', '15m', '1h', '4h', '1d'].includes(rawInterval) ? rawInterval as ExperimentValues['interval'] : '1h'
+
+    cloneApplied.current = true
+    form.reset({
+      ...form.getValues(),
+      name: `${cloneState?.reportName || stringValue(strategy.strategyName) || '策略'} 重跑`,
+      taskType: Object.keys(validation).length ? 'validation' : 'backtest',
+      strategyMode,
+      strategyId: stringValue(strategy.strategyId),
+      sourcePath: local ? sourcePath : '',
+      scriptName: stringValue(strategy.strategyName) || '历史冻结源码',
+      scriptSource: frozenSource || scriptTemplate,
+      primarySymbol,
+      universe: rawSymbols.filter((item) => item !== primarySymbol).join(', '),
+      interval,
+      startDate: stringValue(dataset.startTime).slice(0, 10) || isoDate(-7),
+      endDate: stringValue(dataset.endTime).slice(0, 10) || isoDate(-1),
+      dataSource,
+      datasetPath: stringValue(dataset.dataPath || dataset.datasetId),
+      l1DatasetPath: stringValue(dataset.dataPath || dataset.datasetId),
+      allowIncompleteData: Boolean(dataset.allowIncompleteData),
+      initialCapital: numberValue(capital.initialBalance, 10_000),
+      makerFee: numberValue(cost.makerFeeRate, 0.001),
+      takerFee: numberValue(cost.takerFeeRate, 0.001),
+      slippage: numberValue(cost.buySlippageRate, 0.0005),
+      maxDrawdown: numberValue(risk.maxDrawdownStopPercent, 0.2),
+      leverage: numberValue(futures.leverage ?? strategyParams.leverage, 1),
+      submitLatencyMs: numberValue(execution.submitLatencyMs, 0),
+      cancelLatencyMs: numberValue(execution.cancelLatencyMs, 0),
+      visibleQueueMultiplier: numberValue(execution.visibleQueueMultiplier, 1),
+      validationFolds: numberValue(validation.folds, 3),
+      validationWindow: validation.window === 'expanding' ? 'expanding' : 'rolling',
+      validationPurgeBars: numberValue(validation.purgeBars, 1),
+      validationEmbargoBars: numberValue(validation.embargoBars, 0),
+      monteCarloIterations: numberValue(validation.monteCarloIterations, 40),
+      monteCarloSeed: numberValue(validation.monteCarloSeed, 17),
+      pboBlocks: numberValue(validation.pboBlocks, 4),
+    })
+  }, [cloneSnapshot, cloneState?.reportName, form, localStrategies, localStrategiesQuery.isLoading])
 
   function selectStrategyMode(mode: ExperimentValues['strategyMode']) {
     form.setValue('strategyMode', mode, { shouldValidate: true })
     if (mode === 'preset' && isL1 && selectedStrategy?.interface !== 'runtime') {
       form.setValue('strategyId', strategies.find((item) => item.interface === 'runtime')?.id || '', { shouldValidate: true })
     }
+    if (mode === 'local' && !values.sourcePath && localStrategies[0]) {
+      form.setValue('sourcePath', localStrategies[0].path, { shouldValidate: true })
+    }
   }
 
   function selectDataSource(source: ExperimentValues['dataSource']) {
     form.setValue('dataSource', source, { shouldValidate: true })
+    if (source === 'local-kline') {
+      const dataset = selectedKlineDataset || klineDatasets[0]
+      if (dataset) selectKlineDataset(dataset.path)
+      return
+    }
     if (source !== 'l1-parquet') return
     const firstDataset = l1Datasets[0]
     if (!values.l1DatasetPath && firstDataset) {
@@ -208,10 +365,26 @@ export function ExperimentPage() {
     }
   }
 
+  function selectKlineDataset(path: string) {
+    const dataset = klineDatasets.find((item) => item.path === path)
+    form.setValue('datasetPath', path, { shouldValidate: true })
+    form.setValue('universe', '')
+    if (dataset?.symbol) form.setValue('primarySymbol', dataset.symbol)
+    if (dataset?.interval && ['1m', '5m', '15m', '1h', '4h', '1d'].includes(dataset.interval)) form.setValue('interval', dataset.interval as ExperimentValues['interval'])
+    const firstDate = datasetDate(dataset?.firstTime)
+    const lastDate = datasetDate(dataset?.lastTime)
+    if (firstDate) form.setValue('startDate', firstDate)
+    if (lastDate) form.setValue('endDate', lastDate)
+  }
+
   async function next() {
     const groups: Array<Array<keyof ExperimentValues>> = [
-      values.strategyMode === 'script' ? ['name', 'taskType', 'strategyMode', 'scriptName', 'scriptSource'] : ['name', 'taskType', 'strategyMode', 'strategyId'],
-      ['primarySymbol', 'universe', 'interval', 'startDate', 'endDate', 'dataSource', 'l1DatasetPath', 'allowIncompleteData'],
+      values.strategyMode === 'inline'
+        ? ['name', 'taskType', 'strategyMode', 'scriptName', 'scriptSource']
+        : values.strategyMode === 'local'
+        ? ['name', 'taskType', 'strategyMode', 'sourcePath']
+        : ['name', 'taskType', 'strategyMode', 'strategyId'],
+      ['primarySymbol', 'universe', 'interval', 'startDate', 'endDate', 'dataSource', 'datasetPath', 'l1DatasetPath', 'allowIncompleteData'],
       ['initialCapital', 'makerFee', 'takerFee', 'slippage', 'maxDrawdown', 'leverage', 'submitLatencyMs', 'cancelLatencyMs', 'visibleQueueMultiplier', 'validationFolds', 'validationWindow', 'validationPurgeBars', 'validationEmbargoBars', 'monteCarloIterations', 'monteCarloSeed', 'pboBlocks'],
     ]
     if (step < 3 && await form.trigger(groups[step])) setStep(step + 1)
@@ -220,7 +393,7 @@ export function ExperimentPage() {
   async function submit(data: ExperimentValues) {
     if (submitLock.current) return
     submitLock.current = true
-    const configSnapshot = buildExperimentSnapshot(data, selectedStrategy, selectedL1Dataset)
+    const configSnapshot = buildExperimentSnapshot(data, selectedStrategy, selectedL1Dataset, selectedLocalStrategy)
     try {
       const task = data.taskType === 'validation'
         ? await createValidation.mutateAsync({ name: data.name, configSnapshot })
@@ -258,15 +431,22 @@ export function ExperimentPage() {
           <p className="px-2.5 pt-3 text-[0.68rem] leading-5 text-muted-foreground">浏览器只提交不可变研究快照；运行和风控由后端执行。</p>
         </aside>
 
-        <form onSubmit={form.handleSubmit(submit)} className={cn('w-full', step === 0 && values.strategyMode === 'script' ? 'max-w-4xl' : 'max-w-[var(--form-max-width)]')}>
+        <form onSubmit={form.handleSubmit(submit)} className={cn('w-full', step === 0 && values.strategyMode === 'inline' ? 'max-w-4xl' : 'max-w-[var(--form-max-width)]')}>
           <Card className="shadow-none">
             <CardHeader className="border-b"><CardTitle className="text-base">{steps[step].title}</CardTitle><CardDescription>{steps[step].description}</CardDescription></CardHeader>
             <CardContent className="space-y-5">
               {step === 0 ? (
                 <>
+                  {cloneWarning ? (
+                    <Alert>
+                      <AlertTitle>源码版本已变化</AlertTitle>
+                      <AlertDescription>{cloneWarning}</AlertDescription>
+                      {cloneFrozenSource ? <Button type="button" variant="outline" size="sm" className="mt-3" onClick={() => { form.setValue('strategyMode', 'inline'); form.setValue('sourcePath', ''); form.setValue('scriptSource', cloneFrozenSource); setCloneWarning('已切换为报告中保存的历史冻结源码。') }}>使用历史冻结源码</Button> : null}
+                    </Alert>
+                  ) : null}
                   <FormField label="实验名称" htmlFor="name" error={form.formState.errors.name?.message}><Input id="name" {...form.register('name')} /></FormField>
                   <TabField label="任务类型" value={values.taskType} onChange={(value) => form.setValue('taskType', value as ExperimentValues['taskType'], { shouldValidate: true })} options={[['backtest', '标准回测'], ['validation', '稳健性验证']]} />
-                  <TabField label="策略来源" value={values.strategyMode} onChange={(value) => selectStrategyMode(value as ExperimentValues['strategyMode'])} options={[['preset', '策略目录'], ['script', '脚本策略']]} />
+                  <TabField label="策略来源" value={values.strategyMode} onChange={(value) => selectStrategyMode(value as ExperimentValues['strategyMode'])} options={[['preset', '内置策略'], ['local', '本地文件'], ['inline', '内联源码']]} />
 
                   {values.strategyMode === 'preset' ? (
                     <FormField label="策略" error={form.formState.errors.strategyId?.message}>
@@ -275,6 +455,20 @@ export function ExperimentPage() {
                         <SelectContent>{selectableStrategies.map((strategy) => <SelectItem key={strategy.id} value={strategy.id}>{strategy.name}</SelectItem>)}</SelectContent>
                       </Select>
                       {selectedStrategy ? <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground"><Badge variant="outline">{selectedStrategy.market || '通用'}</Badge><Badge variant="secondary">{selectedStrategy.interface || '标准接口'}</Badge><span className="min-w-0 flex-1 truncate">{selectedStrategy.description}</span></div> : null}
+                    </FormField>
+                  ) : values.strategyMode === 'local' ? (
+                    <FormField label="本地策略" error={form.formState.errors.sourcePath?.message}>
+                      <Select value={values.sourcePath} onValueChange={(value) => {
+                        const strategy = localStrategies.find((item) => item.path === value)
+                        form.setValue('sourcePath', value, { shouldValidate: true })
+                        const [primary, ...secondary] = strategy?.declaredUniverse ?? []
+                        if (primary) form.setValue('primarySymbol', primary)
+                        form.setValue('universe', secondary.join(', '))
+                      }}>
+                        <SelectTrigger><SelectValue placeholder={localStrategiesQuery.isLoading ? '正在扫描本地策略…' : '选择 strategies/ 文件'} /></SelectTrigger>
+                        <SelectContent>{localStrategies.filter((strategy) => strategy.syntaxOk).map((strategy) => <SelectItem key={strategy.path} value={strategy.path}>{strategy.name}</SelectItem>)}</SelectContent>
+                      </Select>
+                      {selectedLocalStrategy ? <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground"><Badge variant="outline" className="font-mono">{selectedLocalStrategy.sourceSha256.slice(0, 8)}</Badge><span className="min-w-0 flex-1 truncate">{selectedLocalStrategy.docstring || selectedLocalStrategy.path}</span></div> : null}
                     </FormField>
                   ) : (
                     <>
@@ -292,7 +486,9 @@ export function ExperimentPage() {
                       <SelectTrigger><SelectValue /></SelectTrigger>
                       <SelectContent>
                         <SelectItem value="mock">本地确定性模拟数据</SelectItem>
+                        <SelectItem value="warehouse">1min 本地仓库（自动补缺）</SelectItem>
                         <SelectItem value="binance-download">交易所适配器 K 线</SelectItem>
+                        <SelectItem value="local-kline" disabled={!klineDatasets.length}>已有 K 线 / CSV（{klineDatasets.length}）</SelectItem>
                         <SelectItem value="l1-parquet" disabled={!l1Datasets.length}>本地 L1 观测数据（{l1Datasets.length}）</SelectItem>
                       </SelectContent>
                     </Select>
@@ -311,6 +507,20 @@ export function ExperimentPage() {
                       <div className="flex items-center justify-between gap-4 rounded-lg border p-3">
                         <div><Label htmlFor="allow-incomplete">允许存在采集断档</Label><p className="mt-1 text-xs text-muted-foreground">默认关闭；只有明确研究不完整数据时才启用。</p></div>
                         <Switch id="allow-incomplete" checked={values.allowIncompleteData} onCheckedChange={(checked) => form.setValue('allowIncompleteData', checked)} />
+                      </div>
+                    </>
+                  ) : values.dataSource === 'local-kline' ? (
+                    <>
+                      <FormField label="已有数据集" error={form.formState.errors.datasetPath?.message}>
+                        <Select value={values.datasetPath} onValueChange={selectKlineDataset}>
+                          <SelectTrigger><SelectValue placeholder="选择 K 线或 CSV 数据集" /></SelectTrigger>
+                          <SelectContent>{klineDatasets.map((dataset) => <SelectItem key={dataset.path} value={dataset.path}>{dataset.symbol || '未知标的'} · {dataset.interval || '未知周期'} · {dataset.name}</SelectItem>)}</SelectContent>
+                        </Select>
+                        {selectedKlineDataset ? <p className="truncate font-mono text-[0.68rem] text-muted-foreground" title={selectedKlineDataset.path}>{selectedKlineDataset.path}</p> : null}
+                      </FormField>
+                      <div className="grid gap-4 sm:grid-cols-2">
+                        <FormField label="主标的" htmlFor="primarySymbol"><Input id="primarySymbol" className="font-mono uppercase" readOnly {...form.register('primarySymbol')} /></FormField>
+                        <FormField label="时间周期"><Input value={values.interval} readOnly className="font-mono" /></FormField>
                       </div>
                     </>
                   ) : (
@@ -382,8 +592,8 @@ export function ExperimentPage() {
                 <div className="space-y-4">
                   <dl className="divide-y rounded-lg border">
                     <Review label="任务类型" value={isValidation ? '稳健性验证' : '标准回测'} />
-                    <Review label="策略" value={values.strategyMode === 'script' ? values.scriptName : selectedStrategy?.name || values.strategyId || '未选择'} />
-                    <Review label="数据" value={isL1 ? `L1 观测 · ${selectedL1Dataset?.name || values.l1DatasetPath}` : `${values.dataSource === 'mock' ? '本地模拟' : '适配器 K 线'} · ${symbols.join(' / ')}`} />
+                    <Review label="策略" value={values.strategyMode === 'local' ? selectedLocalStrategy?.name || values.sourcePath : values.strategyMode === 'inline' ? values.scriptName : selectedStrategy?.name || values.strategyId || '未选择'} />
+                    <Review label="数据" value={isL1 ? `L1 观测 · ${selectedL1Dataset?.name || values.l1DatasetPath}` : values.dataSource === 'local-kline' ? `已有数据 · ${selectedKlineDataset?.name || values.datasetPath}` : `${values.dataSource === 'mock' ? '本地模拟' : values.dataSource === 'warehouse' ? '1min 本地仓库' : '适配器 K 线'} · ${symbols.join(' / ')}`} />
                     <Review label="周期与区间" value={`${isL1 ? 'tick' : values.interval} · ${values.startDate} → ${values.endDate}`} />
                     <Review label="执行模型" value={isL1 ? `观测撮合 · 提交 ${values.submitLatencyMs}ms · 撤单 ${values.cancelLatencyMs}ms` : '当前收盘信号 · 下一开盘成交 · 延迟 1 bar'} />
                     <Review label="资本与成本" value={`${values.initialCapital.toLocaleString('zh-CN')} USDT · Maker ${values.makerFee} · Taker ${values.takerFee}`} />

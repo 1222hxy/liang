@@ -46,5 +46,6 @@ export const datasetInventorySchema = z
     hftDatasets: z.array(datasetItemSchema),
     l1Datasets: z.array(datasetItemSchema),
     rawFeeds: z.array(datasetItemSchema),
+    warehouseBars: z.array(datasetItemSchema).default([]),
   })
   .catchall(z.unknown())

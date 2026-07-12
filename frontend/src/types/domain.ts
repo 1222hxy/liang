@@ -30,6 +30,29 @@ export interface StrategiesResponse {
   strategies: BacktestStrategy[]
 }
 
+export interface LocalStrategySyntaxError {
+  column: number | null
+  line: number | null
+  message: string
+}
+
+export interface LocalStrategy {
+  declaredUniverse: string[]
+  docstring: string
+  id: string
+  modifiedAt: string | null
+  name: string
+  path: string
+  sizeBytes: number
+  sourceSha256: string
+  syntaxError: LocalStrategySyntaxError | null
+  syntaxOk: boolean
+}
+
+export interface LocalStrategiesResponse {
+  strategies: LocalStrategy[]
+}
+
 export interface BacktestConfigSnapshot {
   [key: string]: JsonValue | undefined
   capital?: Record<string, JsonValue>
@@ -274,6 +297,7 @@ export interface DatasetInventory {
   hftDatasets: DatasetItem[]
   l1Datasets: DatasetItem[]
   rawFeeds: DatasetItem[]
+  warehouseBars: DatasetItem[]
 }
 
 export interface DatasetsResponse {
@@ -323,6 +347,14 @@ export interface PrepareDataRequest {
   interval?: KlineInterval
   startDate?: string
   symbol?: string
+}
+
+export interface BarWarehouseSyncRequest {
+  endTime?: string | number
+  market: 'spot' | 'futures'
+  mode: 'increment' | 'backfill'
+  startTime: string | number
+  symbol: string
 }
 
 export interface PreparedDataFile extends Record<string, unknown> {

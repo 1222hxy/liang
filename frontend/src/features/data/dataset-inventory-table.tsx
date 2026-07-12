@@ -9,8 +9,9 @@ import {
   getSortedRowModel,
   useReactTable,
 } from '@tanstack/react-table'
-import { Eye, Search } from 'lucide-react'
+import { ArrowRight, Eye, RefreshCw, Search } from 'lucide-react'
 import { useMemo, useState } from 'react'
+import { Link } from 'react-router-dom'
 import { SectionToolbar } from '@/components/layout/section-toolbar'
 import { SortableTableHeader, columnAriaSort } from '@/components/layout/sortable-table-header'
 import { Badge } from '@/components/ui/badge'
@@ -38,6 +39,7 @@ export interface DatasetInventoryRow {
 }
 
 const datasetCategories: readonly DatasetCategory[] = [
+  { key: 'warehouseBars', label: '1min 仓库' },
   { key: 'binanceKlines', label: '交易所 K 线' },
   { key: 'csvKlines', label: 'CSV K 线' },
   { key: 'l1Datasets', label: 'L1 盘口' },
@@ -63,10 +65,12 @@ export function rowsFromDatasetInventory(inventory: DatasetInventory | undefined
 
 interface DatasetInventoryTableProps {
   isLoading: boolean
+  onSyncWarehouse?: (row: DatasetInventoryRow) => void
   rows: DatasetInventoryRow[]
+  syncingPath?: string
 }
 
-export function DatasetInventoryTable({ isLoading, rows }: DatasetInventoryTableProps) {
+export function DatasetInventoryTable({ isLoading, onSyncWarehouse, rows, syncingPath }: DatasetInventoryTableProps) {
   const [globalFilter, setGlobalFilter] = useState('')
   const [sorting, setSorting] = useState<SortingState>([{ id: 'freshness', desc: true }])
   const [columnFilters, setColumnFilters] = useState<ColumnFiltersState>([])
@@ -132,12 +136,14 @@ export function DatasetInventoryTable({ isLoading, rows }: DatasetInventoryTable
       enableSorting: false,
       header: () => <span className="sr-only">数据集操作</span>,
       cell: ({ row }) => (
-        <Button variant="ghost" size="icon-sm" onClick={() => setSelected(row.original)} aria-label={`查看 ${row.original.item.name} 详情`}>
-          <Eye className="size-4" />
-        </Button>
+        <div className="flex justify-end gap-1">
+          {row.original.category === 'warehouseBars' && onSyncWarehouse ? <Button variant="ghost" size="icon-sm" onClick={() => onSyncWarehouse(row.original)} disabled={syncingPath === row.original.item.path} title="增量同步" aria-label={`同步 ${row.original.item.name}`}><RefreshCw className={syncingPath === row.original.item.path ? 'size-4 animate-spin' : 'size-4'} /></Button> : null}
+          {isExperimentDataset(row.original) ? <Button variant="outline" size="sm" asChild><Link to={createDatasetExperimentPath(row.original)}>建实验<ArrowRight data-icon="inline-end" /></Link></Button> : null}
+          <Button variant="ghost" size="icon-sm" onClick={() => setSelected(row.original)} aria-label={`查看 ${row.original.item.name} 详情`}><Eye className="size-4" /></Button>
+        </div>
       ),
     },
-  ], [])
+  ], [onSyncWarehouse, syncingPath])
 
   const table = useReactTable({
     columns,
@@ -232,8 +238,32 @@ function columnClassName(columnId: string): string | undefined {
   if (columnId === 'bytes') return 'hidden md:table-cell text-right'
   if (columnId === 'freshness') return 'hidden xl:table-cell'
   if (columnId === 'volume' || columnId === 'quality') return 'text-right'
-  if (columnId === 'actions') return 'w-12 text-right'
+  if (columnId === 'actions') return 'w-36 text-right'
   return undefined
+}
+
+function isExperimentDataset(row: DatasetInventoryRow) {
+  return row.category === 'warehouseBars' || row.category === 'binanceKlines' || row.category === 'csvKlines'
+}
+
+export function createDatasetExperimentPath(row: DatasetInventoryRow) {
+  if (row.category === 'warehouseBars') {
+    const params = new URLSearchParams({
+      dataSource: 'warehouse',
+      symbol: row.item.symbol || '',
+      interval: '1h',
+      startDate: compactInputDate(row.item.firstTime),
+      endDate: compactInputDate(row.item.lastTime),
+      step: 'data',
+    })
+    return `/experiments/new?${params}`
+  }
+  return `/experiments/new?datasetPath=${encodeURIComponent(row.item.path)}`
+}
+
+function compactInputDate(value: unknown): string {
+  const timestamp = datasetTimestamp(value)
+  return timestamp ? new Date(timestamp).toISOString().slice(0, 10) : ''
 }
 
 function datasetState(item: DatasetItem) {

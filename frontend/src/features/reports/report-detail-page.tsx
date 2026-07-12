@@ -1,4 +1,4 @@
-import { ArrowLeft, Download, FileJson, ShieldCheck, TrendingDown, TrendingUp } from 'lucide-react'
+import { ArrowLeft, Download, FileJson, RotateCcw, ShieldCheck, TrendingDown, TrendingUp } from 'lucide-react'
 import { lazy, Suspense } from 'react'
 import { Link, useNavigate, useSearchParams } from 'react-router-dom'
 import { toast } from 'sonner'
@@ -92,6 +92,7 @@ export function ReportDetailPage() {
         actions={(
           <>
             <Button variant="ghost" asChild><Link to="/reports"><ArrowLeft className="size-4" />报告中心</Link></Button>
+            <Button variant="outline" onClick={() => navigate('/experiments/new?clone=report', { state: { configSnapshot: data.configSnapshot, reportName: strategyName } })}><RotateCcw className="size-4" />以此配置重跑</Button>
             <Button variant="outline" onClick={runValidation} disabled={validationTask.isPending || Boolean(validationDisabledReason)} title={validationDisabledReason}><ShieldCheck className="size-4" />{validationTask.isPending ? '创建验证…' : '稳健性验证'}</Button>
             <Button variant="outline" onClick={() => download('csv')} disabled={exporter.isPending}><Download className="size-4" />成交 CSV</Button>
             <Button onClick={() => download('json')} disabled={exporter.isPending}><Download className="size-4" />完整 JSON</Button>

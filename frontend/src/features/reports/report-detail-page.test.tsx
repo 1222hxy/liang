@@ -1,6 +1,6 @@
 import { render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { MemoryRouter, Route, Routes } from 'react-router-dom'
+import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import { ReportDetailPage, reportDetailInternals } from './report-detail-page'
@@ -67,5 +67,19 @@ describe('ReportDetailPage', () => {
   it('blocks the unsupported L1-to-bar-validation path', () => {
     expect(reportDetailInternals.l1ValidationReason({ dataSource: 'l1-parquet' }, {})).toContain('暂不支持')
     expect(reportDetailInternals.l1ValidationReason({}, { mode: 'l1-observed-replay' })).toContain('暂不支持')
+  })
+
+  it('opens the experiment wizard with the report snapshot in route state', async () => {
+    const user = userEvent.setup()
+    function CloneTarget() {
+      const location = useLocation()
+      const state = location.state as { configSnapshot?: { dataset?: { dataSource?: string } } } | null
+      return <p>clone target: {state?.configSnapshot?.dataset?.dataSource}</p>
+    }
+    render(<TooltipProvider><MemoryRouter initialEntries={['/reports/detail?path=report.json']}><Routes><Route path="/reports/detail" element={<ReportDetailPage />} /><Route path="/experiments/new" element={<CloneTarget />} /></Routes></MemoryRouter></TooltipProvider>)
+
+    await user.click(screen.getByRole('button', { name: '以此配置重跑' }))
+
+    expect(await screen.findByText('clone target: mock')).toBeInTheDocument()
   })
 })

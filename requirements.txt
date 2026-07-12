@@ -1,6 +1,7 @@
 binance-sdk-spot==9.2.0
 binance-sdk-derivatives-trading-usds-futures @ git+https://github.com/binance/binance-connector-python.git@61e6c420fd00a5ca4362717da018828a4e4d0d39#subdirectory=clients/derivatives_trading_usds_futures
 fastapi==0.125.0
+duckdb==1.5.4
 httpx==0.28.1
 numpy==2.4.6
 python-dotenv==1.1.1

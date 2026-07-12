@@ -1,4 +1,6 @@
 import asyncio
+from copy import deepcopy
+import hashlib
 import json
 import math
 import re
@@ -269,6 +271,14 @@ class BacktestHftRunRequest(BaseModel):
 class BacktestCreateRequest(BaseModel):
     name: str = "专业回测任务"
     config_snapshot: dict[str, Any] = Field(default_factory=dict, alias="configSnapshot")
+
+
+class BarWarehouseSyncRequest(BaseModel):
+    symbol: str = "BTCUSDT"
+    start_time: str | int = Field(alias="startTime")
+    end_time: str | int | None = Field(default=None, alias="endTime")
+    market: Literal["spot", "futures"] = "spot"
+    mode: Literal["increment", "backfill"] = "increment"
 
 
 class L1DatasetValidateRequest(BaseModel):
@@ -1655,6 +1665,7 @@ def run_tiny_maker(request: TinyMakerRequest) -> dict[str, Any]:
 
 @app.post("/api/backtests")
 async def create_backtest(request: BacktestCreateRequest) -> dict[str, Any]:
+    request = _freeze_backtest_source(request)
     _validate_backtest_request(request)
     _evict_stale_backtest_tasks()
     task_id = f"bt_{uuid.uuid4().hex[:12]}"
@@ -1683,8 +1694,48 @@ async def create_backtest(request: BacktestCreateRequest) -> dict[str, Any]:
     }
 
 
+@app.post("/api/market-data/bars/sync")
+async def create_bar_warehouse_sync(request: BarWarehouseSyncRequest) -> dict[str, Any]:
+    symbol = _market_symbol(request.symbol)
+    _evict_stale_backtest_tasks()
+    task_id = f"bars_{uuid.uuid4().hex[:12]}"
+    task: dict[str, Any] = {
+        "kind": "bar-sync",
+        "status": "queued",
+        "progress": 0,
+        "message": "queued: Bar 仓库同步任务已创建",
+        "processedBars": 0,
+        "totalBars": 0,
+        "createdAt": int(time.time()),
+        "configSnapshotId": "",
+        "reportPath": "",
+        "reportFile": "",
+        "events": [],
+        "queue": asyncio.Queue(),
+    }
+    BACKTEST_TASKS[task_id] = task
+    _emit_backtest_event(
+        task, task_id, "progress", progress=0, processedBars=0,
+        totalBars=0, message=task["message"],
+    )
+    task["runner"] = asyncio.create_task(
+        run_bar_warehouse_sync_task(
+            task_id=task_id,
+            request=request.model_copy(update={"symbol": symbol}),
+        )
+    )
+    return {
+        "backtestId": task_id,
+        "configSnapshotId": "",
+        "status": task["status"],
+        "progress": task["progress"],
+        "reportPath": "",
+    }
+
+
 @app.post("/api/backtests/validate")
 async def create_backtest_validation(request: BacktestCreateRequest) -> dict[str, Any]:
+    request = _freeze_backtest_source(request)
     _validate_backtest_request(request)
     dataset = (request.config_snapshot or {}).get("dataset") or {}
     execution = (request.config_snapshot or {}).get("execution") or {}
@@ -1736,6 +1787,7 @@ def list_backtests() -> dict[str, Any]:
                 "createdAt": task["createdAt"],
             }
             for task_id, task in sorted(BACKTEST_TASKS.items(), key=lambda item: item[1]["createdAt"], reverse=True)
+            if task.get("kind") != "bar-sync"
         ]
     }
 
@@ -1901,6 +1953,13 @@ def list_backtest_strategies() -> dict[str, Any]:
     return {"strategies": items}
 
 
+@app.get("/api/strategies/local")
+def local_strategies() -> dict[str, Any]:
+    from .local_strategies import list_local_strategies
+
+    return {"strategies": list_local_strategies()}
+
+
 @app.get("/api/backtests/analysis/datasets")
 def analysis_datasets() -> dict[str, Any]:
     from .backtest.analysis import dataset_inventory
@@ -1909,6 +1968,7 @@ def analysis_datasets() -> dict[str, Any]:
     client_inventory = _client_dataset_inventory(inventory)
     return {
         "datasets": [
+            *client_inventory["warehouseBars"],
             *client_inventory["csvKlines"],
             *client_inventory["binanceKlines"],
             *client_inventory["l1Datasets"],
@@ -2153,6 +2213,12 @@ async def run_backtest_task(*, task_id: str, request: BacktestCreateRequest) -> 
                 or dataset_snapshot.get("universe")
                 or strategy_params.get("universe")
             )
+            local_data_path = None
+            if data_source == "local-kline":
+                data_path_value = str(dataset_snapshot.get("dataPath") or dataset_snapshot.get("datasetId") or "")
+                if not data_path_value:
+                    raise ValueError("Local K-line replay requires dataset.dataPath")
+                local_data_path = _resolve_data_path(data_path_value)
             result = await asyncio.to_thread(
                 generate_analysis_bundle,
                 symbol=symbol,
@@ -2163,6 +2229,8 @@ async def run_backtest_task(*, task_id: str, request: BacktestCreateRequest) -> 
                 reports_root=ANALYSIS_REPORTS_ROOT,
                 data_root=DATA_ROOT,
                 use_binance_data=data_source == "binance-download",
+                use_warehouse_data=data_source == "warehouse",
+                local_data_path=local_data_path,
                 strategies=strategies,
                 custom_strategies=custom_strategies,
                 universe=requested_universe,
@@ -2279,6 +2347,80 @@ async def run_backtest_task(*, task_id: str, request: BacktestCreateRequest) -> 
         _emit_backtest_event(task, task_id, "error", message=message)
 
 
+async def run_bar_warehouse_sync_task(
+    *, task_id: str, request: BarWarehouseSyncRequest
+) -> None:
+    from .backtest.bar_collector import backfill, on_demand
+    from .backtest.warehouse import timestamp_seconds
+
+    task = BACKTEST_TASKS[task_id]
+    try:
+        start_time = timestamp_seconds(request.start_time)
+        if request.end_time is None:
+            end_time = int(time.time()) // 60 * 60 - 60
+        else:
+            end_time = timestamp_seconds(request.end_time)
+            if isinstance(request.end_time, str) and len(request.end_time.strip()) == 10:
+                end_time += 86400 - 60
+        task.update(
+            status="loading",
+            progress=10,
+            message="loading: 正在检查仓库覆盖与缺口",
+        )
+        _emit_backtest_event(
+            task, task_id, "progress", progress=10, processedBars=0,
+            totalBars=max(0, (end_time - start_time) // 60 + 1),
+            message=task["message"],
+        )
+        if request.mode == "backfill":
+            result = await asyncio.to_thread(
+                backfill,
+                request.symbol,
+                start_time,
+                end_time,
+                root=DATA_ROOT / "bars",
+                download_root=DATA_ROOT / "binance" / "klines",
+                market=request.market,
+            )
+        else:
+            result = await asyncio.to_thread(
+                on_demand,
+                request.symbol,
+                start_time,
+                end_time,
+                root=DATA_ROOT / "bars",
+                market=request.market,
+            )
+        written = int(result.get("writtenRows", 0))
+        missing = result.get("missingRanges") or []
+        status = "completed" if not missing else "failed"
+        message = (
+            f"completed: 已写入 {written} 根 1min Bar"
+            if not missing
+            else f"Bar 仓库仍有缺口: {missing}"
+        )
+        task.update(
+            status=status,
+            progress=100 if status == "completed" else 0,
+            processedBars=written,
+            totalBars=written,
+            message=message,
+            barResult=result,
+        )
+        _emit_backtest_event(
+            task, task_id, "completed" if status == "completed" else "error",
+            message=message, result=result,
+        )
+    except asyncio.CancelledError:
+        task.update(status="cancelled", message="cancelled: Bar 仓库同步已取消")
+        _emit_backtest_event(task, task_id, "error", message=task["message"])
+        raise
+    except Exception as exc:  # noqa: BLE001 - task failures must become terminal events
+        message = f"{type(exc).__name__}: {exc}"
+        task.update(status="failed", progress=0, message=message)
+        _emit_backtest_event(task, task_id, "error", message=message)
+
+
 async def run_validation_task(*, task_id: str, request: BacktestCreateRequest) -> None:
     from .backtest.analysis import generate_validation_bundle, load_analysis_report
 
@@ -2313,6 +2455,12 @@ async def run_validation_task(*, task_id: str, request: BacktestCreateRequest) -
         or dataset_snapshot.get("universe")
         or strategy_params.get("universe")
     )
+    local_data_path = None
+    if data_source == "local-kline":
+        data_path_value = str(dataset_snapshot.get("dataPath") or dataset_snapshot.get("datasetId") or "")
+        if not data_path_value:
+            raise ValueError("Local K-line replay requires dataset.dataPath")
+        local_data_path = _resolve_data_path(data_path_value)
 
     def update_task(**fields: Any) -> None:
         task.update(fields)
@@ -2353,6 +2501,8 @@ async def run_validation_task(*, task_id: str, request: BacktestCreateRequest) -
             reports_root=ANALYSIS_REPORTS_ROOT,
             data_root=DATA_ROOT,
             use_binance_data=data_source == "binance-download",
+            use_warehouse_data=data_source == "warehouse",
+            local_data_path=local_data_path,
             strategies=strategies,
             custom_strategies=custom_strategies,
             universe=requested_universe,
@@ -2481,6 +2631,14 @@ def _validate_backtest_request(request: BacktestCreateRequest) -> None:
             raise HTTPException(status_code=400, detail="L1 replay requires dataset.dataPath.")
         _resolve_data_path(data_path)
 
+    if dataset_snapshot.get("dataSource") == "local-kline":
+        data_path = str(dataset_snapshot.get("dataPath") or dataset_snapshot.get("datasetId") or "")
+        if not data_path:
+            raise HTTPException(status_code=400, detail="Local K-line replay requires dataset.dataPath.")
+        target = _resolve_data_path(data_path)
+        if target.suffix.lower() not in {".csv", ".zip"}:
+            raise HTTPException(status_code=400, detail="Local K-line replay supports .csv and .zip files only.")
+
     initial_balance = capital_snapshot.get("initialBalance")
     if initial_balance is not None:
         try:
@@ -2489,6 +2647,61 @@ def _validate_backtest_request(request: BacktestCreateRequest) -> None:
             raise HTTPException(status_code=400, detail="capital.initialBalance must be a number.") from None
         if not math.isfinite(initial_balance) or initial_balance <= 0:
             raise HTTPException(status_code=400, detail="capital.initialBalance must be a positive number.")
+
+
+def _freeze_backtest_source(request: BacktestCreateRequest) -> BacktestCreateRequest:
+    """Resolve script source once, before a task can be queued."""
+    from .local_strategies import (
+        LocalStrategyPathError,
+        LocalStrategyReadError,
+        read_local_strategy,
+    )
+
+    snapshot = deepcopy(request.config_snapshot or {})
+    strategy = snapshot.get("strategy") or {}
+    params = dict(strategy.get("params") or {})
+    legacy_source = strategy.get("sourceCode")
+    source_code = params.get("sourceCode") or legacy_source
+    source_path = params.get("sourcePath")
+    is_script = bool(
+        strategy.get("interface") == "script"
+        or source_code is not None
+        or source_path is not None
+    )
+    if not is_script:
+        return request.model_copy(deep=True)
+    if bool(source_code) == bool(source_path):
+        raise HTTPException(
+            status_code=400,
+            detail="Script strategy params must provide exactly one of sourcePath or sourceCode.",
+        )
+
+    if source_path:
+        try:
+            frozen = read_local_strategy(str(source_path))
+        except LocalStrategyPathError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except (FileNotFoundError, LocalStrategyReadError, OSError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        params.update({
+            "sourcePath": str(source_path).strip(),
+            "sourceCode": frozen["sourceCode"],
+            "sourceSha256": frozen["sourceSha256"],
+            "sourceMtime": frozen["sourceMtime"],
+            "sourceKind": "local",
+        })
+    else:
+        source = str(source_code)
+        params.update({
+            "sourceCode": source,
+            "sourceSha256": hashlib.sha256(source.encode("utf-8")).hexdigest(),
+            "sourceKind": "inline",
+        })
+
+    strategy = {**strategy, "interface": "script", "params": params}
+    strategy.pop("sourceCode", None)
+    snapshot["strategy"] = strategy
+    return request.model_copy(update={"config_snapshot": snapshot}, deep=True)
 
 
 def _date_only(value: Any) -> str:
@@ -2628,6 +2841,7 @@ def _client_dataset_inventory(inventory: dict[str, Any]) -> dict[str, Any]:
         "hftDatasets": convert(inventory.get("hftDatasets", [])),
         "l1Datasets": convert(inventory.get("l1Datasets", [])),
         "rawFeeds": convert(inventory.get("rawFeeds", [])),
+        "warehouseBars": convert(inventory.get("warehouseBars", [])),
         "binanceKlines": convert(inventory.get("binanceKlines", [])),
         "csvKlines": convert(inventory.get("csvKlines", [])),
     }

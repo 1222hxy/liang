@@ -1,5 +1,6 @@
 import { render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import { MemoryRouter } from 'react-router-dom'
 import { describe, expect, it } from 'vitest'
 import type { DatasetInventory, DatasetItem } from '@/types'
 import { DatasetInventoryTable, rowsFromDatasetInventory } from './dataset-inventory-table'
@@ -26,6 +27,7 @@ function inventory(overrides: Partial<DatasetInventory> = {}): DatasetInventory 
     hftDatasets: [],
     l1Datasets: [],
     rawFeeds: [],
+    warehouseBars: [],
     ...overrides,
   }
 }
@@ -38,10 +40,11 @@ describe('DatasetInventoryTable', () => {
       csvKlines: [dataset('custom.csv')],
       l1Datasets: [dataset('book.parquet', { interval: 'tick' })],
       rawFeeds: [dataset('raw.jsonl')],
+      warehouseBars: [dataset('BTCUSDT · spot', { source: '1m Parquet warehouse' })],
     }))
 
-    expect(rows).toHaveLength(104)
-    expect(new Set(rows.map((row) => row.category))).toEqual(new Set(['binanceKlines', 'csvKlines', 'l1Datasets', 'rawFeeds']))
+    expect(rows).toHaveLength(105)
+    expect(new Set(rows.map((row) => row.category))).toEqual(new Set(['warehouseBars', 'binanceKlines', 'csvKlines', 'l1Datasets', 'rawFeeds']))
   })
 
   it('sorts, filters, and opens long-path details without card expansion', async () => {
@@ -54,7 +57,9 @@ describe('DatasetInventoryTable', () => {
       ],
       l1Datasets: [dataset('book.parquet', { interval: 'tick', modified: 1_700_000_200 })],
     }))
-    render(<DatasetInventoryTable isLoading={false} rows={rows} />)
+    render(<MemoryRouter><DatasetInventoryTable isLoading={false} rows={rows} /></MemoryRouter>)
+
+    expect(screen.getAllByRole('link', { name: '建实验' })[0]).toHaveAttribute('href', expect.stringContaining('/experiments/new?datasetPath='))
 
     await user.click(screen.getByRole('button', { name: '名称 / 路径' }))
     const table = screen.getByRole('table', { name: '数据集清单' })
@@ -73,10 +78,10 @@ describe('DatasetInventoryTable', () => {
   })
 
   it('renders compact loading and empty states', () => {
-    const { rerender } = render(<DatasetInventoryTable isLoading rows={[]} />)
+    const { rerender } = render(<MemoryRouter><DatasetInventoryTable isLoading rows={[]} /></MemoryRouter>)
     expect(screen.getByLabelText('正在加载数据清单')).toBeInTheDocument()
 
-    rerender(<DatasetInventoryTable isLoading={false} rows={[]} />)
+    rerender(<MemoryRouter><DatasetInventoryTable isLoading={false} rows={[]} /></MemoryRouter>)
     expect(screen.getByText('没有符合当前筛选条件的数据集。')).toBeInTheDocument()
   })
 })

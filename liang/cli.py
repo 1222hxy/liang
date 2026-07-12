@@ -308,6 +308,32 @@ def cmd_l1_collect(args: argparse.Namespace) -> None:
     collector_main(collector_args)
 
 
+def cmd_bars_sync(args: argparse.Namespace) -> None:
+    from .backtest.bar_collector import increment
+
+    symbols = [args.symbol] if args.symbol else args.watchlist
+    print_json(increment(
+        symbols,
+        args.start,
+        args.end,
+        root=Path(args.data_dir),
+        market=args.market,
+    ))
+
+
+def cmd_bars_backfill(args: argparse.Namespace) -> None:
+    from .backtest.bar_collector import backfill
+
+    print_json(backfill(
+        args.symbol,
+        args.start,
+        args.end,
+        root=Path(args.data_dir),
+        download_root=Path(args.download_dir),
+        market=args.market,
+    ))
+
+
 def cmd_l1_status(args: argparse.Namespace) -> None:
     import httpx
 
@@ -576,6 +602,27 @@ def build_parser() -> argparse.ArgumentParser:
     l1_replay.add_argument("--position-mode", choices=["one_way", "hedge"], default="one_way")
     l1_replay.add_argument("--allow-incomplete-data", action="store_true")
     set_handler(l1_replay, cmd_l1_replay)
+
+    bars = subparsers.add_parser("bars", help="Maintain the local 1m Parquet bar warehouse")
+    bars_subparsers = bars.add_subparsers(dest="bars_command", required=True)
+
+    bars_sync = bars_subparsers.add_parser("sync", help="Fill missing 1m bars through public REST")
+    bars_sync.add_argument("symbol", nargs="?", help="Symbol to synchronize")
+    bars_sync.add_argument("--watchlist", nargs="+", default=[], help="Symbols to synchronize")
+    bars_sync.add_argument("--from", dest="start", required=True, help="UTC date or ISO timestamp")
+    bars_sync.add_argument("--to", dest="end", help="UTC date or ISO timestamp; defaults to last closed minute")
+    bars_sync.add_argument("--market", choices=["spot", "futures"], default="spot")
+    bars_sync.add_argument("--data-dir", default="data/bars")
+    set_handler(bars_sync, cmd_bars_sync)
+
+    bars_backfill = bars_subparsers.add_parser("backfill", help="Backfill 1m bars from daily archives")
+    bars_backfill.add_argument("symbol")
+    bars_backfill.add_argument("--from", dest="start", required=True, help="UTC date or ISO timestamp")
+    bars_backfill.add_argument("--to", dest="end", required=True, help="UTC date or ISO timestamp")
+    bars_backfill.add_argument("--market", choices=["spot", "futures"], default="spot")
+    bars_backfill.add_argument("--data-dir", default="data/bars")
+    bars_backfill.add_argument("--download-dir", default="data/binance/klines")
+    set_handler(bars_backfill, cmd_bars_backfill)
 
     return parser
 

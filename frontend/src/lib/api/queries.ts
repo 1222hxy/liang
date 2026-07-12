@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import type {
   AnalysisExportFormat,
+  BarWarehouseSyncRequest,
   CreateBacktestRequest,
   GenerateAnalysisSampleRequest,
   L1DatasetValidateRequest,
@@ -8,11 +9,12 @@ import type {
   PrepareDataRequest,
   UploadCsvRequest,
 } from '@/types'
-import { analysisApi, backtestsApi, healthApi, l1Api } from './endpoints'
+import { analysisApi, backtestsApi, barsApi, healthApi, l1Api } from './endpoints'
 
 export const queryKeys = {
   health: ['health'] as const,
   strategies: ['backtests', 'strategies'] as const,
+  localStrategies: ['strategies', 'local'] as const,
   backtests: ['backtests'] as const,
   backtestStatus: (id: string) => ['backtests', id, 'status'] as const,
   backtestResult: (id: string) => ['backtests', id, 'result'] as const,
@@ -31,6 +33,15 @@ export function useHealthQuery() {
 
 export function useStrategiesQuery() {
   return useQuery({ queryKey: queryKeys.strategies, queryFn: ({ signal }) => backtestsApi.strategies(signal) })
+}
+
+export function useLocalStrategiesQuery() {
+  return useQuery({
+    queryKey: queryKeys.localStrategies,
+    queryFn: ({ signal }) => backtestsApi.localStrategies(signal),
+    refetchInterval: 10_000,
+    refetchOnWindowFocus: true,
+  })
 }
 
 export function useBacktestsQuery() {
@@ -95,6 +106,10 @@ export function useUploadCsvMutation() {
 export function usePrepareDataMutation() {
   const client = useQueryClient()
   return useMutation({ mutationFn: (request: PrepareDataRequest) => analysisApi.prepareData(request), onSuccess: () => client.invalidateQueries({ queryKey: queryKeys.datasets }) })
+}
+
+export function useBarWarehouseSyncMutation() {
+  return useMutation({ mutationFn: (request: BarWarehouseSyncRequest) => barsApi.sync(request) })
 }
 
 export function useDeleteAnalysisRunMutation() {

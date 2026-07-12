@@ -1,9 +1,9 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { render, screen } from '@testing-library/react'
+import { render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { BacktestStrategy, DatasetItem } from '@/types'
+import type { BacktestStrategy, DatasetItem, LocalStrategy } from '@/types'
 import { buildExperimentSnapshot, ExperimentPage, experimentSchema, type ExperimentValues } from './experiment-page'
 
 afterEach(() => vi.unstubAllGlobals())
@@ -23,6 +23,7 @@ function values(overrides: Partial<ExperimentValues> = {}): ExperimentValues {
     allowIncompleteData: false,
     cancelLatencyMs: 0,
     dataSource: 'mock',
+    datasetPath: '',
     endDate: '2026-07-10',
     initialCapital: 10_000,
     interval: '1h',
@@ -37,6 +38,7 @@ function values(overrides: Partial<ExperimentValues> = {}): ExperimentValues {
     primarySymbol: 'BTCUSDT',
     scriptName: 'Script Alpha',
     scriptSource: 'def handle_data(context, data):\n    pass\n',
+    sourcePath: '',
     slippage: 0.0005,
     startDate: '2026-07-01',
     strategyId: strategy.id,
@@ -90,7 +92,7 @@ describe('experiment request builder', () => {
   })
 
   it('supports script snapshots and rejects the unsupported L1 validation combination', () => {
-    const script = buildExperimentSnapshot(values({ strategyMode: 'script', strategyId: '', universe: '' }))
+    const script = buildExperimentSnapshot(values({ strategyMode: 'inline', strategyId: '', universe: '' }))
     expect(script.strategy).toMatchObject({ interface: 'script', params: { sourceCode: expect.stringContaining('handle_data') } })
 
     const parsed = experimentSchema.safeParse(values({ dataSource: 'l1-parquet', l1DatasetPath: 'data/l1', taskType: 'validation' }))
@@ -98,11 +100,23 @@ describe('experiment request builder', () => {
     if (!parsed.success) expect(parsed.error.issues).toContainEqual(expect.objectContaining({ path: ['dataSource'], message: expect.stringContaining('暂不支持') }))
   })
 
+  it('submits a local strategy by sourcePath without duplicating source code', () => {
+    const local: LocalStrategy = {
+      declaredUniverse: ['BTCUSDT'], docstring: 'local', id: 'alpha', modifiedAt: '2026-07-12T00:00:00Z',
+      name: 'alpha.py', path: 'alpha.py', sizeBytes: 100, sourceSha256: 'abc', syntaxError: null, syntaxOk: true,
+    }
+    const snapshot = buildExperimentSnapshot(values({ sourcePath: 'alpha.py', strategyId: '', strategyMode: 'local' }), undefined, undefined, local)
+
+    expect(snapshot.strategy).toMatchObject({ interface: 'script', params: { sourcePath: 'alpha.py' } })
+    expect(snapshot.strategy).not.toHaveProperty('params.sourceCode')
+  })
+
   it('submits the validation task type through the real centralized endpoint hook', async () => {
     const user = userEvent.setup()
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const path = new URL(String(input), window.location.origin).pathname
       if (path === '/api/backtests/strategies') return jsonResponse({ strategies: [strategy] })
+      if (path === '/api/strategies/local') return jsonResponse({ strategies: [] })
       if (path === '/api/backtests/analysis/datasets') return jsonResponse({ datasets: [], inventory: { binanceKlines: [], csvKlines: [], hftDatasets: [], l1Datasets: [], rawFeeds: [] } })
       if (path === '/api/backtests/validate' && init?.method === 'POST') return jsonResponse({ backtestId: 'btv_created', configSnapshotId: '', progress: 0, reportPath: '', status: 'queued' })
       return jsonResponse({ detail: 'not found' }, 404)
@@ -134,6 +148,23 @@ describe('experiment request builder', () => {
     expect(call?.[1]?.method).toBe('POST')
     const payload = JSON.parse(String(call?.[1]?.body)) as { configSnapshot: Record<string, unknown> }
     expect(payload.configSnapshot).toHaveProperty('validation')
+  })
+
+  it('prefills local source metadata and opens the data step from the strategy table URL', async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const path = new URL(String(input), window.location.origin).pathname
+      if (path === '/api/backtests/strategies') return jsonResponse({ strategies: [strategy] })
+      if (path === '/api/strategies/local') return jsonResponse({ strategies: [{ declaredUniverse: ['ETHUSDT', 'BTCUSDT'], docstring: 'local alpha', id: 'alpha', modifiedAt: '2026-07-12T00:00:00Z', name: 'alpha.py', path: 'alpha.py', sizeBytes: 100, sourceSha256: 'abc123', syntaxError: null, syntaxOk: true }] })
+      if (path === '/api/backtests/analysis/datasets') return jsonResponse({ datasets: [], inventory: { binanceKlines: [], csvKlines: [], hftDatasets: [], l1Datasets: [], rawFeeds: [] } })
+      return jsonResponse({ detail: 'not found' }, 404)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(<QueryClientProvider client={client}><MemoryRouter initialEntries={['/experiments/new?sourcePath=alpha.py&step=data']}><Routes><Route path="/experiments/new" element={<ExperimentPage />} /></Routes></MemoryRouter></QueryClientProvider>)
+
+    await waitFor(() => expect(screen.getByLabelText('主标的')).toHaveValue('ETHUSDT'))
+    expect(screen.getByLabelText('附加标的')).toHaveValue('BTCUSDT')
+    expect(screen.getByRole('button', { name: '上一步' })).toBeEnabled()
   })
 })
 
