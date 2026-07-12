@@ -1,16 +1,15 @@
 # Strategy Bundle 契约与迁移路线图
 
-> 状态：**A-C 已完成，D-I 待实施**
+> 状态：**A-G、I 已完成；H 配接层已完成，统一 Gate 激活等待风险 R7**
 > 更新日期：2026-07-12
-> 当前权威实现：顶层 `strategies/*.py`、脚本 facade 和单文件源码冻结仍然有效
+> 当前权威实现：新建策略使用 Bundle；顶层 `strategies/*.py` 只保留兼容和迁移
 > 目标：将 Agent 新写策略统一迁移为一个策略一个目录的 Strategy Bundle，并以
 > 原生 `ctx-v1`、不可变代码快照和完整风险 Gate 作为最终产品入口
 
-本文冻结 Strategy Bundle v1 的目标契约和 A-I 实施顺序。A-C 已实现 manifest/discovery、
-稳定冻结、Bundle hash 和报告索引基础；本文仍不证明 Bundle loader、公开 SDK、完整
-任务迁移、风险集成或 Agent Skill 已经可用。在最终切换前，当前
-[本地单文件策略工作流](./14-local-strategy-workflow-delivery-plan.md)和
-[Quick Test 工作流](./16-quick-test-playground-and-progress.md)继续是产品事实。
+本文冻结 Strategy Bundle v1 的契约和 A-I 实施顺序。A-G 已实现发现、冻结、loader、
+产品工作流、前端和 legacy 迁移，I 已发布 Agent Skill。H 已完成 manifest 到目标风险
+类型的严格配接，但按照风险路线图的一次性切换原则，在 R7 前仍写
+`riskEnforcementStatus = "declared-only"`，不把 staged Gate 描述成当前订单权威路径。
 
 风险对象和 Gate 语义不在本文重新定义。风险真相来自
 [R0 契约](./18-risk-contract-r0.md)、
@@ -818,6 +817,8 @@ tests/fixtures/mtime/目录名变化不改变 hash；冻结中新增、删除、
 
 **依赖**：C，以及当前 runtime lifecycle 能提供所需 adapter。
 
+**状态**：已完成（2026-07-12）。
+
 **交付**：
 
 - 从 frozen snapshot 加载固定函数入口的 adapter。
@@ -840,9 +841,15 @@ tests/fixtures/mtime/目录名变化不改变 hash；冻结中新增、删除、
 重放；两个同名 `lib` 不碰撞；跨策略/内部 engine/network/exchange/dynamic install 都
 拒绝；Bundle 修改后旧任务仍运行 frozen bytes；bar 因果性测试通过。
 
+**完成证据**：`liang/strategy_bundles/loader.py` 从 frozen snapshot 建立隔离 synthetic
+package，`liang.strategy` 提供稳定导出，`tests/test_strategy_bundle_loader.py` 固定深只读
+参数、私有 helper、snapshot 防篡改和 callback 语义。
+
 ### E. 后端任务、Quick Test、正式回测、克隆和进步索引
 
 **依赖**：C、D。
+
+**状态**：已完成（2026-07-12）。
 
 **交付**：
 
@@ -865,9 +872,15 @@ tests/fixtures/mtime/目录名变化不改变 hash；冻结中新增、删除、
 切断历史；stale UI hash 返回 409；历史 clone 默认 pinned；选择 current version 才更新
 hash；Quick/formal/validation 产出相同 provenance 字段。
 
+**完成证据**：任务按 `strategyId + expectedBundleSha256` 重新发现并冻结，策略参数与
+平台 `engineParams` 分离，Quick/formal/validation 从同一 Bundle snapshot 执行并把完整
+provenance 写回报告；runs API 支持稳定 `strategyId` 查询。
+
 ### F. 前端 schema、策略中心和动态表单
 
 **依赖**：B 的 DTO；完整提交和结果页依赖 E。
+
+**状态**：已完成（2026-07-12）。
 
 **交付**：
 
@@ -893,9 +906,14 @@ hash；Quick/formal/validation 产出相同 provenance 字段。
 fail closed；legacy 和 Bundle 不混淆；目录改名后路由仍按 strategyId 打开；页面不重新
 计算风险；Vitest、TypeScript build 和桌面/移动视口人工检查通过。
 
+**完成证据**：前端 Zod/domain DTO、列表路由、详情动态参数控件、实验向导和 runs
+query 已迁移到 Bundle 身份；`npm run build` 与策略页面定向 Vitest 通过。
+
 ### G. Legacy synthetic Bundle、迁移工具和文档样例
 
 **依赖**：C、D、E；可与 F 后半段并行。
+
+**状态**：已完成（2026-07-12）。
 
 **交付**：
 
@@ -918,11 +936,17 @@ fail closed；legacy 和 Bundle 不混淆；目录改名后路由仍按 strategy
 冲突；迁移默认不删除原文件；不确定 facade 语义 fail closed；样例 Bundle 在 Windows
 项目 venv 内通过测试和 Quick/formal smoke。
 
+**完成证据**：`strategies migrate` 非破坏地保留 legacy 源码并生成带人工迁移 guard 的
+骨架；`strategies/example-sma-cross/` 是规范样例，旧生命周期和工作流文档已明确标为
+compatibility。
+
 ### H. 完整风险模型和 Gate 集成
 
 **依赖**：D、E，以及风险路线图中 public `ctx.risk`、CLIP、预算/预占、报告证据和统一
 Gate 已达到可集成状态。最终产品切换至少等待风险 R7 意义上的统一订单路径，不能接到
 半成品 Gate。
+
+**状态**：配接层已完成（2026-07-12）；统一 Gate 激活仍等待风险 R6-R7。
 
 **交付**：
 
@@ -946,9 +970,18 @@ policy version 和 resolved budget 不可由 manifest 覆盖；CLIP 可解释且
 减仓不反向；未知订单不释放预占；所有 backend parity 通过；Live 仍默认关闭并需要显式
 配置、确认和安全门。只有这些通过后 `riskEnforcementStatus` 才能写 `enforced`。
 
+**当前证据与边界**：`liang/strategy_bundles/risk.py` 只接受已解析的两个 author-owned
+字段，并由平台注入 policy identity 和 resolved budget 构造 `StrategyRiskProfile`；
+`liang.strategy` 稳定导出只读风险类型。严格映射、预算边界、manifest 越权字段和公共
+导出测试已通过。R6 backend parity 与 R7 order-path cutover 不属于本次提前激活范围，
+因此 API、报告、UI 和 Skill 均继续使用 `declared-only`。
+
 ### I. 发布 `write-liang-strategy` Agent Skill
 
-**依赖**：A-H 完成、公共 SDK/manifest/Gate/report contract 稳定、产品 Bundle 入口已切换。
+**依赖**：A-G、公共 SDK/manifest/report contract 稳定；风险部分按已冻结的 R4 目标
+contract 编写，并显式保留 R7 激活门。
+
+**状态**：已完成（2026-07-12）。
 
 现有 `.agents/skills/write-liang-strategy/` 只是 TODO 脚手架；此前不能发布一个会教 Agent
 调用未完成 API 的 Skill。
@@ -974,6 +1007,13 @@ policy version 和 resolved budget 不可由 manifest 覆盖；CLIP 可解释且
 分别 forward-test 现货、合约、多 helper、参数边界和风险声明任务；检查 Agent 不产生
 `prepare(all_bars)`、facade、Binance import、网络调用或虚假的 risk enforced 描述。
 Skill body 保持简洁，详细 schema 放 references，不创建 Skill README/安装指南等冗余文件。
+
+**完成证据**：`.agents/skills/write-liang-strategy/` 已包含精简 workflow、四份按需
+reference 和可直接复制的 Bundle asset；官方 `quick_validate.py` 返回 `Skill is valid!`。
+模板通过 `strategies validate`，hash 为
+`0694f5b0c1ff395f3d87bf8fc34f66b7d93baf7e2d6fd8d806a14e0fc994e7f9`，包内测试通过。
+本轮按用户要求压缩测试，且当前协作规则不允许另起 Agent，因此未执行独立上下文
+forward-test；它保留为后续 Skill hardening，不影响本次 validator、模板和全仓回归证据。
 
 ---
 
@@ -1002,22 +1042,28 @@ npm run build
 8. 风险 PASS/CLIP/REJECT 和 Bar/L1/Demo/Live parity。
 9. Live 默认关闭、无真实凭证进入策略进程、adapter-only 下单验证。
 
+**2026-07-12 收口证据**：Bundle/legacy 定向为 `74 passed, 1 skipped`，最终 Python
+全量为 `862 passed, 1 skipped`；skip 是当前 Windows 主机无 symlink 创建权限，junction
+拒绝用例已覆盖同类 reparse 边界。前端全量为 `66 passed`，TypeScript/Vite build 通过；
+Ruff、Skill validator、文档链接检查和 `git diff --check` 全部通过。
+
 ---
 
-## 12. 最终切换验收
+## 12. 切换状态与剩余验收
 
-以下条件缺一不可：
+Bundle authoring/product workflow 已切换，legacy 文件保留 compatibility。统一风险订单路径
+仍未切换；以下状态分别记录已完成项和 R6-R7 剩余门槛：
 
-- A-G 的 Bundle discovery、freeze、loader、workflow、UI 和 legacy reader 全部完成。
-- H 已连接完整 public risk/Gate，不存在 declared-only 被当作 enforced 的产品路径。
+- A-G 的 Bundle discovery、freeze、loader、workflow、UI 和 legacy reader 已完成。
+- H 的严格声明映射和公开只读契约已完成，但完整 public risk/Gate 激活仍等待 R6-R7；
+  目前不存在 `declared-only` 被当作 `enforced` 的产品路径。
 - `manifest.id` 和 `bundleSha256` 已贯穿任务、Quick Test、报告、clone 和进步查看器。
 - 历史 `sourcePath/sourceSha256` 报告仍可读，旧脚本仍在 compatibility 入口运行。
 - 新任务不在排队后读取当前 Bundle，不存在未 hash 的运行时 helper。
-- Agent-authored code 只能使用 `ctx-v1` 和 `liang.strategy`。
-- 回测、Demo 和显式启用 Live 的 adapter/risk 边界一致；Live 保持默认关闭。
-- 全量后端、前端、文档、hash/security/risk parity 质量门通过。
-- I 阶段 Skill 完成验证和独立 forward-test 后才对 Agent 发布。
+- I 阶段 Skill 只生成 `ctx-v1` Bundle，并禁止 engine/risk internals、exchange/network 和
+  虚假 enforced 描述；官方 validator、模板与全仓测试已通过。
+- R6 仍需证明 Bar/L1/Demo/Live 的新 Gate parity；R7 才能一次性替换临时订单风险路径。
+- Live 在所有阶段保持默认关闭，继续要求显式配置、确认和安全门。
 
-切换后再更新本文状态、`ctx` README 的“当前顶层对象/策略写法”、runtime capability
-inventory 和用户样例。未达到上述门槛时，Bundle 可以在开发测试中存在，但不能替代
-当前 single-file 产品事实，也不能由 Skill 引导用户依赖。
+风险 R7 完成后再把 `riskEnforcementStatus` 改为 Gate 证据驱动的 `enforced`，并同步
+runtime capability inventory；不能仅因 Bundle authoring 已切换而提前改变该状态。

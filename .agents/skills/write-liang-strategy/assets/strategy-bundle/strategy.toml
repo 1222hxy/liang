@@ -1,0 +1,48 @@
+schema = "liang.strategy-bundle"
+schema_version = 1
+id = "template-strategy"
+name = "Template Strategy"
+description = "Causal moving-average crossover Strategy Bundle template."
+interface = "ctx-v1"
+
+[market]
+supported = ["spot", "futures"]
+default = "spot"
+
+[timeframes]
+supported = ["15m", "1h", "4h"]
+default = "1h"
+
+[universe]
+configurable = true
+default = ["BTCUSDT"]
+min_size = 1
+max_size = 4
+
+[risk]
+mode = "dynamic"
+clip_policy = "auto"
+
+[parameters.fast_period]
+type = "integer"
+title = "Fast period"
+default = 10
+minimum = 2
+maximum = 100
+step = 1
+
+[parameters.slow_period]
+type = "integer"
+title = "Slow period"
+default = 30
+minimum = 3
+maximum = 300
+step = 1
+
+[parameters.target_fraction]
+type = "number"
+title = "Target fraction"
+default = 0.25
+minimum = 0.0
+maximum = 1.0
+step = 0.05

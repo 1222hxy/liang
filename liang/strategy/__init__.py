@@ -14,6 +14,18 @@ from ..backtest.engine.runtime.types import (
     PositionConfigView,
     PositionView,
 )
+from ..risk.contracts import (
+    ClipPolicy,
+    DynamicRiskLevel,
+    GateDecision,
+    HardRiskLimits,
+    RiskBudgetSnapshot,
+    RiskDecision,
+    RiskMode,
+    RiskSnapshot,
+    RiskState,
+    StrategyRiskProfile,
+)
 
 
 SDK_VERSION = "ctx-v1"
@@ -23,11 +35,21 @@ __all__ = [
     "AccountType",
     "AccountView",
     "BalanceView",
+    "ClipPolicy",
+    "DynamicRiskLevel",
     "FillView",
+    "GateDecision",
+    "HardRiskLimits",
     "OrderIntent",
     "OrderStatus",
     "OrderTicket",
     "OrderView",
     "PositionConfigView",
     "PositionView",
+    "RiskBudgetSnapshot",
+    "RiskDecision",
+    "RiskMode",
+    "RiskSnapshot",
+    "RiskState",
+    "StrategyRiskProfile",
 ]

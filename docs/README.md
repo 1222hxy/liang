@@ -71,8 +71,9 @@
 - `ctx/17-risk-system-convergence-roadmap.md` 持续记录完整风险系统的交付顺序和证据；
   `system-design/13-risk-system-target-architecture.md` 是最终目标规范，但两者都不证明
   目标能力已经实现。当前可用能力仍以 runtime 代码、测试和后端能力清单为准。
-- `ctx/21-strategy-bundle-contract-and-roadmap.md` 冻结每策略一个 Bundle 的目标契约和
-  A-I 迁移顺序；最终切换前，当前产品仍使用顶层 `strategies/*.py` 单文件工作流。
+- `ctx/21-strategy-bundle-contract-and-roadmap.md` 是每策略一个 Bundle 的当前契约；
+  新建策略使用 `ctx-v1` 文件包，顶层 `strategies/*.py` 只保留兼容。统一风险 Gate
+  在 R7 前仍明确为 `declared-only`。
 
 ### 历史与研究材料
 

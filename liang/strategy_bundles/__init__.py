@@ -19,6 +19,11 @@ from .hashing import BUNDLE_HASH_ALGORITHM, compute_bundle_sha256
 from .loader import LOADER_POLICY_VERSION, BundleStrategy, load_bundle_strategy
 from .manifest import parse_strategy_manifest
 from .migrate import MigrationResult, migrate_legacy_strategy
+from .risk import (
+    build_strategy_risk_profile,
+    clip_policy_from_manifest,
+    risk_mode_from_manifest,
+)
 
 __all__ = [
     "BUNDLE_HASH_ALGORITHM",
@@ -34,10 +39,13 @@ __all__ = [
     "LOADER_POLICY_VERSION",
     "MigrationResult",
     "StrategyManifest",
+    "build_strategy_risk_profile",
+    "clip_policy_from_manifest",
     "compute_bundle_sha256",
     "freeze_strategy_bundle",
     "list_strategy_descriptors",
     "load_bundle_strategy",
     "migrate_legacy_strategy",
     "parse_strategy_manifest",
+    "risk_mode_from_manifest",
 ]
