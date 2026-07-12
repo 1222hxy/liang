@@ -41,7 +41,7 @@
 | 本地策略、Quick Test、Bar 仓库 | [本地策略交付记录](./ctx/14-local-strategy-workflow-delivery-plan.md)、[Bar 仓库](./ctx/15-bar-warehouse-and-collector.md)、[Quick Test](./ctx/16-quick-test-playground-and-progress.md) |
 | L1 采集、质量和回放 | [L1 数据与撮合](./l1-observed-data-and-matching.md)、[能力路线图](./l1-realtime-trading-capability-roadmap.md) |
 | Exchange adapter、账户和订单 API | [后端能力清单](./backend-capability-inventory.md)、[Binance 覆盖](./binance_interface_coverage.md) |
-| 风险系统目标、路线与当前差距 | [目标架构](./system-design/13-risk-system-target-architecture.md)、[收敛路线图](./ctx/17-risk-system-convergence-roadmap.md)、[R0 契约](./ctx/18-risk-contract-r0.md)、[R1 纯内核](./ctx/19-risk-kernel-r1.md)、[后端能力清单](./backend-capability-inventory.md) |
+| 风险系统目标、路线与当前差距 | [目标架构](./system-design/13-risk-system-target-architecture.md)、[收敛路线图](./ctx/17-risk-system-convergence-roadmap.md)、[R0 契约](./ctx/18-risk-contract-r0.md)、[R1 纯内核](./ctx/19-risk-kernel-r1.md)、[R2 预占账本](./ctx/20-risk-ledger-r2.md)、[后端能力清单](./backend-capability-inventory.md) |
 | 前端页面和交互 | [React 前端](./system-design/03-frontend.md)、[Quant Console 设计记录](./system-design/12-quant-console-frontend.md) |
 | 启动、端口和进程管理 | [根 README](../README.md)、[进程编排](./system-design/04-orchestration.md) |
 
@@ -58,7 +58,7 @@
 ### 能力快照与交付记录
 
 - `backend-capability-inventory.md` 是带日期的后端能力底账。
-- `ctx/10` 至 `ctx/16`、`ctx/18`、`ctx/19`、`system-design/11`、`system-design/12` 记录已实施阶段和验收边界。
+- `ctx/10` 至 `ctx/16`、`ctx/18` 至 `ctx/20`、`system-design/11`、`system-design/12` 记录已实施阶段和验收边界。
 - 这些文档适合追溯设计决定；若与当前代码冲突，以代码和测试为准。
 
 ### 路线图

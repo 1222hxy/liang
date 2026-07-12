@@ -54,6 +54,7 @@ LINK_DOCS = ACTIVE_DOCS + (
     Path("docs/ctx/17-risk-system-convergence-roadmap.md"),
     Path("docs/ctx/18-risk-contract-r0.md"),
     Path("docs/ctx/19-risk-kernel-r1.md"),
+    Path("docs/ctx/20-risk-ledger-r2.md"),
     Path("docs/system-design/08-backtest-validation-suite.md"),
     Path("docs/system-design/11-multi-symbol-runtime.md"),
     Path("docs/system-design/12-quant-console-frontend.md"),

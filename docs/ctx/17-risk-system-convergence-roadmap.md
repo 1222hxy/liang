@@ -1,6 +1,6 @@
 # 完整风险系统收敛路线图
 
-> 状态：**R0–R1 已完成，R2 待实施，持续维护**
+> 状态：**R0–R2 已完成，R3 待实施，持续维护**
 > 更新日期：2026-07-12
 > 目标规范：[完整风险系统目标架构](../system-design/13-risk-system-target-architecture.md)
 > 当前事实：[后端能力清单](../backend-capability-inventory.md)、[订单与风险](./05-orders-and-risk.md)
@@ -33,8 +33,9 @@
 
 R0 已在独立 `liang.risk` 包中冻结目标领域对象、单位、严格序列化和保护能力矩阵；
 R1 已实现无副作用指标规则、硬规则、最严格聚合、完整动态档位和独立 HALTED 状态
-迁移。这些对象仍未接入订单路径。当前仍未完成：公开 `ctx.risk`、最大损失计算和
-保护执行、四层预算账本、原子预占、CLIP 执行、跨后端决定 parity 和风险工作台。
+迁移；R2 已实现四层预算、原子预占、UNKNOWN 对账、持仓风险释放和 checkpoint
+重放。这些对象仍未接入订单路径。当前仍未完成：公开 `ctx.risk`、最大损失计算和
+ProtectionPlan 执行、安全 CLIP、跨后端决定 parity 和风险工作台。
 
 在最终切换前，临时 Gate 必须继续工作且不得降低 Live 默认关闭、显式确认和 adapter
 安全上限。新内核开发不得以删除现有安全检查作为中间步骤。
@@ -45,7 +46,7 @@ R1 已实现无副作用指标规则、硬规则、最严格聚合、完整动�
 |---|---|---|
 | R0 · 契约冻结 | 已完成 | 冻结领域对象、单位、状态、策略模式和后端能力 |
 | R1 · 纯风险内核 | 已完成 | 建立无副作用规则评估、聚合和完整状态机 |
-| R2 · 预算与预占 | 规划中 | 建立四层风险账本和可靠订单状态迁移 |
+| R2 · 预算与预占 | 已完成 | 建立四层风险账本和可靠订单状态迁移 |
 | R3 · 双路径与缩量 | 规划中 | 实现 ProtectionPlan、UNPROTECTED 和安全 CLIP |
 | R4 · 策略与解释接口 | 规划中 | 提供可选 `ctx.risk` 和不可变决定证据 |
 | R5 · 产品证据链 | 规划中 | 接入快照、报告、UI 和 AI Context |
@@ -110,6 +111,14 @@ checkpoint、恢复与幂等规则。
 不释放；checkpoint 前后预算一致；单策略 session 已使用与多策略兼容的标识和账本。
 
 **完成证据**：守恒测试、故障注入、checkpoint parity 和并发预占测试。
+
+**完成记录（2026-07-12）**：纯订单迁移位于 `liang/risk/ledger_events.py`，原子四层
+账本位于 `liang/risk/ledger.py`，持仓风险绝对值对账位于
+`liang/risk/ledger_positions.py`，严格 checkpoint 和事件重放位于
+`liang/risk/ledger_checkpoint.py`。状态表、守恒式、幂等规则、固定 SHA-256 和边界见
+[R2 预算与预占账本交付记录](./20-risk-ledger-r2.md)。定向验收为 `17 passed`；当前
+R0–R2 风险定向为 `58 passed`，全量 Python 回归为 `748 passed`；当前 runtime 仍未
+接入该账本。
 
 ## 7. R3 · 双路径与安全缩量
 

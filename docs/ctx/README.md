@@ -54,6 +54,7 @@
 | [17-risk-system-convergence-roadmap.md](./17-risk-system-convergence-roadmap.md) | 从临时 RiskEngine 收敛到完整风险系统的持续交付路线图 |
 | [18-risk-contract-r0.md](./18-risk-contract-r0.md) | 已冻结的风险领域对象、单位、版本规则、能力矩阵和 R0 验收证据 |
 | [19-risk-kernel-r1.md](./19-risk-kernel-r1.md) | 已完成的纯风险规则、聚合、状态迁移、确定性和 R1 验收证据 |
+| [20-risk-ledger-r2.md](./20-risk-ledger-r2.md) | 已完成的四层预算、原子预占、UNKNOWN 对账、持仓释放和 checkpoint 证据 |
 
 ## 当前顶层对象
 
