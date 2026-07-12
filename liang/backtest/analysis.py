@@ -1000,7 +1000,7 @@ def list_analysis_reports(reports_root: Path) -> list[dict[str, Any]]:
             if (
                 not isinstance(item, dict)
                 or item.get("path") != path.as_posix()
-                or item.get("indexVersion") != 3
+                or item.get("indexVersion") != 4
                 or item.get("bytes") != stat.st_size
                 or item.get("modifiedNs") != stat.st_mtime_ns
             ):
@@ -4169,22 +4169,43 @@ def report_filename(report: dict[str, Any], unique_suffix: str | None = None) ->
 
 
 def report_index_item(path: Path, report: dict[str, Any]) -> dict[str, Any]:
+    from ..strategy_bundles.identity import legacy_strategy_id
+
     summary = report["summary"]
     source = report["source"]
     strategy = report["strategy"]
     stat = path.stat()
     meta = report.get("meta") or {}
     snapshot = report.get("configSnapshot") or {}
+    strategy_snapshot = snapshot.get("strategy") or {}
+    strategy_params = strategy_snapshot.get("params") or {}
     dataset = snapshot.get("dataset") or {}
     futures = snapshot.get("futures") or {}
+    source_path = meta.get("sourcePath") or strategy_params.get("sourcePath")
+    source_sha256 = meta.get("sourceSha256") or strategy_params.get("sourceSha256")
+    bundle_sha256 = (
+        meta.get("bundleSha256")
+        or strategy_snapshot.get("bundleSha256")
+        or source_sha256
+        or ""
+    )
+    source_kind = (
+        meta.get("sourceKind")
+        or strategy_snapshot.get("sourceKind")
+        or strategy_params.get("sourceKind")
+        or ("legacy-report" if source_path else "preset")
+    )
+    indexed_strategy_id = strategy_snapshot.get("strategyId") or strategy["id"]
+    if source_path and not strategy_snapshot.get("bundleSha256"):
+        indexed_strategy_id = legacy_strategy_id(str(source_path))
     return {
-        "indexVersion": 3,
+        "indexVersion": 4,
         "id": report["reportId"],
         "path": path.as_posix(),
         "name": path.name,
         "symbol": source["symbol"],
         "interval": source["interval"],
-        "strategyId": strategy["id"],
+        "strategyId": indexed_strategy_id,
         "strategyName": strategy["name"],
         "parameterSetId": strategy["parameterSetId"],
         "parameterLabel": strategy["parameterLabel"],
@@ -4207,12 +4228,24 @@ def report_index_item(path: Path, report: dict[str, Any]) -> dict[str, Any]:
         "modifiedNs": stat.st_mtime_ns,
         "draft": bool(report.get("draft", meta.get("draft", False))),
         "runKind": report.get("runKind") or meta.get("runKind") or "formal",
-        "sourcePath": meta.get("sourcePath")
-        or ((report.get("configSnapshot") or {}).get("strategy") or {}).get("params", {}).get("sourcePath"),
-        "sourceSha256": meta.get("sourceSha256")
-        or ((report.get("configSnapshot") or {}).get("strategy") or {}).get("params", {}).get("sourceSha256"),
-        "sourceMtime": meta.get("sourceMtime")
-        or ((report.get("configSnapshot") or {}).get("strategy") or {}).get("params", {}).get("sourceMtime"),
+        "sourcePath": source_path,
+        "sourceSha256": source_sha256,
+        "sourceMtime": meta.get("sourceMtime") or strategy_params.get("sourceMtime"),
+        "sourceKind": source_kind,
+        "interface": meta.get("interface") or strategy_snapshot.get("interface") or "",
+        "bundlePath": meta.get("bundlePath")
+        or strategy_snapshot.get("bundlePath")
+        or source_path,
+        "bundleSha256": bundle_sha256,
+        "bundleHashAlgorithm": meta.get("bundleHashAlgorithm")
+        or (strategy_snapshot.get("bundleSnapshot") or {}).get("hashAlgorithm")
+        or ("legacy-source-sha256" if source_sha256 else ""),
+        "manifestSchemaVersion": (
+            (strategy_snapshot.get("manifest") or {}).get("schemaVersion")
+        ),
+        "riskEnforcementStatus": (
+            (strategy_snapshot.get("riskDeclaration") or {}).get("enforcementStatus")
+        ),
         "dataOrigin": meta.get("dataOrigin") or source.get("mode"),
         "defaultsProfile": meta.get("defaultsProfile"),
         "scenarioKey": meta.get("scenarioKey"),

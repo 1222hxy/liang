@@ -55,6 +55,7 @@
 | [18-risk-contract-r0.md](./18-risk-contract-r0.md) | 已冻结的风险领域对象、单位、版本规则、能力矩阵和 R0 验收证据 |
 | [19-risk-kernel-r1.md](./19-risk-kernel-r1.md) | 已完成的纯风险规则、聚合、状态迁移、确定性和 R1 验收证据 |
 | [20-risk-ledger-r2.md](./20-risk-ledger-r2.md) | 已完成的四层预算、原子预占、UNKNOWN 对账、持仓释放和 checkpoint 证据 |
+| [21-strategy-bundle-contract-and-roadmap.md](./21-strategy-bundle-contract-and-roadmap.md) | 每策略一个文件包、`ctx-v1`、冻结快照、迁移与 Agent Skill 的目标契约和 A-I 路线图 |
 
 ## 当前顶层对象
 

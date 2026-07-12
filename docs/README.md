@@ -39,6 +39,7 @@
 | 撮合、订单能力和 checkpoint | [运行时边界](./runtime-boundaries.md)、[撮合架构](./runtime-matching-engine.md) |
 | 回测任务、报告与验证 | [回测与报告](./system-design/02-backtest.md)、[验证套件](./system-design/08-backtest-validation-suite.md) |
 | 本地策略、Quick Test、Bar 仓库 | [本地策略交付记录](./ctx/14-local-strategy-workflow-delivery-plan.md)、[Bar 仓库](./ctx/15-bar-warehouse-and-collector.md)、[Quick Test](./ctx/16-quick-test-playground-and-progress.md) |
+| Strategy Bundle 目标与迁移 | [Bundle 契约与 A-I 路线图](./ctx/21-strategy-bundle-contract-and-roadmap.md) |
 | L1 采集、质量和回放 | [L1 数据与撮合](./l1-observed-data-and-matching.md)、[能力路线图](./l1-realtime-trading-capability-roadmap.md) |
 | Exchange adapter、账户和订单 API | [后端能力清单](./backend-capability-inventory.md)、[Binance 覆盖](./binance_interface_coverage.md) |
 | 风险系统目标、路线与当前差距 | [目标架构](./system-design/13-risk-system-target-architecture.md)、[收敛路线图](./ctx/17-risk-system-convergence-roadmap.md)、[R0 契约](./ctx/18-risk-contract-r0.md)、[R1 纯内核](./ctx/19-risk-kernel-r1.md)、[R2 预占账本](./ctx/20-risk-ledger-r2.md)、[后端能力清单](./backend-capability-inventory.md) |
@@ -70,6 +71,8 @@
 - `ctx/17-risk-system-convergence-roadmap.md` 持续记录完整风险系统的交付顺序和证据；
   `system-design/13-risk-system-target-architecture.md` 是最终目标规范，但两者都不证明
   目标能力已经实现。当前可用能力仍以 runtime 代码、测试和后端能力清单为准。
+- `ctx/21-strategy-bundle-contract-and-roadmap.md` 冻结每策略一个 Bundle 的目标契约和
+  A-I 迁移顺序；最终切换前，当前产品仍使用顶层 `strategies/*.py` 单文件工作流。
 
 ### 历史与研究材料
 

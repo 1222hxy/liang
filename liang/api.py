@@ -1991,9 +1991,9 @@ def list_backtest_strategies() -> dict[str, Any]:
 
 @app.get("/api/strategies/local")
 def local_strategies() -> dict[str, Any]:
-    from .local_strategies import list_local_strategies
+    from .strategy_bundles import list_strategy_descriptors
 
-    return {"strategies": list_local_strategies()}
+    return {"schemaVersion": 2, "strategies": list_strategy_descriptors()}
 
 
 @app.get("/api/strategies/local/runs")
@@ -2399,6 +2399,14 @@ async def run_backtest_task(*, task_id: str, request: BacktestCreateRequest) -> 
                 report_metadata = {
                     "draft": bool(request.quick),
                     "runKind": playground.get("runKind") or ("quick-test" if request.quick else "formal"),
+                    "strategyId": strategy_snapshot.get("strategyId"),
+                    "sourceKind": strategy_snapshot.get("sourceKind"),
+                    "interface": strategy_snapshot.get("interface"),
+                    "bundlePath": strategy_snapshot.get("bundlePath"),
+                    "bundleSha256": strategy_snapshot.get("bundleSha256"),
+                    "bundleHashAlgorithm": (
+                        strategy_snapshot.get("bundleSnapshot") or {}
+                    ).get("hashAlgorithm"),
                     "sourcePath": strategy_params.get("sourcePath"),
                     "sourceSha256": strategy_params.get("sourceSha256"),
                     "sourceMtime": strategy_params.get("sourceMtime"),
@@ -2981,6 +2989,12 @@ def _persist_playground_attempt(
         "updatedAt": now,
         "runKind": playground.get("runKind") or ("quick-test" if request.quick else "formal"),
         "draft": bool(request.quick),
+        "strategyId": strategy.get("strategyId"),
+        "sourceKind": strategy.get("sourceKind") or params.get("sourceKind"),
+        "interface": strategy.get("interface"),
+        "bundlePath": strategy.get("bundlePath"),
+        "bundleSha256": strategy.get("bundleSha256"),
+        "bundleHashAlgorithm": (strategy.get("bundleSnapshot") or {}).get("hashAlgorithm"),
         "sourcePath": params.get("sourcePath"),
         "sourceSha256": params.get("sourceSha256"),
         "sourceMtime": params.get("sourceMtime"),
