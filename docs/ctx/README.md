@@ -52,6 +52,8 @@
 | [15-bar-warehouse-and-collector.md](./15-bar-warehouse-and-collector.md) | 1m Bar 仓库、采集、重采样与数据源迁移 |
 | [16-quick-test-playground-and-progress.md](./16-quick-test-playground-and-progress.md) | Quick Test Playground 与策略进步查看器的当前规格/交付记录 |
 | [17-risk-system-convergence-roadmap.md](./17-risk-system-convergence-roadmap.md) | 从临时 RiskEngine 收敛到完整风险系统的持续交付路线图 |
+| [18-risk-contract-r0.md](./18-risk-contract-r0.md) | 已冻结的风险领域对象、单位、版本规则、能力矩阵和 R0 验收证据 |
+| [19-risk-kernel-r1.md](./19-risk-kernel-r1.md) | 已完成的纯风险规则、聚合、状态迁移、确定性和 R1 验收证据 |
 
 ## 当前顶层对象
 

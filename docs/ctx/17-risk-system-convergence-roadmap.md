@@ -1,6 +1,6 @@
 # 完整风险系统收敛路线图
 
-> 状态：**规划中，持续维护**
+> 状态：**R0–R1 已完成，R2 待实施，持续维护**
 > 更新日期：2026-07-12
 > 目标规范：[完整风险系统目标架构](../system-design/13-risk-system-target-architecture.md)
 > 当前事实：[后端能力清单](../backend-capability-inventory.md)、[订单与风险](./05-orders-and-risk.md)
@@ -31,9 +31,10 @@
 回测回撤停机，以及 Demo/Live session 的快照门禁和清理行为。这些能力是过渡期安全
 措施，不是最终领域模型。
 
-当前尚未完成：公开 `ctx.risk`、最大损失计量、ProtectionPlan、策略预算、独立风险
-预占账本、CLIP、完整状态机、统一 Risk Decision 证据、跨后端风险契约测试和风险
-工作台。
+R0 已在独立 `liang.risk` 包中冻结目标领域对象、单位、严格序列化和保护能力矩阵；
+R1 已实现无副作用指标规则、硬规则、最严格聚合、完整动态档位和独立 HALTED 状态
+迁移。这些对象仍未接入订单路径。当前仍未完成：公开 `ctx.risk`、最大损失计算和
+保护执行、四层预算账本、原子预占、CLIP 执行、跨后端决定 parity 和风险工作台。
 
 在最终切换前，临时 Gate 必须继续工作且不得降低 Live 默认关闭、显式确认和 adapter
 安全上限。新内核开发不得以删除现有安全检查作为中间步骤。
@@ -42,8 +43,8 @@
 
 | 里程碑 | 状态 | 目标 |
 |---|---|---|
-| R0 · 契约冻结 | 规划中 | 冻结领域对象、单位、状态、策略模式和后端能力 |
-| R1 · 纯风险内核 | 规划中 | 建立无副作用规则评估、聚合和完整状态机 |
+| R0 · 契约冻结 | 已完成 | 冻结领域对象、单位、状态、策略模式和后端能力 |
+| R1 · 纯风险内核 | 已完成 | 建立无副作用规则评估、聚合和完整状态机 |
 | R2 · 预算与预占 | 规划中 | 建立四层风险账本和可靠订单状态迁移 |
 | R3 · 双路径与缩量 | 规划中 | 实现 ProtectionPlan、UNPROTECTED 和安全 CLIP |
 | R4 · 策略与解释接口 | 规划中 | 提供可选 `ctx.risk` 和不可变决定证据 |
@@ -66,6 +67,13 @@ optional 或 capability-gated。
 
 **完成证据**：契约评审记录、序列化样例、兼容性表和契约测试清单。
 
+**完成记录（2026-07-12）**：领域对象位于 `liang/risk/contracts.py`，严格 v1 JSON
+编解码位于 `liang/risk/serialization.py`，Bar/L1/Demo/Live 保护能力矩阵位于
+`liang/risk/capabilities.py`。评审结论、单位表、字段分类、序列化样例和兼容性表见
+[R0 契约冻结记录](./18-risk-contract-r0.md)。`tests/test_risk_contracts.py` 定向验收
+结果为 `19 passed`，全量 Python 回归为 `709 passed`。该完成状态只代表 R0 公共语言
+已冻结，不代表新 Gate 已接管订单。
+
 ## 5. R1 · 纯风险内核
 
 **依赖**：R0。
@@ -80,6 +88,13 @@ optional 或 capability-gated。
 进入、保持、恢复和重启状态均可确定回放；异常或缺失输入不能默认为安全。
 
 **完成证据**：规则单元测试、状态迁移表、属性测试和固定输入输出向量。
+
+**完成记录（2026-07-12）**：原因码和版本注册位于 `liang/risk/reasons.py`，纯规则
+位于 `liang/risk/rules.py`，确定性聚合和状态迁移位于
+`liang/risk/state_machine.py`，编排与固定证据位于 `liang/risk/kernel.py`。指标定义、
+硬规则、迁移表、固定 SHA-256 和边界见 [R1 纯内核交付记录](./19-risk-kernel-r1.md)。
+R0+R1 定向验收为 `41 passed`。纯内核没有 runtime、adapter、网络或订单写依赖，
+全量 Python 回归为 `731 passed`；当前临时 Gate 仍保持权威。
 
 ## 6. R2 · 预算与预占账本
 

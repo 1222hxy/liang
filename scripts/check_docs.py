@@ -51,9 +51,13 @@ LINK_DOCS = ACTIVE_DOCS + (
     Path("docs/ctx/14-local-strategy-workflow-delivery-plan.md"),
     Path("docs/ctx/15-bar-warehouse-and-collector.md"),
     Path("docs/ctx/16-quick-test-playground-and-progress.md"),
+    Path("docs/ctx/17-risk-system-convergence-roadmap.md"),
+    Path("docs/ctx/18-risk-contract-r0.md"),
+    Path("docs/ctx/19-risk-kernel-r1.md"),
     Path("docs/system-design/08-backtest-validation-suite.md"),
     Path("docs/system-design/11-multi-symbol-runtime.md"),
     Path("docs/system-design/12-quant-console-frontend.md"),
+    Path("docs/system-design/13-risk-system-target-architecture.md"),
 )
 
 HISTORICAL_DOCS = (
