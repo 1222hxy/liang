@@ -37,7 +37,7 @@ def create_collector_app(config: CollectorConfig | None = None) -> FastAPI:
     @app.get("/health")
     async def health() -> dict[str, Any]:
         status = service.status()
-        return {"ok": status["status"] not in {"stopped"}, **status}
+        return {"ok": _collector_is_healthy(status), **status}
 
     @app.get("/status")
     async def status() -> dict[str, Any]:
@@ -52,6 +52,13 @@ def create_collector_app(config: CollectorConfig | None = None) -> FastAPI:
         return {"symbols": symbols}
 
     return app
+
+
+def _collector_is_healthy(status: dict[str, Any]) -> bool:
+    return (
+        status.get("status") not in {"stopped", "storage_blocked"}
+        and not status.get("writerError")
+    )
 
 
 app = create_collector_app()

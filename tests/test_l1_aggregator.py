@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import pytest
 
 from liang.marketdata.l1.aggregator import BucketAggregator
@@ -168,3 +169,19 @@ def test_restore_continues_a_partial_bucket_without_carrying_stale_quotes() -> N
     assert row["trades"] == 2
     assert row["volume"] == 3.0
     assert row["bboCoverage"] == 0.0
+
+
+@pytest.mark.parametrize("invalid", [math.nan, math.inf, -math.inf])
+def test_non_finite_market_values_are_rejected(invalid: float) -> None:
+    aggregator = BucketAggregator()
+    with pytest.raises(ValueError, match="BBO"):
+        _quote(aggregator, 1_000, invalid, 101.0, update_id=1)
+    with pytest.raises(ValueError, match="finite and positive"):
+        aggregator.on_trade("BTCUSDT", 1_000, 100.0, invalid, False, 1)
+    with pytest.raises(ValueError, match="finite and positive"):
+        aggregator.on_mark_price("BTCUSDT", 1_000, invalid)
+
+
+def test_zero_quantity_trade_is_rejected() -> None:
+    with pytest.raises(ValueError, match="finite and positive"):
+        BucketAggregator().on_trade("BTCUSDT", 1_000, 100.0, 0.0, False, 1)

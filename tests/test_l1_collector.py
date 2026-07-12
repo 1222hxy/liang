@@ -14,7 +14,12 @@ from liang.marketdata.l1.binance_usdm import (
     DepthBook,
     SequenceGap,
 )
-from liang.marketdata.l1.collector import CollectorConfig, L1CollectorService
+from liang.marketdata.l1.collector import (
+    CollectorConfig,
+    L1CollectorService,
+    _required_event_ms,
+)
+from liang.marketdata.l1.daemon import _collector_is_healthy
 
 
 PRECISION = InstrumentPrecision.from_values("0.1", "0.001")
@@ -286,7 +291,12 @@ def test_collector_same_bucket_reconnect_replaces_pending_with_cumulative_row(
     assert writes[1][0]["volume"] == 3.0
 
 
-def test_flush_failure_requeues_rows_and_recovers(tmp_path: Path) -> None:
+def test_flush_failure_requeues_rows_and_recovers(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import liang.marketdata.l1.collector as collector_module
+
+    monkeypatch.setattr(collector_module, "_PENDING_ROW_LIMIT", 1)
     attempts = 0
 
     def flaky(_symbol: str, _rows: list[dict[str, Any]], **_kwargs: Any) -> None:
@@ -305,6 +315,7 @@ def test_flush_failure_requeues_rows_and_recovers(tmp_path: Path) -> None:
         await service._flush()
         assert service.status()["pendingRows"] == 1
         assert "disk unavailable" in service.status()["writerError"]
+        assert service._storage_at_capacity()
         await service._flush()
 
     asyncio.run(flush_twice())
@@ -356,3 +367,18 @@ def test_collector_hydrates_current_partial_bucket_before_reconnect(
     row = service.aggregator.checkpoint("BTCUSDT")[0]
     assert row["trades"] == 2
     assert row["volume"] == 3.0
+
+
+def test_event_timestamp_and_health_guards() -> None:
+    with pytest.raises(ValueError, match="positive E"):
+        _required_event_ms({"E": 0}, "E")
+    with pytest.raises(ValueError, match="positive T/E"):
+        _required_event_ms({}, "T", "E")
+
+    assert not _collector_is_healthy(
+        {"status": "collecting", "writerError": "disk unavailable"}
+    )
+    assert not _collector_is_healthy(
+        {"status": "storage_blocked", "writerError": ""}
+    )
+    assert _collector_is_healthy({"status": "collecting", "writerError": ""})

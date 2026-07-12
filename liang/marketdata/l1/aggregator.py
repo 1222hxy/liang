@@ -7,6 +7,7 @@ Order-book imbalance is intentionally not stored: it can be derived exactly as
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import TypedDict
 
 
@@ -162,7 +163,13 @@ class BucketAggregator:
             self._late_events += 1
             return
         values = tuple(float(value) for value in (bid, bid_qty, ask, ask_qty))
-        if values[0] <= 0 or values[2] <= values[0] or values[1] < 0 or values[3] < 0:
+        if (
+            not all(math.isfinite(value) for value in values)
+            or values[0] <= 0
+            or values[2] <= values[0]
+            or values[1] < 0
+            or values[3] < 0
+        ):
             raise ValueError("book ticker must contain a positive, uncrossed BBO")
         current = self._quotes.get(symbol)
         if current is not None and event_ms < current.last_ms:
@@ -196,8 +203,13 @@ class BucketAggregator:
             self._late_events += 1
             return
         price_value, quantity = float(price), float(qty)
-        if price_value <= 0 or quantity < 0:
-            raise ValueError("trade price must be positive and quantity non-negative")
+        if (
+            not math.isfinite(price_value)
+            or not math.isfinite(quantity)
+            or price_value <= 0
+            or quantity <= 0
+        ):
+            raise ValueError("trade price and quantity must be finite and positive")
         self._last_trade_id[symbol] = trade_id
         bucket = self._bucket(symbol, trade_ms)
         bucket.trades += 1
@@ -214,8 +226,8 @@ class BucketAggregator:
             self._late_events += 1
             return
         value = float(price)
-        if value <= 0:
-            raise ValueError("mark price must be positive")
+        if not math.isfinite(value) or value <= 0:
+            raise ValueError("mark price must be finite and positive")
         bucket = self._bucket(symbol, event_ms)
         if bucket.mark_event_ms is None or event_ms >= bucket.mark_event_ms:
             bucket.mark_event_ms = event_ms

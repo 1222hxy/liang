@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import uuid
@@ -94,14 +95,19 @@ def _normalize_row(row: BucketRow | dict[str, Any]) -> BucketRow:
     if timestamp % BUCKET_SECONDS:
         raise ValueError(f"L1 feature time must align to 10 seconds: {timestamp}")
     coverage = float(row.get("bboCoverage", 0.0))
-    if not 0.0 <= coverage <= 1.0:
+    if not math.isfinite(coverage) or not 0.0 <= coverage <= 1.0:
         raise ValueError("bboCoverage must be between 0 and 1")
 
     def optional(name: str) -> float | None:
         value = row.get(name)
-        return None if value is None else float(value)
+        if value is None:
+            return None
+        normalized = float(value)
+        if not math.isfinite(normalized):
+            raise ValueError(f"{name} must be finite when present")
+        return normalized
 
-    return {
+    normalized: BucketRow = {
         "time": timestamp,
         "quoteUpdates": int(row.get("quoteUpdates", 0)),
         "spreadTwBps": optional("spreadTwBps"),
@@ -121,6 +127,66 @@ def _normalize_row(row: BucketRow | dict[str, Any]) -> BucketRow:
         "vwap": optional("vwap"),
         "markPriceClose": optional("markPriceClose"),
     }
+    _validate_row_values(normalized)
+    return normalized
+
+
+def _validate_row_values(row: BucketRow) -> None:
+    if row["quoteUpdates"] < 0 or row["trades"] < 0:
+        raise ValueError("feature counts must not be negative")
+    if not all(
+        math.isfinite(value)
+        for value in (row["volume"], row["quoteVolume"], row["takerBuyVolume"])
+    ):
+        raise ValueError("feature volumes must be finite")
+    if min(row["volume"], row["quoteVolume"], row["takerBuyVolume"]) < 0:
+        raise ValueError("feature volumes must not be negative")
+    if row["takerBuyVolume"] > row["volume"]:
+        raise ValueError("takerBuyVolume must not exceed volume")
+    quote_fields = (
+        "spreadTwBps",
+        "spreadMinBps",
+        "spreadMaxBps",
+        "bidQtyTw",
+        "askQtyTw",
+        "midOpen",
+        "midHigh",
+        "midLow",
+        "midClose",
+    )
+    if row["bboCoverage"] > 0 and any(row[name] is None for name in quote_fields):
+        raise ValueError("covered BBO rows require all quote and mid fields")
+    if row["bboCoverage"] == 0 and any(row[name] is not None for name in quote_fields):
+        raise ValueError("uncovered BBO rows must have null quote and mid fields")
+    if row["bboCoverage"] > 0:
+        if not (
+            0 <= float(row["spreadMinBps"])
+            <= float(row["spreadTwBps"])
+            <= float(row["spreadMaxBps"])
+        ):
+            raise ValueError("spread min/mean/max are inconsistent")
+        if float(row["bidQtyTw"]) < 0 or float(row["askQtyTw"]) < 0:
+            raise ValueError("time-weighted BBO quantities must not be negative")
+        if not (
+            0 < float(row["midLow"])
+            <= float(row["midOpen"])
+            <= float(row["midHigh"])
+            and float(row["midLow"])
+            <= float(row["midClose"])
+            <= float(row["midHigh"])
+        ):
+            raise ValueError("mid OHLC values are inconsistent")
+    if row["trades"] == 0:
+        if row["volume"] != 0 or row["quoteVolume"] != 0 or row["vwap"] is not None:
+            raise ValueError("zero-trade rows require zero volume and null vwap")
+    else:
+        if row["volume"] <= 0 or row["quoteVolume"] <= 0 or row["vwap"] is None:
+            raise ValueError("trade rows require positive volumes and vwap")
+        expected_vwap = row["quoteVolume"] / row["volume"]
+        if not math.isclose(float(row["vwap"]), expected_vwap, rel_tol=1e-12):
+            raise ValueError("vwap does not match quoteVolume / volume")
+    if row["markPriceClose"] is not None and row["markPriceClose"] <= 0:
+        raise ValueError("markPriceClose must be positive")
 
 
 def _sha256(path: Path) -> str:
@@ -167,7 +233,7 @@ def _write_manifest(path: Path, payload: dict[str, Any]) -> None:
 
 
 @contextmanager
-def _file_lock(path: Path) -> Iterator[None]:
+def _file_lock(path: Path, *, blocking: bool = True) -> Iterator[None]:
     """Serialize writers across processes for one symbol directory."""
     with path.open("a+b") as handle:
         handle.seek(0, os.SEEK_END)
@@ -178,11 +244,19 @@ def _file_lock(path: Path) -> Iterator[None]:
         if os.name == "nt":
             import msvcrt
 
-            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+            mode = msvcrt.LK_LOCK if blocking else msvcrt.LK_NBLCK
+            try:
+                msvcrt.locking(handle.fileno(), mode, 1)
+            except OSError as exc:
+                raise RuntimeError(f"L1 feature writer lock is already held: {path}") from exc
         else:
             import fcntl
 
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            mode = fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB)
+            try:
+                fcntl.flock(handle.fileno(), mode)
+            except BlockingIOError as exc:
+                raise RuntimeError(f"L1 feature writer lock is already held: {path}") from exc
         try:
             yield
         finally:
@@ -191,6 +265,15 @@ def _file_lock(path: Path) -> Iterator[None]:
                 msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
             else:
                 fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+@contextmanager
+def collector_writer_lock(root: Path = Path("data/l1")) -> Iterator[None]:
+    """Hold the exclusive collector lease for one feature output root."""
+    features_root = Path(root) / "features"
+    features_root.mkdir(parents=True, exist_ok=True)
+    with _file_lock(features_root / "._collector.lock", blocking=False):
+        yield
 
 
 def _create_table(connection: duckdb.DuckDBPyConnection) -> None:
@@ -406,6 +489,12 @@ def inventory_l1_features(root: Path = Path("data/l1")) -> list[dict[str, Any]]:
             last_time = max((int(item["endTime"]) for item in days), default=None)
             rows = sum(int(item["rowCount"]) for item in days)
             size = sum(int(item.get("sizeBytes", 0)) for item in days)
+            expected = (
+                ((last_time - first_time) // BUCKET_SECONDS) + 1
+                if first_time is not None and last_time is not None
+                else 0
+            )
+            missing = max(0, expected - rows)
             items.append(
                 {
                     "kind": "l1-features",
@@ -422,7 +511,9 @@ def inventory_l1_features(root: Path = Path("data/l1")) -> list[dict[str, Any]]:
                     "firstTime": first_time,
                     "lastTime": last_time,
                     "days": len(days),
-                    "status": "Ready",
+                    "missingBuckets": missing,
+                    "gapCount": 1 if missing else 0,
+                    "status": "Incomplete" if missing else "Unverified",
                 }
             )
         except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
@@ -449,6 +540,7 @@ __all__ = [
     "BUCKET_SECONDS",
     "FEATURE_COLUMNS",
     "SCHEMA_VERSION",
+    "collector_writer_lock",
     "inventory_l1_features",
     "merge_rows",
     "missing_buckets",

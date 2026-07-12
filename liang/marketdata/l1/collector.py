@@ -15,11 +15,12 @@ from typing import Any
 
 from .aggregator import BucketAggregator, BucketRow
 from .binance_usdm import BinanceUsdmL1Adapter
-from .feature_store import merge_rows, read_range
+from .feature_store import collector_writer_lock, merge_rows, read_range
 
 
 _SYMBOL_RE = re.compile(r"^[A-Z0-9]{3,30}$")
 _PENDING_ROW_LIMIT = 10_000
+_MAX_EVENT_JUMP_MS = 300_000
 
 
 @dataclass(slots=True)
@@ -147,6 +148,10 @@ class L1CollectorService:
         self._watchlist_changed.set()
 
     async def run(self) -> None:
+        with collector_writer_lock(self.config.output_root):
+            await self._run_exclusive()
+
+    async def _run_exclusive(self) -> None:
         self._status = "starting"
         self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
         backoff = 1.0
@@ -157,6 +162,17 @@ class L1CollectorService:
                     self._status = "idle"
                     await self._wait_for_change()
                     continue
+                if self._storage_at_capacity():
+                    self._status = "storage_blocked"
+                    await self._flush()
+                    if self._storage_at_capacity():
+                        await asyncio.sleep(
+                            min(backoff, self.config.reconnect_max_seconds)
+                        )
+                        backoff = min(
+                            backoff * 2, self.config.reconnect_max_seconds
+                        )
+                        continue
                 self._watchlist_changed.clear()
                 try:
                     await self._collect_connection(symbols)
@@ -231,6 +247,8 @@ class L1CollectorService:
         self._last_error = ""
         self._status = "collecting"
         while not self._stop.is_set() and not self._watchlist_changed.is_set():
+            if self._storage_at_capacity():
+                raise RuntimeError("L1 feature storage backlog reached its hard limit")
             receive_task = asyncio.create_task(receive_queue.get())
             changed_task = asyncio.create_task(self._watchlist_changed.wait())
             stop_task = asyncio.create_task(self._stop.wait())
@@ -259,7 +277,15 @@ class L1CollectorService:
             if symbol not in symbols:
                 continue
             if event_type == "bookTicker":
-                event_ms = int(payload.get("E") or 0)
+                event_ms = _required_event_ms(payload, "E")
+            elif event_type == "aggTrade":
+                event_ms = _required_event_ms(payload, "T", "E")
+            elif event_type == "markPriceUpdate":
+                event_ms = _required_event_ms(payload, "E")
+            else:
+                continue
+            self._validate_exchange_clock(symbol, event_ms)
+            if event_type == "bookTicker":
                 self.aggregator.on_book_ticker(
                     symbol,
                     event_ms,
@@ -270,7 +296,6 @@ class L1CollectorService:
                     int(payload.get("u", 0)),
                 )
             elif event_type == "aggTrade":
-                event_ms = int(payload.get("T") or payload.get("E") or 0)
                 self.aggregator.on_trade(
                     symbol,
                     event_ms,
@@ -280,10 +305,7 @@ class L1CollectorService:
                     int(payload["a"]),
                 )
             elif event_type == "markPriceUpdate":
-                event_ms = int(payload.get("E") or 0)
                 self.aggregator.on_mark_price(symbol, event_ms, float(payload["p"]))
-            else:
-                continue
             self._update_exchange_clock(symbol, event_ms)
             self._queue_rows(
                 symbol,
@@ -295,6 +317,9 @@ class L1CollectorService:
     async def _heartbeat_loop(self) -> None:
         while True:
             await asyncio.sleep(1.0)
+            if self._storage_at_capacity():
+                await self._flush()
+                continue
             for symbol in sorted(self._exchange_clocks):
                 virtual_now = self._virtual_now_ms(symbol)
                 if virtual_now is not None:
@@ -390,10 +415,21 @@ class L1CollectorService:
     def _pending_count(self) -> int:
         return sum(len(rows) for rows in self._pending_rows.values())
 
+    def _storage_at_capacity(self) -> bool:
+        return bool(self._writer_error) and self._pending_count() >= _PENDING_ROW_LIMIT
+
     def _update_exchange_clock(self, symbol: str, event_ms: int) -> None:
         current = self._exchange_clocks.get(symbol)
         if current is None or event_ms >= current[0]:
             self._exchange_clocks[symbol] = (event_ms, time.monotonic())
+
+    def _validate_exchange_clock(self, symbol: str, event_ms: int) -> None:
+        current = self._exchange_clocks.get(symbol)
+        if current is not None and abs(event_ms - current[0]) > _MAX_EVENT_JUMP_MS:
+            raise ValueError(
+                f"implausible exchange-time jump for {symbol}: "
+                f"{current[0]} -> {event_ms}"
+            )
 
     def _virtual_now_ms(self, symbol: str) -> int | None:
         clock = self._exchange_clocks.get(symbol)
@@ -441,6 +477,17 @@ def _normalize_symbol(symbol: str) -> str:
     if not _SYMBOL_RE.fullmatch(normalized):
         raise ValueError(f"Invalid market-data symbol: {symbol!r}")
     return normalized
+
+
+def _required_event_ms(payload: dict[str, Any], *keys: str) -> int:
+    for key in keys:
+        value = payload.get(key)
+        if value is None:
+            continue
+        timestamp = int(value)
+        if timestamp > 0:
+            return timestamp
+    raise ValueError(f"market-data event is missing a positive {'/'.join(keys)} timestamp")
 
 
 async def _receive_stream(

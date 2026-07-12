@@ -2,8 +2,11 @@ from __future__ import annotations
 
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
+import math
+import pytest
 
 from liang.marketdata.l1.feature_store import (
+    collector_writer_lock,
     inventory_l1_features,
     merge_rows,
     missing_buckets,
@@ -83,6 +86,7 @@ def test_inventory_uses_feature_manifest_shape(tmp_path: Path) -> None:
     assert item["name"] == "BTCUSDT L1 features (10s)"
     assert item["interval"] == "10s"
     assert item["rows"] == 1
+    assert item["status"] == "Unverified"
     assert item["path"].endswith("features/usdm_futures/BTCUSDT")
 
 
@@ -100,3 +104,22 @@ def test_concurrent_symbol_writers_do_not_lose_rows(tmp_path: Path) -> None:
     assert [row["time"] for row in read_range("BTCUSDT", 0, 70, root=root)] == [
         index * 10 for index in range(8)
     ]
+
+
+def test_invalid_financial_values_are_rejected(tmp_path: Path) -> None:
+    invalid = _row(0, volume=1.0)
+    invalid["vwap"] = 99.0
+    with pytest.raises(ValueError, match="vwap"):
+        merge_rows("BTCUSDT", [invalid], root=tmp_path)
+
+    invalid = _row(0)
+    invalid["midOpen"] = math.nan
+    with pytest.raises(ValueError, match="finite"):
+        merge_rows("BTCUSDT", [invalid], root=tmp_path)
+
+
+def test_collector_writer_lock_rejects_a_second_writer(tmp_path: Path) -> None:
+    with collector_writer_lock(tmp_path):
+        with pytest.raises(RuntimeError, match="already held"):
+            with collector_writer_lock(tmp_path):
+                pass
