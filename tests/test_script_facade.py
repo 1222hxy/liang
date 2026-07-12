@@ -280,6 +280,30 @@ def handle_data(context, data):
     ]
 
 
+def test_prelisting_symbol_field_read_has_actionable_error():
+    source = """
+def initialize(context):
+    set_universe(["BTCUSDT", "ETHUSDT"])
+
+def handle_data(context, data):
+    data["ETHUSDT"].close
+"""
+    strategy = load_script_strategy(source=source, filename="prelisting.py")
+    btc = _bars([100.0, 101.0, 102.0, 103.0])
+    eth = _bars([10.0, 11.0], start=btc[2]["time"])
+
+    with pytest.raises(
+        ValueError,
+        match=r"ETHUSDT.*before its first listed bar",
+    ):
+        run_runtime_backtest(
+            {"BTCUSDT": btc, "ETHUSDT": eth},
+            strategy,
+            _cfg(),
+            symbol="BTCUSDT",
+        )
+
+
 def test_order_target_portfolio_is_sorted_and_exposes_portfolio_risk_view():
     source = """
 def initialize(context):

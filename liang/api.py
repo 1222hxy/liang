@@ -2148,6 +2148,11 @@ async def run_backtest_task(*, task_id: str, request: BacktestCreateRequest) -> 
                 on_progress=on_progress,
             )
         else:
+            requested_universe = (
+                dataset_snapshot.get("symbols")
+                or dataset_snapshot.get("universe")
+                or strategy_params.get("universe")
+            )
             result = await asyncio.to_thread(
                 generate_analysis_bundle,
                 symbol=symbol,
@@ -2160,6 +2165,7 @@ async def run_backtest_task(*, task_id: str, request: BacktestCreateRequest) -> 
                 use_binance_data=data_source == "binance-download",
                 strategies=strategies,
                 custom_strategies=custom_strategies,
+                universe=requested_universe,
                 on_progress=on_progress,
             )
         created = result["created"]

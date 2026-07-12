@@ -29,6 +29,7 @@ BINANCE_RETRY_BACKOFF_SECONDS = 1.0
 FUNDING_DEFAULT_INTERVAL_HOURS = 8
 FUNDING_PAGE_LIMIT = 1000
 MARK_KLINE_PAGE_LIMIT = 1500
+FUTURES_RULES_CACHE_TTL_SECONDS = 24 * 60 * 60
 
 _T = TypeVar("_T")
 
@@ -685,6 +686,89 @@ def fetch_leverage_brackets(
     return {**payload, "cachePath": str(cache_path.as_posix())}
 
 
+def fetch_futures_exchange_rules(
+    symbol: str,
+    *,
+    output_dir: Path = Path("data/rules"),
+    gateway: BinanceFuturesPublicRestGateway | None = None,
+    cache_ttl_seconds: float = FUTURES_RULES_CACHE_TTL_SECONDS,
+) -> dict[str, Any]:
+    """Fetch and cache public USD-M price, quantity, and notional filters."""
+    normalized_symbol = str(symbol).strip().upper()
+    cache_path = output_dir / f"{normalized_symbol}.json"
+    now = int(time.time())
+    if cache_path.exists():
+        try:
+            payload = json.loads(cache_path.read_text(encoding="utf-8"))
+            if (
+                not isinstance(payload, dict)
+                or not isinstance(payload.get("metadata"), dict)
+            ):
+                raise TypeError("cache payload/metadata have invalid types")
+            if str(payload.get("symbol", "")).upper() != normalized_symbol:
+                raise ValueError("symbol does not match cache filename")
+            updated_at = int(payload["metadata"]["updatedAt"])
+            age = now - updated_at
+            if 0 <= age <= max(float(cache_ttl_seconds), 0.0):
+                return {
+                    **payload,
+                    "tickSize": float(payload["tickSize"]),
+                    "stepSize": float(payload["stepSize"]),
+                    "minNotional": float(payload["minNotional"]),
+                    "cachePath": str(cache_path.as_posix()),
+                }
+        except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError):
+            # A malformed cache is recoverable: fetch a fresh snapshot below
+            # and atomically replace the bad file.
+            pass
+
+    boundary = gateway or futures_public_rest_gateway()
+    exchange_info = _run_async(
+        lambda: boundary.exchange_info(symbol=normalized_symbol)
+    )
+    rows = exchange_info.get("symbols") if isinstance(exchange_info, dict) else None
+    if not isinstance(rows, list):
+        raise ValueError("USD-M exchangeInfo payload has no symbols")
+    instrument = next(
+        (
+            row for row in rows
+            if isinstance(row, dict)
+            and str(row.get("symbol", "")).upper() == normalized_symbol
+        ),
+        None,
+    )
+    if instrument is None:
+        raise ValueError(f"USD-M exchangeInfo has no symbol {normalized_symbol}")
+    filters = {
+        str(row.get("filterType")): row
+        for row in instrument.get("filters", [])
+        if isinstance(row, dict)
+    }
+    price_filter = filters.get("PRICE_FILTER") or {}
+    lot_filter = filters.get("LOT_SIZE") or {}
+    notional_filter = filters.get("MIN_NOTIONAL") or filters.get("NOTIONAL") or {}
+    min_notional = notional_filter.get("minNotional")
+    if min_notional is None:
+        min_notional = notional_filter.get("notional")
+    try:
+        payload = {
+            "symbol": normalized_symbol,
+            "tickSize": float(price_filter["tickSize"]),
+            "stepSize": float(lot_filter["stepSize"]),
+            "minNotional": float(min_notional),
+            "metadata": {
+                "source": "binance-usdm-public-rest",
+                "updatedAt": now,
+            },
+        }
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError(
+            f"USD-M exchangeInfo filters are incomplete for {normalized_symbol}"
+        ) from exc
+    _write_funding_cache(cache_path, payload)
+    return {**payload, "cachePath": str(cache_path.as_posix())}
+
+
 def load_multi_symbol_market_data(
     symbols: Iterable[str],
     *,
@@ -695,6 +779,7 @@ def load_multi_symbol_market_data(
     include_funding: bool = True,
     include_mark_prices: bool = True,
     include_brackets: bool = True,
+    include_rules: bool = True,
 ) -> dict[str, dict[str, Any]]:
     """Load existing USD-M datasets once per symbol in dictionary order."""
     start_date = datetime.fromtimestamp(
@@ -720,21 +805,32 @@ def load_multi_symbol_market_data(
         for path in paths:
             for bar in _read_kline_zip(path, symbol=symbol, interval=interval):
                 bars_by_time[int(bar["time"])] = bar
+        bars = [bars_by_time[key] for key in sorted(bars_by_time)]
+        if not bars:
+            raise ValueError(f"No price bars found for {symbol} {interval}")
+        data_start = int(bars[0]["time"])
+        data_end = int(bars[-1]["time"])
         item: dict[str, Any] = {
-            "bars": [bars_by_time[key] for key in sorted(bars_by_time)],
+            "bars": bars,
             "klineFiles": [str(path.as_posix()) for path in paths],
         }
         if include_funding:
             item["funding"] = fetch_funding_rates(
-                symbol, start, end, output_dir=output_dir / "funding"
+                symbol, data_start - 8 * 3600, data_end,
+                output_dir=output_dir / "funding",
             )
         if include_mark_prices:
             item["markPrices"] = fetch_mark_price_klines(
-                symbol, interval, start, end, output_dir=output_dir / "mark"
+                symbol, interval, data_start, data_end,
+                output_dir=output_dir / "mark",
             )
         if include_brackets:
             item["brackets"] = fetch_leverage_brackets(
                 symbol, output_dir=output_dir / "brackets"
+            )
+        if include_rules:
+            item["rules"] = fetch_futures_exchange_rules(
+                symbol, output_dir=output_dir / "rules"
             )
         result[symbol] = item
     return result

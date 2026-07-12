@@ -67,11 +67,13 @@ class DataProvider(DataRead):
         self._base_timeframe = str(bars[0].get("interval") or "") if bars else ""
         self._resample_full_cache: dict[str, list[dict[str, Any]]] = {}
         self._resample_times_cache: dict[str, list[int]] = {}
+        if self._alignment is not None and self._alignment.timeline:
+            self._advance(0, {}, {})
 
     # The runner advances these each bar before calling the strategy.
     def _advance(self, index: int, mark_price: float | dict[str, float],
                  funding_rate: float | dict[str, float]) -> None:
-        if self._alignment is None or len(self._views) == 1:
+        if self._alignment is None:
             self._index = index
             self._clock_index = index
             self._stale = False
@@ -88,6 +90,8 @@ class DataProvider(DataRead):
                 child._mark_price = float(mark_price[child_symbol])
             elif child._index >= 0:
                 child._mark_price = float(child._bars[child._index]["close"])
+            else:
+                child._mark_price = 0.0
             if isinstance(funding_rate, dict):
                 child._funding_rate = float(funding_rate.get(child_symbol, 0.0))
             else:
@@ -332,9 +336,11 @@ class PositionProvider(PositionRead):
         self._account = account
         if isinstance(symbol, str):
             self._symbols = [symbol.upper()]
+            self._symbol = self._symbols[0]
         else:
-            self._symbols = sorted({str(item).upper() for item in symbol})
-        self._symbol = self._symbols[0]
+            configured = list(dict.fromkeys(str(item).upper() for item in symbol))
+            self._symbols = sorted(configured)
+            self._symbol = configured[0]
         self._mark_price: float | dict[str, float] = 0.0
         self._time = 0
 
@@ -371,7 +377,8 @@ class PositionProvider(PositionRead):
             ),
             break_even_price=pos.entry_price,
             liquidation_price=self._account.liquidation_price(
-                None if single_legacy else symbol
+                None if single_legacy else symbol,
+                None if single_legacy else self._mark_price,
             ),
             updated_at=self._time,
         )

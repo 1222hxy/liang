@@ -30,6 +30,7 @@ def align_bars(bars_by_symbol: Mapping[str, list[dict[str, Any]]]) -> AlignedBar
     A point is stale unless the symbol has a bar at that exact clock timestamp.
     """
     normalized: dict[str, list[dict[str, Any]]] = {}
+    base_intervals: set[str] = set()
     for raw_symbol, rows in bars_by_symbol.items():
         symbol = str(raw_symbol).strip().upper()
         if not symbol:
@@ -40,7 +41,20 @@ def align_bars(bars_by_symbol: Mapping[str, list[dict[str, Any]]]) -> AlignedBar
         times = [int(row["time"]) for row in ordered]
         if len(times) != len(set(times)):
             raise ValueError(f"duplicate bar timestamp for {symbol}")
+        symbol_intervals = {
+            str(row.get("interval") or "").strip().lower()
+            for row in ordered
+            if str(row.get("interval") or "").strip()
+        }
+        if len(symbol_intervals) > 1:
+            raise ValueError(f"bars for {symbol} contain multiple base intervals")
+        base_intervals.update(symbol_intervals)
         normalized[symbol] = ordered
+    if len(base_intervals) > 1:
+        values = ", ".join(sorted(base_intervals))
+        raise ValueError(
+            f"multi-symbol bars must use one base interval; received {values}"
+        )
 
     timeline = tuple(sorted({
         int(row["time"])

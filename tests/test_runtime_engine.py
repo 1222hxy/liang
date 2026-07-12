@@ -233,6 +233,21 @@ def test_cancel_removes_working_order():
     assert gw.open_order_count() == 0
 
 
+def test_cancel_all_normalizes_lowercase_symbol():
+    _, gw, _ = _gateway()
+    b0, _ = _bars([100, 100])
+    cid = gw.place(
+        OrderIntent(
+            symbol="BTCUSDT", side="BUY", type="LIMIT",
+            price=90.0, quantity=1.0,
+        ),
+        now=b0["time"],
+    ).client_order_id
+
+    assert gw.cancel_all("btcusdt", now=b0["time"]) == 1
+    assert gw.get(cid).status == OrderStatus.CANCELED
+
+
 def test_post_only_rejected_when_marketable():
     acc, gw, broker = _gateway()
     b0, b1 = _bars([100, 100])
@@ -289,6 +304,43 @@ def test_runtime_strategy_trades_through_ctx():
     assert res.futures["market"] == "futures"
     # Flat at the end (final bar liquidates).
     assert res.exposure_series[-1]["value"] == 0.0
+
+
+def test_runtime_max_leverage_samples_every_mark_to_market_bar():
+    class BuyAndHold:
+        params = {}
+
+        def __init__(self):
+            self.placed = False
+
+        def prepare(self, bars):
+            pass
+
+        def on_bar(self, ctx):
+            if self.placed:
+                return
+            self.placed = True
+            ctx.orders.place(OrderIntent(
+                symbol=ctx.symbol, side="BUY", quantity=200.0,
+            ))
+
+    runtime = run_runtime_backtest(
+        _bars([100.0, 100.0, 80.0, 80.0]),
+        BuyAndHold(),
+        FuturesEngineConfig(
+            initial_capital=10_000.0,
+            rules=ExchangeRules(0.01, 0.01, 0.0),
+            cost=CostModel(0.0, 0.0, "percent", 0.0),
+            leverage=5.0,
+            max_position_fraction=5.0,
+            max_total_exposure=5.0,
+        ),
+        symbol="BTCUSDT",
+    )
+
+    assert runtime.result.futures["maxLeverageUsed"] == max(
+        point["value"] for point in runtime.result.leverage_series
+    )
 
 
 def test_runtime_report_has_lifecycle_and_futures_fields():

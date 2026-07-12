@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import csv
 import hashlib
 import io
@@ -10,7 +11,7 @@ import uuid
 from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 from zipfile import ZipFile
 
 from .binance_data import (
@@ -20,6 +21,7 @@ from .binance_data import (
     fetch_funding_rates,
     fetch_leverage_brackets,
     fetch_mark_price_klines,
+    load_multi_symbol_market_data,
     utc_date,
 )
 from .engine.futures.risk import BUILTIN_LEVERAGE_BRACKETS
@@ -228,6 +230,116 @@ def normalize_custom_strategy(raw: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def declared_script_universe(source: str) -> list[str]:
+    """Read a literal ``set_universe`` declaration without executing the script."""
+    tree = ast.parse(str(source), filename="<strategy-universe>")
+    calls = sorted(
+        (
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "set_universe"
+        ),
+        key=lambda node: (node.lineno, node.col_offset),
+    )
+    for call in calls:
+        if len(call.args) != 1 or call.keywords:
+            continue
+        try:
+            value = ast.literal_eval(call.args[0])
+        except (ValueError, TypeError):
+            continue
+        raw_symbols = [value] if isinstance(value, str) else value
+        if not isinstance(raw_symbols, (list, tuple)):
+            continue
+        symbols = list(dict.fromkeys(
+            str(item).strip().upper()
+            for item in raw_symbols
+            if str(item).strip()
+        ))
+        if symbols:
+            return symbols
+    return []
+
+
+def _analysis_universe(
+    primary_symbol: str,
+    explicit: str | Iterable[str] | None,
+    strategies: list[dict[str, Any]],
+) -> list[str]:
+    primary = str(primary_symbol).strip().upper()
+    values = [explicit] if isinstance(explicit, str) else list(explicit or ())
+    normalized = list(dict.fromkeys(
+        str(item).strip().upper() for item in values if str(item).strip()
+    ))
+    if primary in normalized:
+        normalized.remove(primary)
+    symbols = [primary, *normalized]
+    for strategy in strategies:
+        if strategy.get("interface") != "script":
+            continue
+        params = strategy.get("parameters") or {}
+        source = params.get("sourceCode") or strategy.get("sourceCode")
+        if not source:
+            continue
+        declared = declared_script_universe(str(source))
+        if declared and declared[0] != primary:
+            raise ValueError(
+                f"strategy primary symbol {declared[0]!r} does not match "
+                f"requested symbol {primary!r}"
+            )
+        for item in declared[1:]:
+            if item not in symbols:
+                symbols.append(item)
+    return symbols
+
+
+def _multi_market_inputs(
+    loaded: dict[str, dict[str, Any]],
+    primary_symbol: str,
+) -> tuple[
+    dict[str, list[dict[str, Any]]],
+    list[str],
+    dict[str, Any],
+    dict[str, Any],
+]:
+    primary = str(primary_symbol).upper()
+    bars = {
+        symbol: list(loaded[symbol].get("bars") or []) for symbol in sorted(loaded)
+    }
+    if primary not in bars or any(not rows for rows in bars.values()):
+        raise ValueError("every multi-symbol dataset must contain non-empty price bars")
+    data_files = [
+        str(path)
+        for symbol in sorted(loaded)
+        for path in loaded[symbol].get("klineFiles") or []
+    ]
+    funding_by_symbol = {
+        symbol: dict(loaded[symbol].get("funding") or {})
+        for symbol in sorted(loaded)
+    }
+    risk_by_symbol: dict[str, dict[str, Any]] = {}
+    for symbol in sorted(loaded):
+        item = loaded[symbol]
+        brackets = dict(item.get("brackets") or {})
+        marks = dict(item.get("markPrices") or {})
+        risk_by_symbol[symbol] = {
+            "rules": dict(item.get("rules") or {}),
+            "brackets": list(brackets.get("brackets") or []),
+            "bracketMetadata": dict(brackets.get("metadata") or {}),
+            "markBars": list(marks.get("bars") or []),
+            "markMetadata": {
+                **dict(marks.get("metadata") or {}),
+                "fallback": False,
+            },
+        }
+    primary_funding = funding_by_symbol[primary]
+    primary_risk = risk_by_symbol[primary]
+    funding_data = {**primary_funding, "bySymbol": funding_by_symbol}
+    risk_data = {**primary_risk, "bySymbol": risk_by_symbol}
+    return bars, data_files, funding_data, risk_data
+
+
 def generate_analysis_bundle(
     *,
     symbol: str,
@@ -240,36 +352,81 @@ def generate_analysis_bundle(
     use_binance_data: bool = True,
     strategies: list[str] | None = None,
     custom_strategies: list[dict[str, Any]] | None = None,
+    universe: str | Iterable[str] | None = None,
     on_progress: Callable[[int, int], None] | None = None,
 ) -> dict[str, Any]:
-    bars, data_files, mode, fallback_reason = load_price_bars(
-        symbol=symbol,
-        interval=interval,
-        start_date=start_date,
-        end_date=end_date,
-        data_root=data_root,
-        use_binance_data=use_binance_data,
-    )
-    reports_root.mkdir(parents=True, exist_ok=True)
     # Custom (user-authored) strategies bypass the preset registry entirely.
     if custom_strategies:
         selected = [normalize_custom_strategy(raw) for raw in custom_strategies]
     else:
         selected = [preset for preset in STRATEGY_PRESETS
                     if strategies is None or preset["id"] in strategies]
+    symbols = _analysis_universe(symbol, universe, selected)
+    requires_futures_data = any(
+        str(
+            item.get("market")
+            or item.get("parameters", {}).get("market")
+            or ""
+        ).lower()
+        == "futures"
+        for item in selected
+    )
     funding_data = None
     risk_data = None
-    if mode == "binance-download" and any(
-        (item.get("market") or item.get("parameters", {}).get("market")) == "futures"
-        for item in selected
-    ):
+    if len(symbols) > 1 and use_binance_data:
+        loaded = load_multi_symbol_market_data(
+            symbols,
+            interval=interval,
+            start=start_date,
+            end=end_date,
+            output_dir=data_root,
+            include_funding=requires_futures_data,
+            include_mark_prices=requires_futures_data,
+            include_brackets=requires_futures_data,
+            include_rules=requires_futures_data,
+        )
+        bars, data_files, funding_data, risk_data = _multi_market_inputs(
+            loaded, symbol
+        )
+        if not requires_futures_data:
+            funding_data = None
+            risk_data = None
+        mode = "binance-download"
+        fallback_reason = None
+    elif len(symbols) > 1:
+        bars = {
+            item: build_mock_price_bars(
+                symbol=item,
+                interval=interval,
+                start_date=start_date,
+                end_date=end_date,
+            )
+            for item in symbols
+        }
+        data_files = []
+        mode = "mock"
+        fallback_reason = None
+    else:
+        bars, data_files, mode, fallback_reason = load_price_bars(
+            symbol=symbol,
+            interval=interval,
+            start_date=start_date,
+            end_date=end_date,
+            data_root=data_root,
+            use_binance_data=use_binance_data,
+        )
+    reports_root.mkdir(parents=True, exist_ok=True)
+    if funding_data is None and mode == "binance-download" and requires_futures_data:
+        primary_bars = _primary_bar_series(bars, symbol)
         funding_data = fetch_funding_rates(
             symbol,
-            int(bars[0]["time"]) - 8 * 3600,
-            int(bars[-1]["time"]),
+            int(primary_bars[0]["time"]) - 8 * 3600,
+            int(primary_bars[-1]["time"]),
             output_dir=data_root / "funding",
         )
-        risk_data = _load_futures_risk_data(symbol, interval, bars, data_root)
+        risk_data = _load_futures_risk_data(
+            symbol, interval, primary_bars, data_root
+        )
     created: list[dict[str, Any]] = []
     for preset in selected:
         report = build_analysis_report(
@@ -1664,18 +1821,28 @@ def build_analysis_report(
     if len(primary_bars) < 12:
         raise ValueError("Need at least 12 price bars to build a backtest analysis report.")
     if risk_data is None and strategy.get("market") == "futures":
-        risk_data = {
-            "brackets": BUILTIN_LEVERAGE_BRACKETS.get(symbol.upper(), []),
-            "bracketMetadata": {
-                "source": "builtin" if symbol.upper() in BUILTIN_LEVERAGE_BRACKETS else "engine-default"
-            },
-            "markBars": [],
-            "markMetadata": {
-                "source": "ordinary-ohlc-fallback",
-                "fallback": True,
-                "reason": "historical mark-price bars were not supplied",
-            },
+        risk_by_symbol = {
+            item: {
+                "brackets": BUILTIN_LEVERAGE_BRACKETS.get(item, []),
+                "bracketMetadata": {
+                    "source": (
+                        "builtin"
+                        if item in BUILTIN_LEVERAGE_BRACKETS
+                        else "engine-default"
+                    )
+                },
+                "markBars": [],
+                "markMetadata": {
+                    "source": "ordinary-ohlc-fallback",
+                    "fallback": True,
+                    "reason": "historical mark-price bars were not supplied",
+                },
+            }
+            for item in bars_by_symbol
         }
+        risk_data = dict(risk_by_symbol[symbol.upper()])
+        if len(risk_by_symbol) > 1:
+            risk_data["bySymbol"] = risk_by_symbol
     simulation = simulate_strategy(
         bars=bars_by_symbol if isinstance(bars, dict) else primary_bars,
         strategy={
@@ -1690,7 +1857,13 @@ def build_analysis_report(
     )
     first = min(rows[0]["time"] for rows in bars_by_symbol.values() if rows)
     last = max(rows[-1]["time"] for rows in bars_by_symbol.values() if rows)
-    report_id = f"{symbol.lower()}-{interval}-{strategy['id']}-{strategy['parameterSetId']}-{first}-{last}"
+    identity = (
+        f"{symbol.lower()}-{interval}-{strategy['id']}-"
+        f"{strategy['parameterSetId']}"
+    )
+    if len(bars_by_symbol) > 1:
+        identity = f"{identity}-u{stable_hash(sorted(bars_by_symbol))[:12]}"
+    report_id = f"{identity}-{first}-{last}"
     now = int(datetime.now(timezone.utc).timestamp())
     summary = summarize_report(
         initial_capital=initial_capital,
@@ -1819,26 +1992,26 @@ def build_analysis_report(
         },
     }
 
-    report["perSymbol"] = build_per_symbol_summary(
-        symbols=bars_by_symbol,
-        primary_symbol=symbol,
-        trades=trades,
-        events=simulation.get("events", []),
-        fills=simulation.get("orderFills", []),
-        initial_capital=initial_capital,
-    )
-    report["portfolioMetrics"] = {
-        "returnContributions": {
-            item: values["returnContribution"]
-            for item, values in report["perSymbol"].items()
-        },
-        "correlations": build_price_correlations(bars_by_symbol),
-        "maxDrawdownContributions": {
-            item: values["maxDrawdownContribution"]
-            for item, values in report["perSymbol"].items()
-        },
-    }
     if len(bars_by_symbol) > 1:
+        report["perSymbol"] = build_per_symbol_summary(
+            symbols=bars_by_symbol,
+            primary_symbol=symbol,
+            trades=trades,
+            events=simulation.get("events", []),
+            fills=simulation.get("orderFills", []),
+            initial_capital=initial_capital,
+        )
+        report["portfolioMetrics"] = {
+            "returnContributions": {
+                item: values["returnContribution"]
+                for item, values in report["perSymbol"].items()
+            },
+            "correlations": build_price_correlations(bars_by_symbol),
+            "maxDrawdownContributions": {
+                item: values["maxDrawdownContribution"]
+                for item, values in report["perSymbol"].items()
+            },
+        }
         report["source"]["symbols"] = sorted(bars_by_symbol)
         report["series"]["prices"] = bars_by_symbol
 
@@ -1852,7 +2025,7 @@ def build_analysis_report(
 
 def build_validation_report(
     *,
-    bars: list[dict[str, Any]],
+    bars: list[dict[str, Any]] | dict[str, list[dict[str, Any]]],
     strategy: dict[str, Any],
     symbol: str,
     interval: str,
@@ -1866,6 +2039,8 @@ def build_validation_report(
     on_validation_progress: Callable[[str, int], None] | None = None,
 ) -> dict[str, Any]:
     """Build a normal analysis report plus an additive validation block."""
+    if isinstance(bars, dict):
+        raise ValueError("multi-symbol validation is not supported")
     report = build_analysis_report(
         bars=bars,
         strategy=strategy,
@@ -2728,21 +2903,60 @@ def _funding_config(strategy: dict[str, Any], params: dict[str, Any]) -> dict[st
             "funding_enabled": enabled,
             "funding_rates": [],
             "funding_metadata": {},
+            "funding_rates_by_symbol": {},
+            "funding_metadata_by_symbol": {},
         }
+    by_symbol = dict(funding_data.get("bySymbol") or {})
     return {
         "funding_enabled": enabled,
         "funding_rates": list(funding_data.get("rates") or []),
         "funding_metadata": dict(funding_data.get("metadata") or {}),
+        "funding_rates_by_symbol": {
+            str(symbol).upper(): list(item.get("rates") or [])
+            for symbol, item in by_symbol.items()
+        },
+        "funding_metadata_by_symbol": {
+            str(symbol).upper(): dict(item.get("metadata") or {})
+            for symbol, item in by_symbol.items()
+        },
     }
 
 
 def _risk_config(strategy: dict[str, Any], params: dict[str, Any]) -> dict[str, Any]:
+    from .engine.broker import ExchangeRules
+
     risk_data = strategy.get("_risk_data") or {}
+    by_symbol = dict(risk_data.get("bySymbol") or {})
     return {
         "maintenance_brackets": list(risk_data.get("brackets") or []),
         "bracket_metadata": dict(risk_data.get("bracketMetadata") or {}),
         "mark_price_bars": list(risk_data.get("markBars") or []),
         "mark_price_metadata": dict(risk_data.get("markMetadata") or {}),
+        "rules_by_symbol": {
+            str(symbol).upper(): ExchangeRules(
+                tick_size=float(item["rules"].get("tickSize", 0.01)),
+                step_size=float(item["rules"].get("stepSize", 0.00001)),
+                min_notional=float(item["rules"].get("minNotional", 0.0)),
+            )
+            for symbol, item in by_symbol.items()
+            if item.get("rules")
+        },
+        "maintenance_brackets_by_symbol": {
+            str(symbol).upper(): list(item.get("brackets") or [])
+            for symbol, item in by_symbol.items()
+        },
+        "bracket_metadata_by_symbol": {
+            str(symbol).upper(): dict(item.get("bracketMetadata") or {})
+            for symbol, item in by_symbol.items()
+        },
+        "mark_price_bars_by_symbol": {
+            str(symbol).upper(): list(item.get("markBars") or [])
+            for symbol, item in by_symbol.items()
+        },
+        "mark_price_metadata_by_symbol": {
+            str(symbol).upper(): dict(item.get("markMetadata") or {})
+            for symbol, item in by_symbol.items()
+        },
         "liquidation_insurance_fee": float(params.get("liquidationInsuranceFee", 0.005)),
     }
 

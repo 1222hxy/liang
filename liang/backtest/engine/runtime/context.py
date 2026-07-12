@@ -70,6 +70,9 @@ class OrdersFacade:
         else:
             self._last_close = {"": float(close)}
         self._primary_symbol = str(primary_symbol).upper()
+        update_marks = getattr(self._gateway, "set_mark_prices", None)
+        if callable(update_marks):
+            update_marks(self._last_close)
 
     def _reference_price(self, intent: OrderIntent) -> float:
         symbol = str(intent.symbol or self._primary_symbol).upper()
@@ -104,10 +107,12 @@ class OrdersFacade:
         return self._gateway.fills(client_order_id)
 
     def estimate(self, intent: OrderIntent | dict[str, Any], *, price: float | None = None,
-                 is_maker: bool = False) -> OrderEstimate:
+                  is_maker: bool = False) -> OrderEstimate:
         """Dry-run an order's cost at ``price`` (defaults to the current close)."""
         normalized = _coerce_intent(intent)
         ref = price if price is not None else self._reference_price(normalized)
+        if ref <= 0:
+            raise ValueError("reference price is unavailable for the requested symbol")
         return self._gateway.estimate(normalized, ref, is_maker=is_maker)
 
     def next_client_order_id(self) -> str:

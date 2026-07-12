@@ -226,7 +226,11 @@ class FuturesAccount:
     def margin_balance(self, mark_price: float | Mapping[str, float]) -> float:
         return self.equity(mark_price)
 
-    def liquidation_price(self, symbol: str | None = None) -> float | None:
+    def liquidation_price(
+        self,
+        symbol: str | None = None,
+        marks: Mapping[str, float] | None = None,
+    ) -> float | None:
         key = self._position_key(symbol)
         pos = self.positions.get(key)
         brackets_for_symbol = self.maintenance_brackets_by_symbol.get(
@@ -234,6 +238,22 @@ class FuturesAccount:
         )
         if pos is None or pos.quantity == 0 or not brackets_for_symbol:
             return None
+        if self.multi_symbol_mode and len(self.positions) > 1 and marks is None:
+            return None
+        other_unrealized = 0.0
+        other_maintenance = 0.0
+        if marks is not None:
+            for other_symbol, other_position in self.positions.items():
+                if other_symbol == key:
+                    continue
+                other_mark = self._mark(marks, other_symbol)
+                other_unrealized += other_position.unrealized_pnl(other_mark)
+                other_maintenance += self.maint_margin(
+                    other_mark, symbol=other_symbol
+                )
+        cross_margin_support = (
+            self.wallet_balance + other_unrealized - other_maintenance
+        )
         quantity = abs(pos.quantity)
         for bracket in sorted(
             brackets_for_symbol,
@@ -245,12 +265,20 @@ class FuturesAccount:
                 denominator = quantity * (1.0 - rate)
                 if denominator <= 0:
                     continue
-                price = (quantity * pos.entry_price - self.wallet_balance - cumulative) / denominator
+                price = (
+                    quantity * pos.entry_price
+                    - cross_margin_support
+                    - cumulative
+                ) / denominator
             else:
                 denominator = quantity * (1.0 + rate)
                 if denominator <= 0:
                     continue
-                price = (self.wallet_balance + quantity * pos.entry_price + cumulative) / denominator
+                price = (
+                    cross_margin_support
+                    + quantity * pos.entry_price
+                    + cumulative
+                ) / denominator
             floor = float(bracket.get("notionalFloor", 0.0))
             cap = float(bracket.get("notionalCap", float("inf")))
             notional = quantity * price
@@ -267,6 +295,7 @@ class FuturesAccount:
         taker_fee_rate: float,
         insurance_fee_rate: float,
         symbol: str | None = None,
+        _absorb_wallet_deficit: bool = True,
     ) -> dict[str, Any] | None:
         key = self._position_key(symbol)
         pos = self.positions.get(key)
@@ -301,7 +330,9 @@ class FuturesAccount:
         if trade is None:
             return None
         self.total_liquidation_fees += taker_fee + insurance_fee
-        deficit_absorbed = max(-self.wallet_balance, 0.0)
+        deficit_absorbed = (
+            max(-self.wallet_balance, 0.0) if _absorb_wallet_deficit else 0.0
+        )
         if deficit_absorbed:
             self.wallet_balance = 0.0
         trade["liquidationTakerFee"] = round(taker_fee, 8)
@@ -646,19 +677,31 @@ class FuturesAccount:
         index: int,
         taker_fee_rate: float,
         insurance_fee_rate: float,
+        indices: Mapping[str, int] | None = None,
     ) -> list[dict[str, Any]]:
-        """Account-level cross liquidation, closing every symbol in order."""
+        """Account-level cross liquidation, closing every symbol atomically."""
         maintenance = self.maint_margin(marks)
         if maintenance <= 0 or self.margin_balance(marks) >= maintenance:
             return []
         events: list[dict[str, Any]] = []
+        first_trade = len(self.trades)
         for symbol in sorted(self.positions):
             event = self.liquidate(
-                self._mark(marks, symbol), time=time, index=index,
+                self._mark(marks, symbol), time=time,
+                index=(indices.get(symbol, index) if indices is not None else index),
                 taker_fee_rate=taker_fee_rate,
                 insurance_fee_rate=insurance_fee_rate,
                 symbol=symbol,
+                _absorb_wallet_deficit=False,
             )
             if event is not None:
                 events.append(event)
+        deficit_absorbed = max(-self.wallet_balance, 0.0)
+        if deficit_absorbed:
+            self.wallet_balance = 0.0
+            events[-1]["walletDeficitAbsorbed"] = deficit_absorbed
+            events[-1]["walletBalance"] = self.wallet_balance
+        if len(self.trades) > first_trade:
+            trade = self.trades[-1]
+            trade["netCapitalAfterTrade"] = round(self.wallet_balance, 8)
         return events

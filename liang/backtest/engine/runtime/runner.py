@@ -180,7 +180,9 @@ def run_runtime_backtest(bars: list[dict[str, Any]] | dict[str, list[dict[str, A
             "amount": round(equity - peak_equity, 6),
         })
         exposure_series.append({"time": time, "value": round(account.exposure(mark_bar["close"]), 6)})
-        leverage_series.append({"time": time, "value": round(account.leverage_used(mark_bar["close"]), 6)})
+        leverage_used = account.leverage_used(mark_bar["close"])
+        leverage_series.append({"time": time, "value": round(leverage_used, 6)})
+        account.max_leverage_used = max(account.max_leverage_used, leverage_used)
 
         if on_progress is not None and (index % progress_step == 0 or index == total - 1):
             on_progress(index + 1, total)
@@ -269,7 +271,7 @@ def _run_multi_runtime_backtest(
         ),
     )
     account_prov = AccountProvider(account, config.cost)
-    pos_prov = PositionProvider(account, symbols)
+    pos_prov = PositionProvider(account, [primary, *symbols])
     orders_facade = OrdersFacade(gateway)
     ctx = RuntimeContext(
         data=data, account=account_prov, positions=pos_prov, orders=orders_facade,
@@ -326,11 +328,23 @@ def _run_multi_runtime_backtest(
             settle_funding_points(
                 account, crossed[item][0], mark_price=mark_bar["open"], symbol=item
             )
-        _liquidate_multi_if_needed(account, last_marks, gateway, time, clock_index, config)
+        liquidated = _liquidate_multi_if_needed(
+            account, last_marks, gateway, time, clock_index, config,
+            mark_bars={item: value[1] for item, value in fresh.items()},
+            source_indices={
+                item: alignment.visible_indices[item][clock_index]
+                for item in account.positions
+            },
+        )
 
-        for item in symbols:
-            if item in fresh:
-                gateway.match(fresh[item][0], brokers[item], clock_index)
+        if not liquidated:
+            for item in symbols:
+                if item not in fresh:
+                    continue
+                gateway.match(
+                    fresh[item][0], brokers[item], clock_index,
+                    position_index=alignment.visible_indices[item][clock_index],
+                )
 
         for item in symbols:
             if item not in fresh:
@@ -340,21 +354,31 @@ def _run_multi_runtime_backtest(
                 account, crossed[item][1], mark_price=mark_bar["open"], symbol=item
             )
             previous_symbol_time[item] = int(time)
-        _liquidate_multi_if_needed(account, last_marks, gateway, time, clock_index, config)
-
-        if config.max_hold_bars is not None:
-            for item in symbols:
-                pos = account.get_position(item)
-                if pos is None or clock_index - pos.entry_index < config.max_hold_bars:
-                    continue
-                bar = last_bars[item]
-                gateway.force_close(
-                    bar, brokers[item], last_marks[item], "time-exit",
-                    float(bar.get("volume", 0.0)), clock_index, symbol=item,
-                )
+        _liquidate_multi_if_needed(
+            account, last_marks, gateway, time, clock_index, config,
+            mark_bars={item: value[1] for item, value in fresh.items()},
+            source_indices={
+                item: alignment.visible_indices[item][clock_index]
+                for item in account.positions
+            },
+        )
 
         for item, (_, mark_bar) in fresh.items():
             last_marks[item] = float(mark_bar["close"])
+
+        if config.max_hold_bars is not None:
+            for item in sorted(fresh):
+                pos = account.get_position(item)
+                source_index = alignment.visible_indices[item][clock_index]
+                if pos is None or source_index - pos.entry_index < config.max_hold_bars:
+                    continue
+                bar = fresh[item][0]
+                gateway.force_close(
+                    bar, brokers[item], float(bar["close"]), "time-exit",
+                    float(bar.get("volume", 0.0)), clock_index, symbol=item,
+                    position_index=source_index,
+                )
+
         data._advance(clock_index, last_marks, {
             item: funding[item].rate_at(int(time)) for item in symbols
         })
@@ -369,11 +393,15 @@ def _run_multi_runtime_backtest(
                 if account.get_position(item) is None:
                     continue
                 bar = last_bars[item]
+                source_index = alignment.visible_indices[item][clock_index]
                 gateway.force_close(
-                    bar, brokers[item], last_marks[item], "end-of-range",
+                    bar, brokers[item], float(bar["close"]), "end-of-range",
                     float(bar.get("volume", 0.0)), clock_index, symbol=item,
+                    now=int(time),
+                    position_index=source_index,
                 )
             dispatcher.dispatch_once()
+            gateway.expire_all(now=int(time))
         else:
             if not initialized:
                 initialize = getattr(strategy, "initialize_context", None)
@@ -439,19 +467,73 @@ def _liquidate_multi_if_needed(
     time: int,
     index: int,
     config: FuturesEngineConfig,
-) -> None:
+    *,
+    mark_bars: dict[str, dict[str, float]] | None = None,
+    source_indices: dict[str, int] | None = None,
+) -> bool:
     if not account.positions or not marks:
-        return
+        return False
+    liquidation_marks = _multi_liquidation_marks(account, marks, mark_bars or {})
     events = account.liquidate_all(
-        marks, time=int(time), index=index, taker_fee_rate=config.cost.taker_fee,
+        liquidation_marks, time=int(time), index=index,
+        taker_fee_rate=config.cost.taker_fee,
         insurance_fee_rate=config.liquidation_insurance_fee,
+        indices=source_indices,
     )
     if not events:
-        return
+        return False
     gateway.expire_all(now=int(time), reason="liquidation")
     first_count = account.liquidation_count - len(events) + 1
     for offset, event in enumerate(events):
         gateway.markers.append(_liquidation_marker(event, first_count + offset))
+    return True
+
+
+def _multi_liquidation_marks(
+    account: FuturesAccount,
+    open_marks: dict[str, float],
+    mark_bars: dict[str, dict[str, float]],
+) -> dict[str, float]:
+    """Return the first portfolio-wide maintenance boundary in this bar."""
+    opening = {symbol: float(price) for symbol, price in open_marks.items()}
+    if _portfolio_requires_liquidation(account, opening):
+        return opening
+
+    adverse = dict(opening)
+    for symbol, position in sorted(account.positions.items()):
+        mark_bar = mark_bars.get(symbol)
+        if mark_bar is None:
+            continue
+        adverse[symbol] = float(
+            mark_bar["low"] if position.sign > 0 else mark_bar["high"]
+        )
+    if not _portfolio_requires_liquidation(account, adverse):
+        return opening
+
+    low = 0.0
+    high = 1.0
+    for _ in range(64):
+        fraction = (low + high) / 2.0
+        candidate = {
+            symbol: opening[symbol] + (adverse[symbol] - opening[symbol]) * fraction
+            for symbol in opening
+        }
+        if _portfolio_requires_liquidation(account, candidate):
+            high = fraction
+        else:
+            low = fraction
+    return {
+        symbol: opening[symbol] + (adverse[symbol] - opening[symbol]) * high
+        for symbol in opening
+    }
+
+
+def _portfolio_requires_liquidation(
+    account: FuturesAccount,
+    marks: dict[str, float],
+) -> bool:
+    maintenance = account.maint_margin(marks)
+    return maintenance > 0 and account.margin_balance(marks) < maintenance
 
 
 def _build_indicator_series(strategy: Any, bars: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:

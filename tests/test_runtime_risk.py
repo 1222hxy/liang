@@ -32,6 +32,59 @@ def _gateway(*, risk=None):
     return account, gateway
 
 
+def _multi_gateway(*, risk=None, max_total_exposure=2.0, initial_capital=1_000.0):
+    account = FuturesAccount(
+        initial_capital=initial_capital,
+        leverage=2.0,
+        max_position_fraction=2.0,
+        max_total_exposure=max_total_exposure,
+        multi_symbol_mode=True,
+    )
+    brokers = {
+        symbol: Broker(
+            ExchangeRules(0.0001, 0.00001, 0.0),
+            CostModel(0.0, 0.0, "percent", 0.0),
+        )
+        for symbol in ("BTCUSDT", "ETHUSDT")
+    }
+    gateway = BacktestOrderGateway(
+        "BTCUSDT", account, leverage=2.0, broker=brokers, risk=risk
+    )
+    return account, gateway
+
+
+def _seed_long(
+    account: FuturesAccount,
+    *,
+    symbol: str,
+    quantity: float,
+    entry_price: float,
+) -> None:
+    broker = Broker(
+        ExchangeRules(0.0001, 0.00001, 0.0),
+        CostModel(0.0, 0.0, "percent", 0.0),
+    )
+    fill = broker.build_fill(
+        side="BUY",
+        reference_price=entry_price,
+        requested_quantity=quantity,
+        bar_volume=1_000_000.0,
+    )
+    account.open(
+        fill,
+        side_sign=1,
+        time=0,
+        index=0,
+        reason="seed",
+        leverage=account.leverage,
+        mark_price=entry_price,
+        stop=None,
+        take=None,
+        trail=None,
+        symbol=symbol,
+    )
+
+
 def _assert_rejected(intent: OrderIntent, reason: str, *, risk=None, price=100.0):
     account, gateway = _gateway(risk=risk)
     ticket = gateway.place(intent, now=1, reference_price=price)
@@ -84,6 +137,15 @@ def test_rejects_order_above_notional_limit():
         "max-order-notional-exceeded",
         risk=BacktestRiskEngine(max_order_notional=1000.0),
         price=100.0,
+    )
+
+
+def test_market_order_without_reference_price_is_rejected():
+    _assert_rejected(
+        OrderIntent(symbol="BTCUSDT", side="BUY", type="MARKET", quantity=1.0),
+        "reference-price-unavailable",
+        risk=BacktestRiskEngine(max_order_notional=1.0),
+        price=0.0,
     )
 
 
@@ -154,3 +216,132 @@ def test_risk_enforces_per_symbol_and_account_notional_layers():
         ),
         price=60.0,
     )
+
+
+def test_notional_limit_counts_already_accepted_orders():
+    _, gateway = _gateway(risk=BacktestRiskEngine(max_symbol_notional=1_000.0))
+    first = gateway.place(
+        OrderIntent(symbol="BTCUSDT", side="BUY", quantity=6.0),
+        now=1,
+        reference_price=100.0,
+    )
+    second = gateway.place(
+        OrderIntent(symbol="BTCUSDT", side="BUY", quantity=6.0),
+        now=1,
+        reference_price=100.0,
+    )
+
+    assert first.accepted is True
+    assert second.accepted is False
+    assert second.reject_reason == "max-symbol-notional-exceeded"
+
+
+def test_account_max_total_exposure_counts_pending_orders_across_symbols():
+    _, gateway = _multi_gateway(
+        risk=BacktestRiskEngine(), max_total_exposure=1.0
+    )
+    first = gateway.place(
+        OrderIntent(symbol="BTCUSDT", side="BUY", quantity=8.0),
+        now=1,
+        reference_price=100.0,
+    )
+    second = gateway.place(
+        OrderIntent(symbol="ETHUSDT", side="BUY", quantity=8.0),
+        now=1,
+        reference_price=100.0,
+    )
+
+    assert first.accepted is True
+    assert second.accepted is False
+    assert second.reject_reason == "max-total-exposure-exceeded"
+
+
+def test_flip_and_pending_orders_use_projected_net_exposure():
+    account, gateway = _multi_gateway(
+        risk=BacktestRiskEngine(),
+        max_total_exposure=1.0,
+        initial_capital=10_000.0,
+    )
+    _seed_long(
+        account, symbol="BTCUSDT", quantity=50.0, entry_price=100.0,
+    )
+    gateway.set_mark_prices({"BTCUSDT": 100.0, "ETHUSDT": 100.0})
+
+    flip = gateway.place(
+        OrderIntent(symbol="BTCUSDT", side="SELL", quantity=120.0),
+        now=1,
+        reference_price=100.0,
+    )
+    fills_remaining_capacity = gateway.place(
+        OrderIntent(symbol="ETHUSDT", side="BUY", quantity=30.0),
+        now=1,
+        reference_price=100.0,
+    )
+    exceeds_after_pending = gateway.place(
+        OrderIntent(symbol="ETHUSDT", side="BUY", quantity=0.1),
+        now=1,
+        reference_price=100.0,
+    )
+
+    assert flip.accepted is True  # BTC final: long 50 -> short 70 = 7,000
+    assert fills_remaining_capacity.accepted is True  # + ETH 3,000 = 10,000
+    assert exceeds_after_pending.accepted is False
+    assert exceeds_after_pending.reject_reason == "max-total-exposure-exceeded"
+
+
+def test_total_exposure_uses_marked_equity_for_profit_and_loss():
+    profitable, profit_gateway = _multi_gateway(
+        risk=BacktestRiskEngine(),
+        max_total_exposure=1.0,
+        initial_capital=10_000.0,
+    )
+    _seed_long(
+        profitable, symbol="BTCUSDT", quantity=50.0, entry_price=100.0,
+    )
+    profit_marks = {"BTCUSDT": 200.0, "ETHUSDT": 100.0}
+    profit_gateway.set_mark_prices(profit_marks)
+    target = profitable.target_quantity(200.0, 1.0, profit_marks)
+    profit_order = profit_gateway.place(
+        OrderIntent(
+            symbol="BTCUSDT",
+            side="BUY",
+            quantity=target - 50.0,
+        ),
+        now=1,
+        reference_price=200.0,
+    )
+
+    losing, loss_gateway = _multi_gateway(
+        risk=BacktestRiskEngine(),
+        max_total_exposure=1.0,
+        initial_capital=10_000.0,
+    )
+    _seed_long(
+        losing, symbol="BTCUSDT", quantity=50.0, entry_price=100.0,
+    )
+    loss_gateway.set_mark_prices({"BTCUSDT": 50.0, "ETHUSDT": 100.0})
+    loss_order = loss_gateway.place(
+        OrderIntent(symbol="BTCUSDT", side="BUY", quantity=110.0),
+        now=1,
+        reference_price=50.0,
+    )
+
+    assert target == 75.0
+    assert profit_order.accepted is True  # marked equity is 15,000
+    assert loss_order.accepted is False  # 8,000 notional > 7,500 equity
+    assert loss_order.reject_reason == "max-total-exposure-exceeded"
+
+
+def test_order_for_symbol_outside_runtime_universe_is_rejected():
+    _, gateway = _multi_gateway(risk=BacktestRiskEngine())
+
+    ticket = gateway.place(
+        OrderIntent(symbol="DOGEUSDT", side="BUY", quantity=10.0),
+        now=1,
+        reference_price=0.1,
+    )
+
+    assert ticket.accepted is False
+    assert ticket.reject_reason == "symbol-not-in-universe"
+    assert gateway.open_order_count() == 0
+    assert gateway.reserved_margin() == 0.0

@@ -1,3 +1,4 @@
+import json
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -88,6 +89,103 @@ def test_urlopen_with_retry_does_not_retry_non_retryable_status(monkeypatch):
     assert attempts["count"] == 1
 
 
+def test_fetch_futures_exchange_rules_parses_public_filters(tmp_path):
+    class Gateway:
+        async def exchange_info(self, **kwargs):
+            assert kwargs == {"symbol": "ETHUSDT"}
+            return {
+                "symbols": [{
+                    "symbol": "ETHUSDT",
+                    "filters": [
+                        {"filterType": "PRICE_FILTER", "tickSize": "0.10"},
+                        {"filterType": "LOT_SIZE", "stepSize": "0.001"},
+                        {"filterType": "NOTIONAL", "minNotional": "5"},
+                    ],
+                }]
+            }
+
+    rules = binance_data.fetch_futures_exchange_rules(
+        "ethusdt", output_dir=tmp_path, gateway=Gateway()
+    )
+
+    assert rules["tickSize"] == 0.1
+    assert rules["stepSize"] == 0.001
+    assert rules["minNotional"] == 5.0
+    assert Path(rules["cachePath"]).exists()
+
+
+def test_fetch_futures_exchange_rules_recovers_from_corrupt_cache(tmp_path):
+    cache = tmp_path / "ETHUSDT.json"
+    cache.write_text("{not-json", encoding="utf-8")
+    calls = []
+
+    class Gateway:
+        async def exchange_info(self, **kwargs):
+            calls.append(kwargs)
+            return {
+                "symbols": [{
+                    "symbol": "ETHUSDT",
+                    "filters": [
+                        {"filterType": "PRICE_FILTER", "tickSize": "0.20"},
+                        {"filterType": "LOT_SIZE", "stepSize": "0.002"},
+                        {"filterType": "MIN_NOTIONAL", "notional": "10"},
+                    ],
+                }]
+            }
+
+    rules = binance_data.fetch_futures_exchange_rules(
+        "ETHUSDT", output_dir=tmp_path, gateway=Gateway()
+    )
+
+    assert calls == [{"symbol": "ETHUSDT"}]
+    assert rules["tickSize"] == 0.2
+    assert json.loads(cache.read_text(encoding="utf-8"))["stepSize"] == 0.002
+
+
+def test_fetch_futures_exchange_rules_refreshes_only_after_ttl(monkeypatch, tmp_path):
+    monkeypatch.setattr(binance_data.time, "time", lambda: 1_000.0)
+    cache = tmp_path / "BTCUSDT.json"
+    cached = {
+        "symbol": "BTCUSDT",
+        "tickSize": 0.1,
+        "stepSize": 0.001,
+        "minNotional": 5.0,
+        "metadata": {"source": "cache", "updatedAt": 990},
+    }
+    cache.write_text(json.dumps(cached), encoding="utf-8")
+    calls = []
+
+    class Gateway:
+        async def exchange_info(self, **kwargs):
+            calls.append(kwargs)
+            return {
+                "symbols": [{
+                    "symbol": "BTCUSDT",
+                    "filters": [
+                        {"filterType": "PRICE_FILTER", "tickSize": "0.50"},
+                        {"filterType": "LOT_SIZE", "stepSize": "0.010"},
+                        {"filterType": "MIN_NOTIONAL", "notional": "20"},
+                    ],
+                }]
+            }
+
+    fresh = binance_data.fetch_futures_exchange_rules(
+        "BTCUSDT", output_dir=tmp_path, gateway=Gateway(),
+        cache_ttl_seconds=60,
+    )
+    cached["metadata"]["updatedAt"] = 900
+    cache.write_text(json.dumps(cached), encoding="utf-8")
+    refreshed = binance_data.fetch_futures_exchange_rules(
+        "BTCUSDT", output_dir=tmp_path, gateway=Gateway(),
+        cache_ttl_seconds=60,
+    )
+
+    assert fresh["tickSize"] == 0.1
+    assert calls == [{"symbol": "BTCUSDT"}]
+    assert refreshed["tickSize"] == 0.5
+    assert refreshed["metadata"]["updatedAt"] == 1_000
+
+
 def test_multi_symbol_loader_uses_existing_caches_in_symbol_order(monkeypatch, tmp_path):
     calls = []
 
@@ -116,6 +214,12 @@ def test_multi_symbol_loader_uses_existing_caches_in_symbol_order(monkeypatch, t
         binance_data, "fetch_leverage_brackets",
         lambda symbol, **kwargs: calls.append(("brackets", symbol)) or {},
     )
+    monkeypatch.setattr(
+        binance_data,
+        "fetch_futures_exchange_rules",
+        lambda symbol, **kwargs: calls.append(("rules", symbol)) or {},
+        raising=False,
+    )
 
     loaded = binance_data.load_multi_symbol_market_data(
         ["ethusdt", "BTCUSDT"], interval="1h", start=0, end=0,
@@ -125,4 +229,7 @@ def test_multi_symbol_loader_uses_existing_caches_in_symbol_order(monkeypatch, t
     assert list(loaded) == ["BTCUSDT", "ETHUSDT"]
     assert [item for item in calls if item[0] == "kline"] == [
         ("kline", "BTCUSDT"), ("kline", "ETHUSDT")
+    ]
+    assert [item for item in calls if item[0] == "rules"] == [
+        ("rules", "BTCUSDT"), ("rules", "ETHUSDT")
     ]

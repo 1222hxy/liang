@@ -3,6 +3,8 @@ from __future__ import annotations
 from copy import deepcopy
 import json
 
+import pytest
+
 from liang.backtest.analysis import STRATEGY_PRESETS, build_mock_price_bars, build_validation_report
 from liang.backtest.validation.runner import axes_to_param_grid, infer_param_axes, run_validation
 
@@ -70,3 +72,16 @@ def test_build_validation_report_is_strict_json_serializable():
     assert "validation" in report
     assert report["logs"][-1]["message"].startswith("Validation suite completed")
     json.dumps(report, allow_nan=False)
+
+
+def test_validation_rejects_multi_symbol_bars_with_specific_error():
+    bars = _bars()
+    with pytest.raises(
+        ValueError,
+        match="multi-symbol validation is not supported",
+    ):
+        run_validation(
+            bars={"BTCUSDT": bars, "ETHUSDT": bars},
+            strategy=_strategy(),
+            initial_capital=10_000,
+        )

@@ -273,11 +273,12 @@ class LiveOrderGateway(OrderGatewayLike):
             return False
 
     def cancel_all(self, symbol: str | None = None, *, now: int) -> int:
+        target = str(symbol).upper() if symbol is not None else None
         count = 0
         for cid, view in list(self._orders.items()):
             if not view.status.is_active:
                 continue
-            if symbol is not None and view.symbol != symbol:
+            if target is not None and view.symbol != target:
                 continue
             if self.cancel(cid, now=now):
                 count += 1

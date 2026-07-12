@@ -450,9 +450,10 @@ class EventOrderGateway(OrderGatewayLike):
         return True
 
     def cancel_all(self, symbol: str | None = None, *, now: int) -> int:
+        target = str(symbol).upper() if symbol is not None else None
         count = 0
         for view in list(self._views.values()):
-            if (symbol is None or view.symbol == symbol) and self.cancel(view.client_order_id, now=now):
+            if (target is None or view.symbol == target) and self.cancel(view.client_order_id, now=now):
                 count += 1
         return count
 

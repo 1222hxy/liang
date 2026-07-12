@@ -47,7 +47,9 @@ class FuturesEngineConfig:
     funding_rates_by_symbol: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     funding_metadata_by_symbol: dict[str, dict[str, Any]] = field(default_factory=dict)
     maintenance_brackets_by_symbol: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    bracket_metadata_by_symbol: dict[str, dict[str, Any]] = field(default_factory=dict)
     mark_price_bars_by_symbol: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    mark_price_metadata_by_symbol: dict[str, dict[str, Any]] = field(default_factory=dict)
     funding_enabled: bool = False
     funding_rates: list[dict[str, Any]] = field(default_factory=list)
     funding_metadata: dict[str, Any] = field(default_factory=dict)
@@ -122,9 +124,62 @@ def finalize_futures_result(
         float(mark_audit.get("fallbackRatio", 0.0))
         if mark_bar_count else 0.0
     )
+    symbol_brackets_modelled = bool(config.maintenance_brackets_by_symbol) and all(
+        config.maintenance_brackets_by_symbol.values()
+    )
+    symbol_mark_prices_modelled = bool(config.mark_price_bars_by_symbol) and all(
+        config.mark_price_bars_by_symbol.values()
+    )
+    funding_interval = _metadata_value(
+        config.funding_metadata_by_symbol,
+        "settlementIntervalHours",
+        mixed=None,
+    ) if config.funding_metadata_by_symbol else config.funding_metadata.get(
+        "settlementIntervalHours"
+    )
+    bracket_source = (
+        _metadata_value(
+            config.bracket_metadata_by_symbol, "source", mixed="mixed"
+        )
+        if config.bracket_metadata_by_symbol
+        else config.bracket_metadata.get("source")
+    )
+    if bracket_source is None and symbol_brackets_modelled:
+        bracket_source = "per-symbol"
+    mark_price_source = (
+        _metadata_value(
+            config.mark_price_metadata_by_symbol, "source", mixed="mixed"
+        )
+        if config.mark_price_metadata_by_symbol
+        else config.mark_price_metadata.get("source")
+    )
+    if mark_price_source is None and symbol_mark_prices_modelled:
+        mark_price_source = "per-symbol"
+    if config.mark_price_metadata_by_symbol:
+        mark_symbols = (
+            set(config.mark_price_bars_by_symbol)
+            | set(config.mark_price_metadata_by_symbol)
+        )
+        configured_mark_fallback = any(
+            bool(config.mark_price_metadata_by_symbol.get(symbol, {}).get(
+                "fallback",
+                not config.mark_price_bars_by_symbol.get(symbol),
+            ))
+            for symbol in mark_symbols
+        )
+    else:
+        configured_mark_fallback = bool(config.mark_price_metadata.get(
+            "fallback",
+            not (config.mark_price_bars or symbol_mark_prices_modelled),
+        ))
     mark_fallback = bool(
         mark_fallback_count
-        or config.mark_price_metadata.get("fallback", not config.mark_price_bars)
+        or configured_mark_fallback
+    )
+    liquidation_modelled = (
+        symbol_brackets_modelled
+        if config.maintenance_brackets_by_symbol
+        else bool(config.maintenance_brackets)
     )
     futures = {
         "market": "futures",
@@ -134,12 +189,12 @@ def finalize_futures_result(
         "shortTrades": sum(1 for trade in account.trades if trade["direction"] == "SHORT"),
         "totalFunding": round(account.total_funding, 8),
         "fundingModelled": config.funding_enabled,
-        "fundingIntervalHours": config.funding_metadata.get("settlementIntervalHours"),
+        "fundingIntervalHours": funding_interval,
         "liquidationCount": account.liquidation_count,
         "totalLiquidationFees": round(account.total_liquidation_fees, 8),
-        "liquidationModelled": bool(config.maintenance_brackets),
-        "bracketSource": config.bracket_metadata.get("source", "engine-default"),
-        "markPriceSource": config.mark_price_metadata.get("source", "ordinary-ohlc-fallback"),
+        "liquidationModelled": liquidation_modelled,
+        "bracketSource": bracket_source or "engine-default",
+        "markPriceSource": mark_price_source or "ordinary-ohlc-fallback",
         "markPriceFallback": mark_fallback,
         "markPriceBarCount": mark_bar_count,
         "markPriceFallbackBarCount": mark_fallback_count,
@@ -166,6 +221,19 @@ def finalize_futures_result(
             key=lambda event: int(event.get("time", 0)),
         ),
     )
+
+
+def _metadata_value(
+    metadata_by_symbol: dict[str, dict[str, Any]],
+    key: str,
+    *,
+    mixed: Any,
+) -> Any:
+    values = [metadata.get(key) for metadata in metadata_by_symbol.values()]
+    present = {value for value in values if value is not None}
+    if len(present) == 1 and all(value is not None for value in values):
+        return next(iter(present))
+    return mixed if present else None
 
 
 __all__ = ["FuturesEngineConfig", "FuturesEngineResult", "finalize_futures_result"]

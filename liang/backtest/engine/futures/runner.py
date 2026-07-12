@@ -151,7 +151,9 @@ def run_futures_backtest(bars: list[dict[str, Any]], strategy: Strategy,
             "amount": round(equity - peak_equity, 6),
         })
         exposure_series.append({"time": time, "value": round(account.exposure(mark_bar["close"]), 6)})
-        leverage_series.append({"time": time, "value": round(account.leverage_used(mark_bar["close"]), 6)})
+        leverage_used = account.leverage_used(mark_bar["close"])
+        leverage_series.append({"time": time, "value": round(leverage_used, 6)})
+        account.max_leverage_used = max(account.max_leverage_used, leverage_used)
 
         if on_progress is not None and (index % progress_step == 0 or index == total - 1):
             on_progress(index + 1, total)

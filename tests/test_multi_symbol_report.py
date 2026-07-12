@@ -113,3 +113,163 @@ def handle_data(context, data):
     assert 0.0 <= dsr <= 1.0
     assert 0.0 <= pbo["pbo"] <= 1.0
     assert set(monte_carlo["methods"]) == {"tradeOrderShuffle", "tradeResample"}
+
+
+def test_multi_symbol_report_id_includes_the_universe():
+    def build(secondary: str) -> dict:
+        source = f'''\
+def initialize(context):
+    set_universe(["BTCUSDT", "{secondary}"])
+
+def handle_data(context, data):
+    pass
+'''
+        return build_analysis_report(
+            bars={
+                "BTCUSDT": _bars("BTCUSDT", [100.0 + index for index in range(12)]),
+                secondary: _bars(secondary, [50.0 + index for index in range(12)]),
+            },
+            strategy={
+                "id": "universe-id-script",
+                "name": "Universe ID script",
+                "description": "Report identity probe",
+                "parameterSetId": "default",
+                "parameterLabel": "Default",
+                "market": "futures",
+                "interface": "script",
+                "parameters": {"sourceCode": source},
+            },
+            symbol="BTCUSDT",
+            interval="1h",
+            initial_capital=10_000.0,
+            data_files=[],
+            source_mode="mock",
+        )
+
+    eth_report = build("ETHUSDT")
+    sol_report = build("SOLUSDT")
+
+    assert eth_report["reportId"] != sol_report["reportId"]
+
+
+def test_mock_multi_symbol_report_models_secondary_symbol_liquidation():
+    source = '''
+def initialize(context):
+    set_universe(["BTCUSDT", "ETHUSDT"])
+    g.placed = False
+
+def handle_data(context, data):
+    if not g.placed:
+        order("ETHUSDT", 20.0)
+        g.placed = True
+'''
+    btc = _bars("BTCUSDT", [100.0] * 12)
+    eth = _bars("ETHUSDT", [100.0] * 12)
+    eth[2].update(low=90.0)
+
+    report = build_analysis_report(
+        bars={"BTCUSDT": btc, "ETHUSDT": eth},
+        strategy={
+            "id": "secondary-liquidation-script",
+            "name": "Secondary liquidation script",
+            "description": "Risk-model probe",
+            "parameterSetId": "default",
+            "parameterLabel": "Default",
+            "market": "futures",
+            "interface": "script",
+            "parameters": {
+                "sourceCode": source,
+                "leverage": 20.0,
+                "capitalFraction": 20.0,
+                "maxTotalExposure": 20.0,
+                "feeRate": 0.0,
+                "slippageRate": 0.0,
+            },
+        },
+        symbol="BTCUSDT",
+        interval="1h",
+        initial_capital=100.0,
+        data_files=[],
+        source_mode="mock",
+    )
+
+    assert report["summary"]["liquidationCount"] == 1
+    assert report["trades"][0]["symbol"] == "ETHUSDT"
+    assert report["trades"][0]["exitReason"] == "liquidation"
+
+
+def test_multi_symbol_report_aggregates_per_symbol_risk_metadata():
+    source = '''
+def initialize(context):
+    set_universe(["BTCUSDT", "ETHUSDT"])
+
+def handle_data(context, data):
+    pass
+'''
+    btc = _bars("BTCUSDT", [100.0] * 12)
+    eth = _bars("ETHUSDT", [10.0] * 12)
+    brackets = [{
+        "bracket": 1,
+        "initialLeverage": 125,
+        "notionalFloor": 0.0,
+        "notionalCap": float("inf"),
+        "maintMarginRatio": 0.004,
+        "cum": 0.0,
+    }]
+
+    def funding(symbol: str, hours: int) -> dict:
+        return {
+            "rates": [],
+            "metadata": {
+                "symbol": symbol,
+                "settlementIntervalHours": hours,
+            },
+        }
+
+    def risk(symbol: str, source_name: str, rows: list[dict]) -> dict:
+        return {
+            "brackets": brackets,
+            "bracketMetadata": {"symbol": symbol, "source": source_name},
+            "markBars": rows,
+            "markMetadata": {
+                "symbol": symbol,
+                "source": f"{source_name}-marks",
+                "fallback": False,
+            },
+        }
+
+    btc_funding = funding("BTCUSDT", 8)
+    eth_funding = funding("ETHUSDT", 4)
+    btc_risk = risk("BTCUSDT", "btc-source", btc)
+    eth_risk = risk("ETHUSDT", "eth-source", eth)
+    report = build_analysis_report(
+        bars={"BTCUSDT": btc, "ETHUSDT": eth},
+        strategy={
+            "id": "metadata-script",
+            "name": "Metadata script",
+            "description": "Metadata aggregation probe",
+            "parameterSetId": "default",
+            "parameterLabel": "Default",
+            "market": "futures",
+            "interface": "script",
+            "parameters": {"sourceCode": source},
+        },
+        symbol="BTCUSDT",
+        interval="1h",
+        initial_capital=10_000.0,
+        data_files=[],
+        source_mode="mock",
+        funding_data={
+            **btc_funding,
+            "bySymbol": {"BTCUSDT": btc_funding, "ETHUSDT": eth_funding},
+        },
+        risk_data={
+            **btc_risk,
+            "bySymbol": {"BTCUSDT": btc_risk, "ETHUSDT": eth_risk},
+        },
+    )
+
+    futures = report["configSnapshot"]["futures"]
+    assert futures["fundingIntervalHours"] is None
+    assert futures["bracketSource"] == "mixed"
+    assert futures["markPriceSource"] == "mixed"

@@ -156,6 +156,25 @@ def test_long_profits_on_rising_prices_no_costs():
     assert result.futures["longTrades"] == 1
 
 
+def test_futures_max_leverage_samples_every_mark_to_market_bar():
+    result = run_futures_backtest(
+        _bars([100.0, 100.0, 80.0, 80.0]),
+        _ConstantTarget({"fraction": 2.0, "leverage": 5.0}),
+        FuturesEngineConfig(
+            initial_capital=10_000.0,
+            rules=ExchangeRules(0.01, 0.01, 0.0),
+            cost=CostModel(0.0, 0.0, "percent", 0.0),
+            leverage=5.0,
+            max_position_fraction=5.0,
+            max_total_exposure=5.0,
+        ),
+    )
+
+    assert result.futures["maxLeverageUsed"] == max(
+        point["value"] for point in result.leverage_series
+    )
+
+
 def test_fees_reduce_pnl():
     bars = _bars([100, 99, 98, 97, 96, 95, 94, 93, 92, 91, 90])
     cfg = FuturesEngineConfig(
@@ -301,3 +320,8 @@ def test_spot_report_untouched_by_futures_fields():
     assert report["meta"]["engine"] == "liang-bar-engine-v2"
     assert report["configSnapshot"]["dataset"]["marketType"] == "spot"
     assert all(t["direction"] == "LONG" for t in report["trades"])
+    assert set(report) == {
+        "reportId", "reportVersion", "generatedAt", "source", "strategy",
+        "summary", "series", "trades", "orders", "engineOrders",
+        "positions", "costAudit", "configSnapshot", "logs", "meta",
+    }

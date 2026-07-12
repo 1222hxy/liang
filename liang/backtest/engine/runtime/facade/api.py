@@ -147,23 +147,23 @@ class _BarData(_OpaqueFacadeObject):
         _raw_set(self, "_bar", dict(bar))
 
     def __getitem__(self, key: str) -> float:
-        return float(_raw_get(self, "_bar")[key])
+        return _bar_field(self, key)
 
     @property
     def close(self) -> float:
-        return float(_raw_get(self, "_bar")["close"])
+        return _bar_field(self, "close")
 
     @property
     def open(self) -> float:  # noqa: A003 - market field name
-        return float(_raw_get(self, "_bar")["open"])
+        return _bar_field(self, "open")
 
     @property
     def high(self) -> float:
-        return float(_raw_get(self, "_bar")["high"])
+        return _bar_field(self, "high")
 
     @property
     def low(self) -> float:
-        return float(_raw_get(self, "_bar")["low"])
+        return _bar_field(self, "low")
 
     @property
     def volume(self) -> float:
@@ -172,6 +172,18 @@ class _BarData(_OpaqueFacadeObject):
     @property
     def stale(self) -> bool:
         return bool(_raw_get(self, "_bar").get("stale", False))
+
+
+def _bar_field(data: _BarData, key: str) -> float:
+    bar = _raw_get(data, "_bar")
+    if key in bar:
+        return float(bar[key])
+    symbol = str(bar.get("symbol") or "unknown symbol")
+    if bar.get("stale") and "time" not in bar:
+        raise ValueError(
+            f"{symbol} market data is unavailable before its first listed bar"
+        )
+    raise ValueError(f"{symbol} current bar has no {key!r} field")
 
 
 class _PositionObj(_OpaqueFacadeObject):

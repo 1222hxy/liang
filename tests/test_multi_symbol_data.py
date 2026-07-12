@@ -1,3 +1,5 @@
+import pytest
+
 from liang.backtest.engine.runtime.alignment import StaleInterval, align_bars
 from liang.backtest.engine.runtime.providers import DataProvider
 from liang.backtest.engine.runtime.liquidity.runtime import L1_BACKEND_CAPABILITIES
@@ -50,6 +52,41 @@ def test_single_symbol_provider_keeps_primary_api_and_adds_fresh_flag():
     assert provider.of("BTCUSDT") is provider
     assert provider.value("close") == 101
     assert provider.current_bar() == {**bars[1], "stale": False}
+
+
+def test_single_symbol_dict_provider_accepts_mapping_advances():
+    bars = [_bar("BTCUSDT", 0, 100), _bar("BTCUSDT", 3600, 101)]
+    provider = DataProvider({"BTCUSDT": bars}, "BTCUSDT", "usdm_futures")
+
+    provider._advance(1, {"BTCUSDT": 101.0}, {"BTCUSDT": 0.0})
+
+    assert provider.value("close") == 101.0
+    assert provider.mark_price() == 101.0
+
+
+def test_prelisting_symbol_does_not_expose_future_close_or_mark_price():
+    provider = DataProvider({
+        "BTCUSDT": [_bar("BTCUSDT", 0, 100), _bar("BTCUSDT", 3600, 101)],
+        "ETHUSDT": [_bar("ETHUSDT", 7200, 12), _bar("ETHUSDT", 10800, 13)],
+    }, "BTCUSDT", "usdm_futures")
+
+    provider._advance(0, {"BTCUSDT": 100.0}, {})
+    eth = provider.of("ETHUSDT")
+
+    assert eth.value("close") is None
+    assert eth.mark_price() == 0.0
+    assert "close" not in eth.current_bar()
+
+
+def test_alignment_rejects_mixed_base_intervals():
+    btc = [_bar("BTCUSDT", 0, 100), _bar("BTCUSDT", 3600, 101)]
+    eth = [
+        {**_bar("ETHUSDT", 0, 10), "interval": "5m"},
+        {**_bar("ETHUSDT", 300, 11), "interval": "5m"},
+    ]
+
+    with pytest.raises(ValueError, match="base interval"):
+        align_bars({"BTCUSDT": btc, "ETHUSDT": eth})
 
 
 def test_l1_backend_explicitly_declares_single_symbol_capability():

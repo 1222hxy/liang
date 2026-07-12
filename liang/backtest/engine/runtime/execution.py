@@ -130,14 +130,11 @@ class BacktestExecutionEngine:
             symbol=self._mutation_symbol,
         )
         self._record_fill(view, fill, "close", now)
-        self.markers.append({
-            "time": now,
-            "price": fill.fill_price,
-            "label": f"X{len(self._account.trades)}",
-            "action": "exit",
-            "side": order_side,
-            "direction": direction,
-        })
+        self._record_marker(
+            time=now, price=fill.fill_price,
+            label=f"X{len(self._account.trades)}", action="exit",
+            side=order_side, direction=direction,
+        )
         return ExecutionOutcome(OrderStatus.FILLED, reason, fill.fill_price, fill.quantity)
 
     def _open(
@@ -165,9 +162,11 @@ class BacktestExecutionEngine:
         view.executed_qty += fill.quantity
         self._record_fill(view, fill, "open", now)
         direction = "LONG" if side_sign > 0 else "SHORT"
-        self.markers.append({"time": now, "price": fill.fill_price,
-                             "label": f"{direction[0]}{len(self._account.trades) + 1}",
-                             "action": "entry", "side": order_side, "direction": direction})
+        self._record_marker(
+            time=now, price=fill.fill_price,
+            label=f"{direction[0]}{len(self._account.trades) + 1}",
+            action="entry", side=order_side, direction=direction,
+        )
         return ExecutionOutcome(OrderStatus.FILLED, "fill", fill.fill_price, fill.quantity)
 
     def _close(
@@ -199,9 +198,11 @@ class BacktestExecutionEngine:
         view.executed_qty += fill.quantity
         self._record_fill(view, fill, "close", now)
         if trade is not None:
-            self.markers.append({"time": now, "price": fill.fill_price,
-                                 "label": f"X{len(self._account.trades)}",
-                                 "action": "exit", "side": order_side, "direction": direction})
+            self._record_marker(
+                time=now, price=fill.fill_price,
+                label=f"X{len(self._account.trades)}", action="exit",
+                side=order_side, direction=direction,
+            )
         return ExecutionOutcome(OrderStatus.FILLED, "fill", fill.fill_price, fill.quantity)
 
     def _add(
@@ -228,9 +229,10 @@ class BacktestExecutionEngine:
         view.executed_qty += fill.quantity
         self._record_fill(view, fill, "add", now)
         direction = "LONG" if side_sign > 0 else "SHORT"
-        self.markers.append({"time": now, "price": fill.fill_price,
-                             "label": f"{direction[0]}+",
-                             "action": "entry", "side": order_side, "direction": direction})
+        self._record_marker(
+            time=now, price=fill.fill_price, label=f"{direction[0]}+",
+            action="entry", side=order_side, direction=direction,
+        )
         return ExecutionOutcome(OrderStatus.FILLED, "fill", fill.fill_price, fill.quantity)
 
     def _reduce(
@@ -267,9 +269,11 @@ class BacktestExecutionEngine:
         view.executed_qty += fill.quantity
         self._record_fill(view, fill, "reduce", now)
         if trade is not None:
-            self.markers.append({"time": now, "price": fill.fill_price,
-                                 "label": f"X{len(self._account.trades)}",
-                                 "action": "exit", "side": order_side, "direction": direction})
+            self._record_marker(
+                time=now, price=fill.fill_price,
+                label=f"X{len(self._account.trades)}", action="exit",
+                side=order_side, direction=direction,
+            )
         return ExecutionOutcome(OrderStatus.FILLED, "fill", fill.fill_price, fill.quantity)
 
     def _flip(
@@ -304,10 +308,11 @@ class BacktestExecutionEngine:
             symbol=self._mutation_symbol,
         )
         self._record_fill(view, close_fill, "flip-close", now)
-        self.markers.append({"time": now, "price": close_fill.fill_price,
-                             "label": f"X{len(self._account.trades)}",
-                             "action": "exit", "side": close_side,
-                             "direction": close_direction})
+        self._record_marker(
+            time=now, price=close_fill.fill_price,
+            label=f"X{len(self._account.trades)}", action="exit",
+            side=close_side, direction=close_direction,
+        )
         filled_qty = close_fill.quantity
         last_price = close_fill.fill_price
 
@@ -324,13 +329,20 @@ class BacktestExecutionEngine:
                                symbol=self._mutation_symbol)
             self._record_fill(view, open_fill, "flip-open", now)
             new_dir = "LONG" if order_sign > 0 else "SHORT"
-            self.markers.append({"time": now, "price": open_fill.fill_price,
-                                 "label": f"{new_dir[0]}{len(self._account.trades) + 1}",
-                                 "action": "entry", "side": open_side, "direction": new_dir})
+            self._record_marker(
+                time=now, price=open_fill.fill_price,
+                label=f"{new_dir[0]}{len(self._account.trades) + 1}",
+                action="entry", side=open_side, direction=new_dir,
+            )
             filled_qty += open_fill.quantity
             last_price = open_fill.fill_price
         view.executed_qty += filled_qty
         return ExecutionOutcome(OrderStatus.FILLED, "fill", last_price, filled_qty)
+
+    def _record_marker(self, **marker: Any) -> None:
+        if self._account.multi_symbol_mode:
+            marker["symbol"] = self._symbol
+        self.markers.append(marker)
 
     @staticmethod
     def _build_fill(

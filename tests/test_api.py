@@ -228,6 +228,63 @@ def test_create_backtest_task_status_stream_and_result(monkeypatch):
         assert result["costAudit"]["totalTradingCost"] == result["summary"]["totalTradingCost"]
 
 
+def test_create_backtest_task_runs_ui_multi_symbol_script(monkeypatch):
+    root = Path(".tmp/test-api-multi-symbol-task").resolve()
+    reports_root = root / "reports"
+    analysis_root = reports_root / "backtests"
+    data_root = root / "data"
+    analysis_root.mkdir(parents=True, exist_ok=True)
+    data_root.mkdir(parents=True, exist_ok=True)
+    BACKTEST_TASKS.clear()
+    monkeypatch.setattr("liang.api.REPORTS_ROOT", reports_root)
+    monkeypatch.setattr("liang.api.ANALYSIS_REPORTS_ROOT", analysis_root)
+    monkeypatch.setattr("liang.api.DATA_ROOT", data_root)
+    source = '''
+def initialize(context):
+    set_universe(["BTCUSDT", "ETHUSDT"])
+
+def handle_data(context, data):
+    pass
+'''
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/backtests",
+            json={
+                "name": "UI multi-symbol script",
+                "configSnapshot": {
+                    "strategy": {
+                        "strategyId": "ui-multi-symbol",
+                        "strategyName": "UI multi-symbol",
+                        "params": {"sourceCode": source},
+                    },
+                    "dataset": {
+                        "symbol": "BTCUSDT",
+                        "timeframe": "1h",
+                        "startTime": "2026-06-20",
+                        "endTime": "2026-06-21",
+                        "dataSource": "mock",
+                    },
+                    "capital": {"initialBalance": 10_000},
+                },
+            },
+        )
+
+        assert response.status_code == 200
+        backtest_id = response.json()["backtestId"]
+        with client.stream(
+            "GET", f"/api/backtests/{backtest_id}/stream"
+        ) as stream_response:
+            body = "".join(stream_response.iter_text())
+        assert "event: completed" in body
+
+        result_response = client.get(f"/api/backtests/{backtest_id}/result")
+        assert result_response.status_code == 200
+        result = result_response.json()
+        assert result["source"]["symbols"] == ["BTCUSDT", "ETHUSDT"]
+        assert set(result["series"]["prices"]) == {"BTCUSDT", "ETHUSDT"}
+
+
 def test_create_backtest_validation_task_status_stream_and_result(monkeypatch):
     root = Path(".tmp/test-api-backtest-validation-task").resolve()
     reports_root = root / "reports"

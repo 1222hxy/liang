@@ -45,7 +45,10 @@ from .types import (
     order_ticket_accepted,
     snapshot_order_view,
 )
-from .validation import BAR_ORDER_CAPABILITIES, validate_order_intent
+from .validation import (
+    BAR_ORDER_CAPABILITIES,
+    validate_order_intent,
+)
 
 
 class _LiveOrder:
@@ -73,6 +76,9 @@ class BacktestOrderGateway(OrderGatewayLike):
         self._account = account
         self._leverage = leverage if leverage > 0 else 1.0
         self._broker = broker                          # stored so estimate() can dry-run
+        self._allowed_symbols = frozenset(
+            str(item).upper() for item in broker
+        ) if isinstance(broker, Mapping) else frozenset({self._symbol})
         self._matcher = matcher if matcher is not None else BarMatcher()
         self._latency = latency if latency is not None else BarLatencyEngine()
         self._risk = risk if risk is not None else BacktestRiskEngine()
@@ -85,6 +91,7 @@ class BacktestOrderGateway(OrderGatewayLike):
         self._cid_index: dict[str, str] = {}           # client_order_id -> engine_order_id
         self._fills_by_client_id: dict[str, list[FillView]] = {}
         self._bar_index = 0
+        self._mark_prices: dict[str, float] = {}
         self._order_sequence = 0
         self.events: list[OrderEvent] = []
         self.order_records: list[dict[str, Any]] = []
@@ -153,7 +160,7 @@ class BacktestOrderGateway(OrderGatewayLike):
         self._active_orders_by_symbol.setdefault(view.symbol, {})[eid] = live
         self._cid_index[cid] = eid
         self._emit(live, "SUBMITTED", OrderStatus.SUBMITTING, now, reason="place")
-        decision = self._risk_decision(intent, reference_price)
+        decision = self._risk_decision(intent, reference_price, live)
         if not decision.accepted:
             self._reject(live, now, decision.reason)
             return self._ticket(live)
@@ -173,7 +180,14 @@ class BacktestOrderGateway(OrderGatewayLike):
         self,
         intent: OrderIntent,
         reference_price: float | None,
+        current: _LiveOrder,
     ) -> RiskDecision:
+        requested_symbol = str(intent.symbol or self._symbol).upper()
+        if (
+            self._account.multi_symbol_mode
+            and requested_symbol not in self._allowed_symbols
+        ):
+            return RiskDecision(False, "symbol-not-in-universe")
         routed_symbol = (
             intent.symbol if self._account.multi_symbol_mode else self._symbol
         ) or self._symbol
@@ -190,12 +204,20 @@ class BacktestOrderGateway(OrderGatewayLike):
         ):
             return RiskDecision(False, "margin-mode-mismatch")
         try:
+            pending_deltas = self._pending_position_deltas(
+                exclude_engine_id=current.view.engine_order_id
+            )
+            if reference_price is not None:
+                self._mark_prices[str(routed_symbol).upper()] = float(reference_price)
+            current_marks = dict(self._mark_prices)
             decision = self._risk.evaluate(
                 intent,
                 symbol=routed_symbol,
                 account=self._account,
                 open_order_count=max(0, self.open_order_count(routed_symbol) - 1),
                 reference_price=reference_price,
+                marks=current_marks or None,
+                pending_position_deltas=pending_deltas,
             )
         except Exception as exc:
             return RiskDecision(False, f"risk-engine-error:{type(exc).__name__}")
@@ -204,6 +226,35 @@ class BacktestOrderGateway(OrderGatewayLike):
         if decision.accepted:
             return RiskDecision(True)
         return RiskDecision(False, decision.reason or "risk-rejected")
+
+    def _pending_position_deltas(
+        self,
+        *,
+        exclude_engine_id: str | None,
+    ) -> dict[str, float]:
+        """Signed remaining quantities for accepted non-reduce orders.
+
+        Projecting signed quantities lets opposite-side pending orders offset
+        the current position before any excess becomes new exposure.
+        """
+        deltas: dict[str, float] = {}
+        for live in self._active_orders.values():
+            if live.view.engine_order_id == exclude_engine_id:
+                continue
+            if live.view.reduce_only or live.view.close_position:
+                continue
+            remaining = max(live.view.orig_qty - live.view.executed_qty, 0.0)
+            signed = remaining if live.view.side == "BUY" else -remaining
+            symbol = str(live.view.symbol).upper()
+            deltas[symbol] = deltas.get(symbol, 0.0) + signed
+        return deltas
+
+    def set_mark_prices(self, marks: Mapping[str, float]) -> None:
+        """Refresh the account-wide mark snapshot used by pre-order risk."""
+        self._mark_prices = {
+            str(symbol).upper(): float(price)
+            for symbol, price in marks.items()
+        }
 
     def _ticket(self, live: _LiveOrder) -> OrderTicket:
         v = live.view
@@ -227,9 +278,10 @@ class BacktestOrderGateway(OrderGatewayLike):
         return True
 
     def cancel_all(self, symbol: str | None = None, *, now: int) -> int:
+        target = str(symbol).upper() if symbol is not None else None
         count = 0
         for live in list(self._active_orders.values()):
-            if symbol is not None and live.view.symbol != symbol:
+            if target is not None and live.view.symbol != target:
                 continue
             self._transition(live, OrderStatus.CANCELED, "CANCELED", now, reason="cancel-all")
             count += 1
@@ -303,9 +355,22 @@ class BacktestOrderGateway(OrderGatewayLike):
         return total
 
     # --- runner-facing matching -----------------------------------------
-    def match(self, bar: dict[str, Any], broker: Broker, index: int) -> None:
-        """Evaluate every active order against this bar via the matching strategy."""
+    def match(
+        self,
+        bar: dict[str, Any],
+        broker: Broker,
+        index: int,
+        *,
+        position_index: int | None = None,
+    ) -> None:
+        """Evaluate active orders while keeping clock and ledger indices distinct.
+
+        ``index`` is the merged runtime clock used by latency and matching.
+        ``position_index`` is the symbol-local source-bar index written to the
+        position/trade ledger.  They are identical in single-symbol runs.
+        """
         self._bar_index = index
+        ledger_index = index if position_index is None else position_index
         now = int(bar["time"])
         bar_symbol = str(bar.get("symbol") or self._symbol).upper()
         volume = float(bar.get("volume", 0.0))
@@ -382,6 +447,7 @@ class BacktestOrderGateway(OrderGatewayLike):
                     decision.fill_price,
                     volume,
                     now,
+                    ledger_index,
                     is_maker=decision.is_maker,
                     fill_quantity=available,
                 )
@@ -403,7 +469,8 @@ class BacktestOrderGateway(OrderGatewayLike):
 
     def force_close(self, bar: dict[str, Any], broker: Broker, reference_price: float,
                     reason: str, volume: float, index: int,
-                    symbol: str | None = None) -> None:
+                    symbol: str | None = None, *, now: int | None = None,
+                    position_index: int | None = None) -> None:
         """Engine-initiated close of the open position (end-of-range / time-exit).
 
         Not a strategy order — recorded as a synthetic FILLED event so the audit
@@ -415,8 +482,9 @@ class BacktestOrderGateway(OrderGatewayLike):
         )
         if pos is None:
             return
-        now = int(bar["time"])
+        now = int(bar["time"] if now is None else now)
         self._bar_index = index
+        ledger_index = index if position_index is None else position_index
         order_side: Side = "SELL" if pos.sign > 0 else "BUY"
         qty = abs(pos.quantity)
         cid = self.next_client_order_id()
@@ -431,7 +499,7 @@ class BacktestOrderGateway(OrderGatewayLike):
             reference_price=reference_price,
             volume=volume,
             now=now,
-            index=index,
+            index=ledger_index,
             reason=reason,
         )
         self._index_new_fills(fill_start)
@@ -469,7 +537,7 @@ class BacktestOrderGateway(OrderGatewayLike):
 
     # --- internals -------------------------------------------------------
     def _fill(self, live: _LiveOrder, bar: dict[str, Any], broker: Broker,
-              reference_price: float, volume: float, now: int, *,
+              reference_price: float, volume: float, now: int, index: int, *,
               is_maker: bool, fill_quantity: float | None = None) -> float:
         """Apply a matcher fill decision through the execution engine.
 
@@ -493,7 +561,7 @@ class BacktestOrderGateway(OrderGatewayLike):
             quantity=trade_qty,
             volume=volume,
             now=now,
-            index=self._bar_index,
+            index=index,
             is_maker=is_maker,
         )
         self._index_new_fills(fill_start)

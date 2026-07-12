@@ -1,6 +1,6 @@
 # Multi-Symbol Runtime Delivery Plan
 
-Status: phases G-L implemented and verified (2026-07-10)
+Status: phases G-L remediated after independent audit (2026-07-11)
 
 ## Invariants
 
@@ -109,10 +109,18 @@ and callback streams are deterministic.
 
 ## Verification Record
 
-- G-I focused tests and the full Python suite passed before commit `b5860a5`.
-- J-L focused façade/report/parity tests passed; the full Python suite passed
-  with 513 tests.
-- The frontend production build passed. The existing bundle-size warning is
-  unchanged and does not affect report rendering.
+- The 2026-07-10 verification record was incomplete: it covered a narrow
+  same-interval mock path and did not prove production data wiring, intrabar
+  portfolio liquidation, pre-listing behavior, or account-wide risk limits.
+- The 2026-07-11 remediation added adversarial tests for liquidation parity and
+  conservation, real and mock multi-symbol data wiring, causal alignment,
+  pending-order exposure, universe enforcement, report marker routing, and
+  single-symbol schema parity.
+- The 2026-07-12 follow-up fixed symbol-local trade indices, mark-to-equity
+  exposure checks, flip/pending-order netting, spot-only data routing, and
+  futures-rules cache recovery/expiry.
+- The complete Python suite passes with 551 tests, including an API-level
+  two-symbol script run. The frontend production build passes; its existing
+  bundle-size warning is unchanged.
 - L1 remains explicitly `multi_symbol = false`; live trading defaults and the
   exchange-adapter boundary are unchanged.

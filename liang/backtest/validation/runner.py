@@ -31,7 +31,7 @@ DEFAULT_VALIDATION_CONFIG: dict[str, Any] = {
 
 def run_validation(
     *,
-    bars: list[dict[str, Any]],
+    bars: list[dict[str, Any]] | dict[str, list[dict[str, Any]]],
     strategy: dict[str, Any],
     initial_capital: float,
     trades: list[dict[str, Any]] | None = None,
@@ -39,6 +39,8 @@ def run_validation(
     on_phase: Callable[[str, int], None] | None = None,
 ) -> dict[str, Any]:
     """Build the report.validation block described in design doc 08."""
+    if isinstance(bars, dict):
+        raise ValueError("multi-symbol validation is not supported")
     if len(bars) < 24:
         raise ValueError("Need at least 24 price bars to run validation.")
 

@@ -14,10 +14,12 @@ from pathlib import Path
 
 import pytest
 
+from liang.backtest import analysis
 from liang.backtest.analysis import (
     build_analysis_report,
     build_mock_price_bars,
     generate_analysis_bundle,
+    load_analysis_report,
     normalize_custom_strategy,
 )
 
@@ -88,3 +90,187 @@ def test_generate_bundle_accepts_custom_strategy():
     assert len(bundle["created"]) == 1
     assert bundle["created"][0]["strategyId"] == "my-script"
     assert list(reports_root.glob("*.json")), "a report file should be written"
+
+
+_MULTI_SRC = """
+def initialize(context):
+    set_universe(["BTCUSDT", "ETHUSDT"])
+    g.placed = False
+
+def handle_data(context, data):
+    if not g.placed:
+        order("ETHUSDT", 1.5)
+        g.placed = True
+"""
+
+
+def test_generate_bundle_loads_literal_script_universe_for_mock_data():
+    scratch = Path(".tmp") / "tests" / uuid.uuid4().hex
+    bundle = generate_analysis_bundle(
+        symbol="BTCUSDT",
+        interval="1h",
+        start_date="2025-01-01",
+        end_date="2025-01-02",
+        initial_capital=10_000.0,
+        reports_root=scratch / "reports",
+        data_root=scratch / "data",
+        use_binance_data=False,
+        custom_strategies=[{
+            "id": "multi-script",
+            "sourceCode": _MULTI_SRC,
+            "parameters": {"feeRate": 0.0, "slippageRate": 0.0},
+        }],
+    )
+
+    report = load_analysis_report(Path(bundle["created"][0]["path"]))
+    assert report["source"]["symbols"] == ["BTCUSDT", "ETHUSDT"]
+
+
+def test_generate_bundle_routes_real_multi_symbol_market_configuration(monkeypatch):
+    scratch = Path(".tmp") / "tests" / uuid.uuid4().hex
+    start = 1_735_689_600
+
+    def bars(symbol: str, price: float) -> list[dict]:
+        return [
+            {
+                "symbol": symbol,
+                "interval": "1h",
+                "time": start + index * 3600,
+                "open": price,
+                "high": price,
+                "low": price,
+                "close": price,
+                "volume": 1_000_000.0,
+            }
+            for index in range(12)
+        ]
+
+    def loaded(symbol: str, price: float, step_size: float, rate: float) -> dict:
+        rows = bars(symbol, price)
+        return {
+            "bars": rows,
+            "klineFiles": [f"{symbol}.zip"],
+            "rules": {
+                "tickSize": 0.1,
+                "stepSize": step_size,
+                "minNotional": 0.0,
+            },
+            "funding": {
+                "rates": [{
+                    "fundingTime": (start + 2 * 3600) * 1000,
+                    "fundingRate": rate,
+                    "markPrice": price,
+                }],
+                "metadata": {"symbol": symbol, "settlementIntervalHours": 8},
+            },
+            "markPrices": {
+                "bars": rows,
+                "metadata": {"symbol": symbol, "source": "test", "fallback": False},
+            },
+            "brackets": {
+                "brackets": [{
+                    "bracket": 1,
+                    "initialLeverage": 125,
+                    "notionalFloor": 0.0,
+                    "notionalCap": 1e30,
+                    "maintMarginRatio": 0.004,
+                    "cum": 0.0,
+                }],
+                "metadata": {"symbol": symbol, "source": "test"},
+            },
+        }
+
+    calls = []
+
+    def fake_loader(symbols, **kwargs):
+        calls.append((list(symbols), kwargs["interval"]))
+        return {
+            "BTCUSDT": loaded("BTCUSDT", 100.0, 0.1, 0.01),
+            "ETHUSDT": loaded("ETHUSDT", 20.0, 1.0, 0.02),
+        }
+
+    monkeypatch.setattr(
+        analysis, "load_multi_symbol_market_data", fake_loader, raising=False
+    )
+    bundle = generate_analysis_bundle(
+        symbol="BTCUSDT",
+        interval="1h",
+        start_date="2025-01-01",
+        end_date="2025-01-01",
+        initial_capital=10_000.0,
+        reports_root=scratch / "reports",
+        data_root=scratch / "data",
+        use_binance_data=True,
+        custom_strategies=[{
+            "id": "multi-real-script",
+            "sourceCode": _MULTI_SRC,
+            "parameters": {"feeRate": 0.0, "slippageRate": 0.0},
+        }],
+    )
+
+    report = load_analysis_report(Path(bundle["created"][0]["path"]))
+    assert calls == [(["BTCUSDT", "ETHUSDT"], "1h")]
+    opening_fill = next(fill for fill in report["orderFills"] if fill["role"] == "open")
+    assert opening_fill["symbol"] == "ETHUSDT"
+    assert opening_fill["quantity"] == 1.0
+    assert report["perSymbol"]["ETHUSDT"]["funding"] == pytest.approx(-0.4)
+    assert report["configSnapshot"]["futures"]["markPriceFallbackRatio"] == 0.0
+
+
+def test_generate_bundle_skips_usdm_datasets_for_spot_multi_symbol(monkeypatch):
+    scratch = Path(".tmp") / "tests" / uuid.uuid4().hex
+    start = 1_735_689_600
+    calls = []
+
+    def fake_loader(symbols, **kwargs):
+        calls.append((list(symbols), kwargs))
+        return {
+            symbol: {
+                "bars": [
+                    {
+                        "symbol": symbol,
+                        "interval": "1h",
+                        "time": start + index * 3600,
+                        "open": price,
+                        "high": price,
+                        "low": price,
+                        "close": price,
+                        "volume": 1_000.0,
+                    }
+                    for index in range(12)
+                ],
+                "klineFiles": [f"{symbol}.zip"],
+            }
+            for symbol, price in (("BTCUSDT", 100.0), ("SPOTONLY", 10.0))
+        }
+
+    monkeypatch.setattr(analysis, "load_multi_symbol_market_data", fake_loader)
+    generate_analysis_bundle(
+        symbol="BTCUSDT",
+        universe=["BTCUSDT", "SPOTONLY"],
+        interval="1h",
+        start_date="2025-01-01",
+        end_date="2025-01-01",
+        initial_capital=10_000.0,
+        reports_root=scratch / "reports",
+        data_root=scratch / "data",
+        use_binance_data=True,
+        custom_strategies=[{
+            "id": "spot-multi-script",
+            "market": "spot",
+            "sourceCode": (
+                "def initialize(context):\n"
+                "    set_universe(['BTCUSDT', 'SPOTONLY'])\n"
+                "def handle_data(context, data):\n"
+                "    pass\n"
+            ),
+            "parameters": {},
+        }],
+    )
+
+    assert len(calls) == 1
+    _, kwargs = calls[0]
+    assert kwargs["include_funding"] is False
+    assert kwargs["include_mark_prices"] is False
+    assert kwargs["include_brackets"] is False
+    assert kwargs["include_rules"] is False
