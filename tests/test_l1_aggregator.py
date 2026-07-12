@@ -118,3 +118,38 @@ def test_drain_truncates_coverage_at_last_event_and_clears_open_buckets() -> Non
 
     assert row["bboCoverage"] == pytest.approx(0.5)
     assert aggregator.open_bucket_count == 0
+
+
+def test_heartbeat_does_not_advance_open_quote_cursor_past_exchange_events() -> None:
+    aggregator = BucketAggregator()
+    _quote(aggregator, 1_000, 99.0, 101.0, update_id=1)
+
+    assert aggregator.advance("BTCUSDT", 2_500, observed_only=True) == []
+    _quote(aggregator, 2_400, 100.0, 102.0, update_id=2)
+
+    assert aggregator.late_event_count == 0
+    row = aggregator.drain("BTCUSDT")[0]
+    assert row["quoteUpdates"] == 2
+
+
+def test_drain_after_heartbeat_still_truncates_at_last_exchange_event() -> None:
+    aggregator = BucketAggregator()
+    _quote(aggregator, 1_000, 99.0, 101.0, update_id=1)
+
+    aggregator.advance("BTCUSDT", 8_000, observed_only=True)
+
+    assert aggregator.drain("BTCUSDT") == []
+
+
+def test_checkpoint_allows_same_bucket_reconnect_to_extend_cumulative_snapshot() -> None:
+    aggregator = BucketAggregator()
+    aggregator.on_trade("BTCUSDT", 1_000, 100.0, 1.0, False, 1)
+
+    first = aggregator.checkpoint("BTCUSDT")
+    aggregator.on_trade("BTCUSDT", 6_000, 101.0, 2.0, False, 2)
+    second = aggregator.checkpoint("BTCUSDT")
+
+    assert first[0]["trades"] == 1
+    assert second[0]["trades"] == 2
+    assert second[0]["volume"] == 3.0
+    assert aggregator.late_event_count == 0

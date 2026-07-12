@@ -76,7 +76,8 @@ class L1CollectorService:
         self._last_error = ""
         self._last_event_ns = 0
         self._reconnects = 0
-        self._pending_rows: dict[str, list[BucketRow]] = {}
+        self._pending_rows: dict[str, dict[int, BucketRow]] = {}
+        self._persisted_rows: dict[str, dict[int, BucketRow]] = {}
         self._writer_error = ""
         self._last_flush_ns = 0
         self._rows_written = 0
@@ -118,7 +119,12 @@ class L1CollectorService:
         self._watchlist = normalized
         self._watchlist_changed.set()
         for symbol in previous:
-            self._queue_rows(symbol, self.aggregator.drain(symbol))
+            rows = (
+                self.aggregator.checkpoint(symbol)
+                if symbol in normalized
+                else self.aggregator.drain(symbol)
+            )
+            self._queue_rows(symbol, rows)
             self._exchange_clocks.pop(symbol, None)
         await self._flush()
         self._persist_watchlist()
@@ -151,7 +157,7 @@ class L1CollectorService:
                 self._watchlist_changed.clear()
                 try:
                     await self._collect_connection(symbols)
-                    await self._drain_and_flush(symbols)
+                    await self._checkpoint_and_flush(symbols)
                     backoff = 1.0
                 except asyncio.CancelledError:
                     raise
@@ -159,7 +165,7 @@ class L1CollectorService:
                     self._last_error = f"{type(exc).__name__}: {exc}"
                     self._status = "reconnecting"
                     self._reconnects += 1
-                    await self._drain_and_flush(symbols)
+                    await self._checkpoint_and_flush(symbols)
                     try:
                         await asyncio.wait_for(
                             self._watchlist_changed.wait(),
@@ -275,7 +281,10 @@ class L1CollectorService:
             else:
                 continue
             self._update_exchange_clock(symbol, event_ms)
-            self._queue_rows(symbol, self.aggregator.advance(symbol, event_ms))
+            self._queue_rows(
+                symbol,
+                self.aggregator.advance(symbol, event_ms, observed_only=True),
+            )
             if self._pending_count() >= _PENDING_ROW_LIMIT:
                 await self._flush()
 
@@ -286,7 +295,10 @@ class L1CollectorService:
                 virtual_now = self._virtual_now_ms(symbol)
                 if virtual_now is not None:
                     self._queue_rows(
-                        symbol, self.aggregator.advance(symbol, virtual_now)
+                        symbol,
+                        self.aggregator.advance(
+                            symbol, virtual_now, observed_only=True
+                        ),
                     )
             if (
                 time.monotonic() >= self._next_flush
@@ -303,6 +315,12 @@ class L1CollectorService:
             self._exchange_clocks.pop(symbol, None)
         await self._flush()
 
+    async def _checkpoint_and_flush(self, symbols: list[str]) -> None:
+        for symbol in symbols:
+            self._queue_rows(symbol, self.aggregator.checkpoint(symbol))
+            self._exchange_clocks.pop(symbol, None)
+        await self._flush()
+
     async def _flush(self) -> None:
         async with self._flush_lock:
             if not self._pending_count():
@@ -310,7 +328,8 @@ class L1CollectorService:
                 return
             had_error = False
             for symbol in sorted(list(self._pending_rows)):
-                rows = self._pending_rows.pop(symbol, [])
+                snapshot = self._pending_rows.pop(symbol, {})
+                rows = [snapshot[key] for key in sorted(snapshot)]
                 if not rows:
                     continue
                 try:
@@ -322,22 +341,28 @@ class L1CollectorService:
                         market="usdm_futures",
                     )
                 except Exception as exc:  # noqa: BLE001 - retry storage on next flush
-                    self._pending_rows[symbol] = [
-                        *rows,
-                        *self._pending_rows.get(symbol, []),
-                    ]
+                    current = self._pending_rows.setdefault(symbol, {})
+                    for row in rows:
+                        current.setdefault(row["time"], row)
                     self._writer_error = f"{type(exc).__name__}: {exc}"
                     had_error = True
                 else:
                     self._rows_written += len(rows)
+                    persisted = self._persisted_rows.setdefault(symbol, {})
+                    for row in rows:
+                        persisted[row["time"]] = row
             if not had_error:
                 self._writer_error = ""
                 self._last_flush_ns = time.time_ns()
                 self._next_flush = time.monotonic() + self.config.flush_seconds
 
     def _queue_rows(self, symbol: str, rows: list[BucketRow]) -> None:
-        if rows:
-            self._pending_rows.setdefault(symbol, []).extend(rows)
+        pending = self._pending_rows.setdefault(symbol, {})
+        for row in rows:
+            if self._persisted_rows.get(symbol, {}).get(row["time"]) != row:
+                pending[row["time"]] = row
+        if not pending:
+            self._pending_rows.pop(symbol, None)
 
     def _pending_count(self) -> int:
         return sum(len(rows) for rows in self._pending_rows.values())

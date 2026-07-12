@@ -222,23 +222,40 @@ class BucketAggregator:
             bucket.mark_price_close = value
         self._touch(symbol, event_ms)
 
-    def advance(self, symbol: str | None, virtual_now_ms: int) -> list[BucketRow]:
+    def advance(
+        self,
+        symbol: str | None,
+        virtual_now_ms: int,
+        *,
+        observed_only: bool = False,
+    ) -> list[BucketRow]:
         symbols = [self._symbol(symbol)] if symbol is not None else sorted(self._known_symbols())
         rows: list[BucketRow] = []
         now_ms = int(virtual_now_ms)
         for item in symbols:
-            quote = self._quotes.get(item)
-            if quote is not None and now_ms >= quote.last_ms:
-                self._accrue(item, now_ms)
-            boundary = ((now_ms - self.grace_ms) // self.bucket_ms) * self.bucket_ms
+            virtual_boundary = ((now_ms - self.grace_ms) // self.bucket_ms) * self.bucket_ms
+            boundary = virtual_boundary
+            if observed_only:
+                last_event = self._last_event_ms.get(item)
+                if last_event is None:
+                    continue
+                observed_boundary = (last_event // self.bucket_ms) * self.bucket_ms
+                boundary = min(boundary, observed_boundary)
             if now_ms < self.grace_ms:
                 boundary = 0
+            quote = self._quotes.get(item)
+            accrue_to = boundary if observed_only else now_ms
+            if quote is not None and accrue_to >= quote.last_ms:
+                self._accrue(item, accrue_to)
             previous = self._closed_before_ms.get(item, 0)
             self._closed_before_ms[item] = max(previous, boundary)
             rows.extend(self._remove_before(item, boundary))
         return sorted(rows, key=lambda row: row["time"])
 
-    def drain(self, symbol: str | None = None) -> list[BucketRow]:
+    def checkpoint(
+        self, symbol: str | None = None, *, reset_quotes: bool = True
+    ) -> list[BucketRow]:
+        """Return cumulative open-bucket snapshots without closing the buckets."""
         symbols = [self._symbol(symbol)] if symbol is not None else sorted(self._known_symbols())
         rows: list[BucketRow] = []
         for item in symbols:
@@ -246,11 +263,21 @@ class BucketAggregator:
             quote = self._quotes.get(item)
             if last_event is not None and quote is not None and last_event >= quote.last_ms:
                 self._accrue(item, last_event)
-            buckets = self._buckets.pop(item, {})
-            for start in sorted(buckets):
-                row = buckets[start].row(self.bucket_ms)
+            for start in sorted(self._buckets.get(item, {})):
+                row = self._buckets[item][start].row(self.bucket_ms)
                 if row is not None:
                     rows.append(row)
+            if reset_quotes:
+                self._quotes.pop(item, None)
+        return sorted(rows, key=lambda row: row["time"])
+
+    def drain(self, symbol: str | None = None) -> list[BucketRow]:
+        symbols = [self._symbol(symbol)] if symbol is not None else sorted(self._known_symbols())
+        rows: list[BucketRow] = []
+        for item in symbols:
+            rows.extend(self.checkpoint(item))
+            last_event = self._last_event_ms.get(item)
+            buckets = self._buckets.pop(item, {})
             if last_event is not None:
                 closed_before = (last_event // self.bucket_ms + 1) * self.bucket_ms
                 self._closed_before_ms[item] = max(

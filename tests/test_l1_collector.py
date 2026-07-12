@@ -231,7 +231,7 @@ def test_collector_aggregates_across_reconnects_without_rest(
             stopper = asyncio.create_task(stop_after_messages())
             await asyncio.wait_for(service._collect_connection(["BTCUSDT"]), timeout=1)
             await stopper
-            await service._drain_and_flush(["BTCUSDT"])
+            await service._checkpoint_and_flush(["BTCUSDT"])
 
     asyncio.run(collect_twice())
 
@@ -259,6 +259,30 @@ def test_collector_aggregates_across_reconnects_without_rest(
     }
     assert required <= service.status().keys()
     assert service.status()["rowsWritten"] == 2
+
+
+def test_collector_same_bucket_reconnect_replaces_pending_with_cumulative_row(
+    tmp_path: Path,
+) -> None:
+    writes: list[list[dict[str, Any]]] = []
+
+    def capture(_symbol: str, rows: list[dict[str, Any]], **_kwargs: Any) -> None:
+        writes.append([dict(row) for row in rows])
+
+    service = L1CollectorService(
+        CollectorConfig(output_root=tmp_path), store_merge=capture
+    )
+
+    async def exercise() -> None:
+        service.aggregator.on_trade("BTCUSDT", 1_000, 100.0, 1.0, False, 1)
+        await service._checkpoint_and_flush(["BTCUSDT"])
+        service.aggregator.on_trade("BTCUSDT", 6_000, 101.0, 2.0, False, 2)
+        await service._checkpoint_and_flush(["BTCUSDT"])
+
+    asyncio.run(exercise())
+
+    assert writes[0][0]["volume"] == 1.0
+    assert writes[1][0]["volume"] == 3.0
 
 
 def test_flush_failure_requeues_rows_and_recovers(tmp_path: Path) -> None:
