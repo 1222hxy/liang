@@ -1688,6 +1688,7 @@ def run_tiny_maker(request: TinyMakerRequest) -> dict[str, Any]:
 
 @app.post("/api/backtests")
 async def create_backtest(request: BacktestCreateRequest) -> dict[str, Any]:
+    request = _freeze_strategy_bundle_source(request)
     request = _apply_snapshot_strategy_params(request)
     request = _freeze_backtest_source(request)
     request = _apply_playground_defaults(request)
@@ -1762,6 +1763,7 @@ async def create_bar_warehouse_sync(request: BarWarehouseSyncRequest) -> dict[st
 
 @app.post("/api/backtests/validate")
 async def create_backtest_validation(request: BacktestCreateRequest) -> dict[str, Any]:
+    request = _freeze_strategy_bundle_source(request)
     request = _apply_snapshot_strategy_params(request)
     request = _freeze_backtest_source(request)
     _validate_backtest_request(request)
@@ -1997,14 +1999,29 @@ def local_strategies() -> dict[str, Any]:
 
 
 @app.get("/api/strategies/local/runs")
-def local_strategy_runs(source_path: str = Query(alias="sourcePath")) -> dict[str, Any]:
+def local_strategy_runs(
+    source_path: str | None = Query(default=None, alias="sourcePath"),
+    strategy_id: str | None = Query(default=None, alias="strategyId"),
+) -> dict[str, Any]:
     from .backtest.analysis import list_analysis_reports
     from .local_strategies import LocalStrategyPathError, resolve_local_strategy_path
 
-    try:
-        resolved_source = resolve_local_strategy_path(source_path, require_exists=False)
-    except LocalStrategyPathError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if bool(source_path) == bool(strategy_id):
+        raise HTTPException(
+            status_code=400,
+            detail="Provide exactly one of sourcePath or strategyId.",
+        )
+    resolved_source = None
+    if source_path:
+        try:
+            resolved_source = resolve_local_strategy_path(source_path, require_exists=False)
+        except LocalStrategyPathError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    def matches(item: dict[str, Any]) -> bool:
+        if strategy_id:
+            return item.get("strategyId") == strategy_id
+        return item.get("sourcePath") == resolved_source.name
     root = ANALYSIS_REPORTS_ROOT / "_quick_runs"
     items: list[dict[str, Any]] = []
     if root.exists():
@@ -2013,11 +2030,11 @@ def local_strategy_runs(source_path: str = Query(alias="sourcePath")) -> dict[st
                 item = json.loads(path.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError):
                 continue
-            if item.get("sourcePath") == resolved_source.name:
+            if matches(item):
                 items.append(item)
     report_paths = {str(item.get("reportPath") or "") for item in items}
     for index in list_analysis_reports(ANALYSIS_REPORTS_ROOT):
-        if index.get("sourcePath") != resolved_source.name:
+        if not matches(index):
             continue
         path = Path(index["path"])
         client_path = _path_for_client(path, ANALYSIS_REPORTS_ROOT)
@@ -2034,7 +2051,10 @@ def local_strategy_runs(source_path: str = Query(alias="sourcePath")) -> dict[st
             "updatedAt": created_at,
             "runKind": index.get("runKind") or "formal",
             "draft": bool(index.get("draft", False)),
-            "sourcePath": resolved_source.name,
+            "strategyId": index.get("strategyId") or strategy_id or "",
+            "bundlePath": index.get("bundlePath") or "",
+            "bundleSha256": index.get("bundleSha256") or "",
+            "sourcePath": index.get("sourcePath") or "",
             "sourceSha256": index.get("sourceSha256") or "",
             "sourceMtime": index.get("sourceMtime"),
             "scenarioKey": index.get("scenarioKey") or "",
@@ -2057,7 +2077,13 @@ def local_strategy_runs(source_path: str = Query(alias="sourcePath")) -> dict[st
             },
             "error": None,
         })
-    normalized = [_normalize_local_strategy_run(item, resolved_source.name) for item in items]
+    normalized = [
+        _normalize_local_strategy_run(
+            item,
+            resolved_source.name if resolved_source is not None else "",
+        )
+        for item in items
+    ]
     normalized.sort(key=lambda item: item["createdAt"], reverse=True)
     return {"runs": normalized}
 
@@ -2089,6 +2115,9 @@ def _normalize_local_strategy_run(item: dict[str, Any], source_path: str) -> dic
         "draft": bool(value.get("draft", False)),
         "sourcePath": source_path,
         "sourceSha256": str(value.get("sourceSha256") or ""),
+        "strategyId": str(value.get("strategyId") or ""),
+        "bundlePath": str(value.get("bundlePath") or ""),
+        "bundleSha256": str(value.get("bundleSha256") or value.get("sourceSha256") or ""),
         "scenarioKey": str(value.get("scenarioKey") or ""),
         "marketType": str(value.get("marketType") or "spot"),
         "symbol": str(value.get("symbol") or ""),
@@ -2285,7 +2314,11 @@ def _emit_backtest_event(task: dict[str, Any], task_id: str, event_type: str, **
 
 
 async def run_backtest_task(*, task_id: str, request: BacktestCreateRequest) -> None:
-    from .backtest.analysis import generate_analysis_bundle, load_analysis_report
+    from .backtest.analysis import (
+        generate_analysis_bundle,
+        load_analysis_report,
+        write_analysis_report,
+    )
 
     task = BACKTEST_TASKS[task_id]
     snapshot = request.config_snapshot or {}
@@ -2300,8 +2333,21 @@ async def run_backtest_task(*, task_id: str, request: BacktestCreateRequest) -> 
     # the preset registry — same streaming path as presets.
     strategy_params = strategy_snapshot.get("params") or {}
     script_source = strategy_params.get("sourceCode") or strategy_snapshot.get("sourceCode")
+    bundle_snapshot = strategy_snapshot.get("bundleSnapshot")
     custom_strategies = None
-    if script_source:
+    if bundle_snapshot and strategy_snapshot.get("interface") == "ctx-v1":
+        custom_strategies = [{
+            "id": strategy_id,
+            "name": strategy_snapshot.get("strategyName") or strategy_id,
+            "description": strategy_snapshot.get("description") or "ctx-v1 Strategy Bundle",
+            "interface": "ctx-v1",
+            "market": strategy_snapshot.get("market") or "futures",
+            "parameters": strategy_snapshot.get("engineParams") or {},
+            "ctxParams": strategy_params,
+            "bundleSnapshot": bundle_snapshot,
+        }]
+        strategies = None
+    elif script_source:
         custom_strategies = [{
             "id": strategy_id if strategy_id not in {"all", ""} else "script-strategy",
             "name": strategy_snapshot.get("strategyName") or "脚本策略",
@@ -2432,13 +2478,18 @@ async def run_backtest_task(*, task_id: str, request: BacktestCreateRequest) -> 
                 on_progress=on_progress,
                 strict_warehouse=bool(request.defaults_profile),
                 report_metadata=report_metadata,
-                strategy_overrides=strategy_params,
+                strategy_overrides=(
+                    strategy_snapshot.get("engineParams") or strategy_params
+                ),
             )
         created = result["created"]
         if not created:
             raise ValueError("Backtest did not create any report.")
         report_file = Path(created[0]["path"])
         report = await asyncio.to_thread(load_analysis_report, report_file)
+        if strategy_snapshot.get("interface") == "ctx-v1":
+            report.setdefault("configSnapshot", {})["strategy"] = deepcopy(strategy_snapshot)
+            await asyncio.to_thread(write_analysis_report, report_file, report)
         total_bars = len(report.get("series", {}).get("price") or [])
         report_path = _path_for_client(report_file, ANALYSIS_REPORTS_ROOT)
 
@@ -2631,7 +2682,11 @@ async def run_bar_warehouse_sync_task(
 
 
 async def run_validation_task(*, task_id: str, request: BacktestCreateRequest) -> None:
-    from .backtest.analysis import generate_validation_bundle, load_analysis_report
+    from .backtest.analysis import (
+        generate_validation_bundle,
+        load_analysis_report,
+        write_analysis_report,
+    )
 
     task = BACKTEST_TASKS[task_id]
     snapshot = request.config_snapshot or {}
@@ -2643,8 +2698,21 @@ async def run_validation_task(*, task_id: str, request: BacktestCreateRequest) -
     strategies = [strategy_id] if strategy_id not in {"all", ""} else None
     strategy_params = strategy_snapshot.get("params") or {}
     script_source = strategy_params.get("sourceCode") or strategy_snapshot.get("sourceCode")
+    bundle_snapshot = strategy_snapshot.get("bundleSnapshot")
     custom_strategies = None
-    if script_source:
+    if bundle_snapshot and strategy_snapshot.get("interface") == "ctx-v1":
+        custom_strategies = [{
+            "id": strategy_id,
+            "name": strategy_snapshot.get("strategyName") or strategy_id,
+            "description": strategy_snapshot.get("description") or "ctx-v1 Strategy Bundle",
+            "interface": "ctx-v1",
+            "market": strategy_snapshot.get("market") or "futures",
+            "parameters": strategy_snapshot.get("engineParams") or {},
+            "ctxParams": strategy_params,
+            "bundleSnapshot": bundle_snapshot,
+        }]
+        strategies = None
+    elif script_source:
         custom_strategies = [{
             "id": strategy_id if strategy_id not in {"all", ""} else "script-strategy",
             "name": strategy_snapshot.get("strategyName") or "脚本策略",
@@ -2718,13 +2786,16 @@ async def run_validation_task(*, task_id: str, request: BacktestCreateRequest) -
             universe=requested_universe,
             validation_config=validation_snapshot,
             on_progress=on_validation_progress,
-            strategy_overrides=strategy_params,
+            strategy_overrides=(strategy_snapshot.get("engineParams") or strategy_params),
         )
         created = result["created"]
         if not created:
             raise ValueError("Validation did not create any report.")
         report_file = Path(created[0]["path"])
         report = await asyncio.to_thread(load_analysis_report, report_file)
+        if strategy_snapshot.get("interface") == "ctx-v1":
+            report.setdefault("configSnapshot", {})["strategy"] = deepcopy(strategy_snapshot)
+            await asyncio.to_thread(write_analysis_report, report_file, report)
         total_bars = len(report.get("series", {}).get("price") or [])
         validation = report.get("validation") or {}
         overfitting = validation.get("overfitting") or {}
@@ -2828,13 +2899,31 @@ def _apply_playground_defaults(request: BacktestCreateRequest) -> BacktestCreate
     defaults = PLAYGROUND_DEFAULTS[market]
     from .backtest.analysis import declared_script_config, declared_script_universe
 
+    is_bundle = strategy.get("interface") == "ctx-v1"
     source = str(params.get("sourceCode") or "")
-    if not source:
-        raise HTTPException(status_code=400, detail="Playground requires a local script strategy.")
-    try:
-        strategy_config = declared_script_config(source)
-    except (SyntaxError, ValueError) as exc:
-        raise HTTPException(status_code=400, detail=f"Invalid strategy config: {exc}") from None
+    if is_bundle:
+        manifest = strategy.get("manifest") or {}
+        if market not in set((manifest.get("market") or {}).get("supported") or []):
+            raise HTTPException(
+                status_code=422,
+                detail={"code": "UNSUPPORTED_BUNDLE_MARKET", "market": market},
+            )
+        if interval not in set((manifest.get("timeframes") or {}).get("supported") or []):
+            raise HTTPException(
+                status_code=422,
+                detail={"code": "UNSUPPORTED_BUNDLE_TIMEFRAME", "timeframe": interval},
+            )
+        strategy_config: dict[str, Any] = {}
+    else:
+        if not source:
+            raise HTTPException(
+                status_code=400,
+                detail="Playground requires a local script or Bundle strategy.",
+            )
+        try:
+            strategy_config = declared_script_config(source)
+        except (SyntaxError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid strategy config: {exc}") from None
     defaults = PLAYGROUND_DEFAULTS[market]
     leverage = 1.0
     if market == "futures":
@@ -2845,18 +2934,34 @@ def _apply_playground_defaults(request: BacktestCreateRequest) -> BacktestCreate
         if not math.isfinite(leverage) or not 1 <= leverage <= 125:
             raise HTTPException(status_code=400, detail="futures.leverage must be between 1 and 125.")
 
-    try:
-        declared = declared_script_universe(source)
-    except SyntaxError:
-        declared = []
+    if is_bundle:
+        universe_contract = (strategy.get("manifest") or {}).get("universe") or {}
+        declared = [str(item).upper() for item in universe_contract.get("default") or []]
+        requested = dataset.get("symbols") or [symbol]
+        requested_symbols = list(
+            dict.fromkeys(str(item).strip().upper() for item in requested if str(item).strip())
+        )
+        if universe_contract.get("configurable"):
+            declared = requested_symbols or declared
+        elif requested_symbols and requested_symbols != declared:
+            raise HTTPException(
+                status_code=422,
+                detail={"code": "BUNDLE_UNIVERSE_NOT_CONFIGURABLE", "symbols": declared},
+            )
+    else:
+        try:
+            declared = declared_script_universe(source)
+        except SyntaxError:
+            declared = []
     if not declared:
-        raise HTTPException(status_code=400, detail="Quick Test requires set_universe with at least one symbol.")
-    if symbol not in declared:
-        raise HTTPException(status_code=400, detail=f"{symbol} is not declared by the strategy.")
+        raise HTTPException(status_code=400, detail="Strategy universe must contain at least one symbol.")
+    if request.quick and symbol not in declared:
+        raise HTTPException(status_code=400, detail=f"{symbol} is not available to the strategy.")
     run_symbols = [symbol] if request.quick else list(dict.fromkeys(declared))
     primary_symbol = symbol if request.quick else run_symbols[0]
 
-    params.update({
+    runtime_params = dict(strategy.get("engineParams") or {}) if is_bundle else params
+    runtime_params.update({
         "market": market,
         "makerFee": defaults["makerFeeRate"],
         "takerFee": defaults["takerFeeRate"],
@@ -2867,19 +2972,29 @@ def _apply_playground_defaults(request: BacktestCreateRequest) -> BacktestCreate
         "fundingEnabled": market == "futures",
         "maxDrawdownStop": defaults["maxDrawdownStopPercent"],
     })
-    params.update(strategy_config)
+    runtime_params.update(strategy_config)
     workflow_overrides = {
         "market": market,
         "leverage": leverage,
         "marginMode": strategy_config.get("marginMode", defaults.get("marginMode", "cross")),
     }
-    params.update(workflow_overrides)
-    params.update({
+    runtime_params.update(workflow_overrides)
+    runtime_params.update({
         "workflowOverrides": workflow_overrides,
         "quickSingleSymbol": request.quick,
         "quickSymbol": primary_symbol,
     })
-    strategy.update({"interface": "script", "market": market, "params": params})
+    if is_bundle:
+        strategy.update(
+            {
+                "interface": "ctx-v1",
+                "market": market,
+                "params": params,
+                "engineParams": runtime_params,
+            }
+        )
+    else:
+        strategy.update({"interface": "script", "market": market, "params": runtime_params})
     dataset.update({
         "symbol": primary_symbol,
         "symbols": run_symbols,
@@ -2921,7 +3036,7 @@ def _apply_playground_defaults(request: BacktestCreateRequest) -> BacktestCreate
             "orderType": "market", "allowPartialFill": False,
         },
         "risk": {"maxDrawdownStopPercent": defaults["maxDrawdownStopPercent"]},
-        "futures": ({"leverage": leverage, "marginMode": params["marginMode"]}
+        "futures": ({"leverage": leverage, "marginMode": runtime_params["marginMode"]}
                     if market == "futures" else {}),
         "playground": {
             "defaultsProfile": PLAYGROUND_DEFAULTS_PROFILE,
@@ -3055,8 +3170,12 @@ def _validate_backtest_request(request: BacktestCreateRequest) -> None:
     strategy_params = strategy_snapshot.get("params") or {}
     is_script = bool(strategy_params.get("sourceCode") or strategy_snapshot.get("sourceCode")
                      or strategy_snapshot.get("interface") == "script")
+    is_bundle = bool(
+        strategy_snapshot.get("interface") == "ctx-v1"
+        and strategy_snapshot.get("bundleSnapshot")
+    )
     strategy_id = strategy_snapshot.get("strategyId")
-    if not is_script and strategy_id not in (None, "", "all"):
+    if not is_script and not is_bundle and strategy_id not in (None, "", "all"):
         valid_ids = {preset["id"] for preset in STRATEGY_PRESETS}
         if strategy_id not in valid_ids:
             raise HTTPException(status_code=400, detail=f"Unknown strategyId: {strategy_id!r}")
@@ -3084,13 +3203,15 @@ def _validate_backtest_request(request: BacktestCreateRequest) -> None:
                     f"strategy market {script_market!r}."
                 ),
             )
+    if is_bundle:
+        _validate_bundle_workflow(strategy_snapshot, dataset_snapshot)
 
     is_l1 = (
         dataset_snapshot.get("dataSource") == "l1-parquet"
         or execution_snapshot.get("matchingMode") == "l1_observed"
     )
     if is_l1:
-        if not is_script:
+        if not (is_script or is_bundle):
             preset = next(
                 (item for item in STRATEGY_PRESETS if item["id"] == strategy_id),
                 None,
@@ -3128,11 +3249,53 @@ def _validate_backtest_request(request: BacktestCreateRequest) -> None:
             raise HTTPException(status_code=400, detail="capital.initialBalance must be a positive number.")
 
 
+def _validate_bundle_workflow(
+    strategy: dict[str, Any],
+    dataset: dict[str, Any],
+) -> None:
+    manifest = strategy.get("manifest") or {}
+    market_contract = manifest.get("market") or {}
+    timeframe_contract = manifest.get("timeframes") or {}
+    universe_contract = manifest.get("universe") or {}
+    market = str(dataset.get("marketType") or "")
+    timeframe = str(dataset.get("timeframe") or dataset.get("interval") or "")
+    symbols = dataset.get("symbols") or dataset.get("universe") or [dataset.get("symbol")]
+    normalized_symbols = [str(item).strip().upper() for item in symbols if str(item or "").strip()]
+    if market not in set(market_contract.get("supported") or []):
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "UNSUPPORTED_BUNDLE_MARKET", "market": market},
+        )
+    if timeframe not in set(timeframe_contract.get("supported") or []):
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "UNSUPPORTED_BUNDLE_TIMEFRAME", "timeframe": timeframe},
+        )
+    minimum = int(universe_contract.get("minSize") or 1)
+    maximum = int(universe_contract.get("maxSize") or minimum)
+    if len(normalized_symbols) != len(set(normalized_symbols)) or not (
+        minimum <= len(normalized_symbols) <= maximum
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "INVALID_BUNDLE_UNIVERSE", "symbols": normalized_symbols},
+        )
+    defaults = [str(item).upper() for item in universe_contract.get("default") or []]
+    if not universe_contract.get("configurable") and normalized_symbols != defaults:
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "BUNDLE_UNIVERSE_NOT_CONFIGURABLE", "symbols": defaults},
+        )
+
+
 def _apply_snapshot_strategy_params(request: BacktestCreateRequest) -> BacktestCreateRequest:
     """Make the locked UI snapshot authoritative for the engine inputs."""
     snapshot = deepcopy(request.config_snapshot or {})
     strategy = dict(snapshot.get("strategy") or {})
     params = dict(strategy.get("params") or {})
+    is_bundle = strategy.get("interface") == "ctx-v1"
+    engine_params = dict(strategy.get("engineParams") or {})
+    parameter_target = engine_params if is_bundle else params
     cost = dict(snapshot.get("cost") or {})
     risk = dict(snapshot.get("risk") or {})
     execution = dict(snapshot.get("execution") or {})
@@ -3141,8 +3304,8 @@ def _apply_snapshot_strategy_params(request: BacktestCreateRequest) -> BacktestC
     dataset = dict(snapshot.get("dataset") or {})
 
     dataset_market = str(dataset.get("marketType") or "").strip().lower()
-    if dataset_market and "market" not in params:
-        params["market"] = dataset_market
+    if dataset_market and "market" not in parameter_target:
+        parameter_target["market"] = dataset_market
         strategy.setdefault("market", dataset_market)
 
     mappings = (
@@ -3179,7 +3342,7 @@ def _apply_snapshot_strategy_params(request: BacktestCreateRequest) -> BacktestC
                         detail=f"capital.{source_key} must be a non-negative number.",
                     )
                 value = numeric / 100.0 if numeric > 10.0 else numeric
-            params[target_key] = value
+            parameter_target[target_key] = value
 
     if execution.get("executionDelayBars") is not None:
         try:
@@ -3199,11 +3362,144 @@ def _apply_snapshot_strategy_params(request: BacktestCreateRequest) -> BacktestC
                     "and >= 1 for bar execution."
                 ),
             )
-        params["executionDelayBars"] = execution_delay
-        params["fillLatencyBars"] = execution_delay if is_observed else execution_delay - 1
+        parameter_target["executionDelayBars"] = execution_delay
+        parameter_target["fillLatencyBars"] = (
+            execution_delay if is_observed else execution_delay - 1
+        )
 
     strategy["params"] = params
+    if is_bundle:
+        strategy["engineParams"] = engine_params
     snapshot["strategy"] = strategy
+    return request.model_copy(update={"config_snapshot": snapshot}, deep=True)
+
+
+def _freeze_strategy_bundle_source(request: BacktestCreateRequest) -> BacktestCreateRequest:
+    """Resolve a Bundle by immutable id and freeze all runtime bytes once."""
+    from .local_strategies import STRATEGIES_ROOT
+    from .strategy import SDK_VERSION
+    from .strategy_bundles import (
+        LOADER_POLICY_VERSION,
+        BundleChangedError,
+        BundleValidationError,
+        BundleVersionMismatchError,
+        freeze_strategy_bundle,
+        list_strategy_descriptors,
+    )
+
+    snapshot = deepcopy(request.config_snapshot or {})
+    strategy = dict(snapshot.get("strategy") or {})
+    params = dict(strategy.get("params") or {})
+    strategy_id = str(strategy.get("strategyId") or "").strip()
+    explicit_bundle = bool(
+        strategy.get("interface") == "ctx-v1"
+        or strategy.get("sourceKind") == "bundle"
+        or strategy.get("expectedBundleSha256")
+        or strategy.get("bundleSha256")
+    )
+    has_legacy_source = bool(
+        params.get("sourceCode")
+        or params.get("sourcePath")
+        or strategy.get("sourceCode")
+    )
+    if explicit_bundle and has_legacy_source:
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "BUNDLE_SOURCE_CONFLICT", "strategyId": strategy_id},
+        )
+    if has_legacy_source:
+        return request.model_copy(deep=True)
+    descriptors = [
+        item
+        for item in list_strategy_descriptors(root=STRATEGIES_ROOT)
+        if item.get("sourceKind") == "bundle" and item.get("strategyId") == strategy_id
+    ]
+    if not descriptors:
+        if explicit_bundle:
+            raise HTTPException(
+                status_code=404,
+                detail={"code": "STRATEGY_BUNDLE_NOT_FOUND", "strategyId": strategy_id},
+            )
+        return request.model_copy(deep=True)
+    descriptor = descriptors[0]
+    if not descriptor.get("ready"):
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "BUNDLE_INVALID",
+                "strategyId": strategy_id,
+                "diagnostics": descriptor.get("diagnostics") or [],
+            },
+        )
+    expected = strategy.get("expectedBundleSha256") or strategy.get("bundleSha256")
+    if not expected:
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "BUNDLE_VERSION_REQUIRED", "strategyId": strategy_id},
+        )
+    try:
+        frozen = freeze_strategy_bundle(
+            STRATEGIES_ROOT / str(descriptor["bundlePath"]),
+            expected_bundle_sha256=str(expected),
+        )
+        resolved_params = frozen.manifest.resolved_params(params)
+    except BundleVersionMismatchError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": exc.code,
+                "expectedBundleSha256": exc.expected,
+                "bundleSha256": exc.actual,
+            },
+        ) from exc
+    except BundleChangedError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={"code": exc.code, "message": exc.message},
+        ) from exc
+    except BundleValidationError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": exc.code,
+                "diagnostics": [item.to_dict() for item in exc.diagnostics],
+            },
+        ) from exc
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "INVALID_STRATEGY_PARAMS", "message": str(exc)},
+        ) from exc
+
+    dataset = dict(snapshot.get("dataset") or {})
+    dataset.setdefault("marketType", frozen.manifest.market.default)
+    dataset.setdefault("timeframe", frozen.manifest.timeframes.default)
+    dataset.setdefault("symbols", list(frozen.manifest.universe.default))
+    dataset.setdefault("symbol", dataset["symbols"][0])
+    strategy.update(
+        {
+            "strategyId": frozen.manifest.id,
+            "strategyName": frozen.manifest.name,
+            "description": frozen.manifest.description,
+            "sourceKind": "bundle",
+            "interface": "ctx-v1",
+            "market": str(dataset.get("marketType") or frozen.manifest.market.default),
+            "bundlePath": frozen.bundle_path,
+            "bundleSha256": frozen.snapshot.bundle_sha256,
+            "strategyHash": frozen.snapshot.bundle_sha256,
+            "params": resolved_params,
+            "manifest": frozen.manifest.to_dict(),
+            "riskDeclaration": frozen.manifest.risk.to_dict(
+                enforcement_status="declared-only"
+            ),
+            "bundleSnapshot": frozen.snapshot.to_dict(),
+            "loaderPolicyVersion": LOADER_POLICY_VERSION,
+            "sdkVersion": SDK_VERSION,
+        }
+    )
+    strategy.pop("expectedBundleSha256", None)
+    snapshot["strategy"] = strategy
+    snapshot["dataset"] = dataset
     return request.model_copy(update={"config_snapshot": snapshot}, deep=True)
 
 
@@ -3219,6 +3515,8 @@ def _freeze_backtest_source(request: BacktestCreateRequest) -> BacktestCreateReq
     snapshot = deepcopy(request.config_snapshot or {})
     strategy = snapshot.get("strategy") or {}
     params = dict(strategy.get("params") or {})
+    if strategy.get("interface") == "ctx-v1":
+        return request.model_copy(deep=True)
     legacy_source = strategy.get("sourceCode")
     source_code = params.get("sourceCode") or legacy_source
     source_path = params.get("sourcePath")

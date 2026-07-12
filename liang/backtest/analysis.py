@@ -219,6 +219,24 @@ def normalize_custom_strategy(raw: dict[str, Any]) -> dict[str, Any]:
     report augmentation fire.
     """
     params = dict(raw.get("parameters") or {})
+    interface = str(raw.get("interface") or params.get("interface") or "script")
+    if interface == "ctx-v1":
+        bundle_snapshot = raw.get("bundleSnapshot")
+        if not isinstance(bundle_snapshot, dict):
+            raise ValueError("ctx-v1 custom strategy requires bundleSnapshot")
+        return {
+            "id": str(raw.get("id") or "bundle-strategy"),
+            "name": raw.get("name") or "Bundle strategy",
+            "description": raw.get("description") or "User ctx-v1 Strategy Bundle",
+            "parameterSetId": str(raw.get("parameterSetId") or "custom"),
+            "parameterLabel": raw.get("parameterLabel") or "Custom",
+            "market": raw.get("market") or params.get("market") or "futures",
+            "interface": "ctx-v1",
+            "parameters": params,
+            "ctxParams": dict(raw.get("ctxParams") or {}),
+            "bundleSnapshot": bundle_snapshot,
+            "behavior": raw.get("behavior") or "custom",
+        }
     if raw.get("sourceCode") and not params.get("sourceCode"):
         params["sourceCode"] = raw["sourceCode"]
     if raw.get("strategyFile") and not params.get("strategyFile"):
@@ -764,6 +782,19 @@ def _l1_root_from_dataset_path(path: Path) -> Path:
 
 def _l1_strategy_snapshot(snapshot: dict[str, Any]) -> dict[str, Any]:
     params = dict(snapshot.get("params") or {})
+    if snapshot.get("interface") == "ctx-v1" and snapshot.get("bundleSnapshot"):
+        return normalize_custom_strategy(
+            {
+                "id": snapshot.get("strategyId"),
+                "name": snapshot.get("strategyName"),
+                "description": snapshot.get("description"),
+                "interface": "ctx-v1",
+                "market": snapshot.get("market") or "futures",
+                "parameters": snapshot.get("engineParams") or {},
+                "ctxParams": params,
+                "bundleSnapshot": snapshot.get("bundleSnapshot"),
+            }
+        )
     source = params.get("sourceCode") or snapshot.get("sourceCode")
     if source:
         return normalize_custom_strategy({
@@ -800,6 +831,16 @@ def _create_l1_strategy(strategy: dict[str, Any]) -> Any:
             filename=filename,
             params=params,
             trusted=params.get("sourceKind") == "local",
+        )
+    if interface == "ctx-v1":
+        from ..strategy_bundles import load_bundle_strategy
+
+        return load_bundle_strategy(
+            bundle_snapshot=strategy["bundleSnapshot"],
+            params=strategy.get("ctxParams") or {},
+            strategy_id=strategy["id"],
+            strategy_name=strategy["name"],
+            market=strategy.get("market") or "futures",
         )
     raise ValueError(
         "L1 observed replay requires a runtime or script strategy with on_bar/on_market_event"
@@ -3191,7 +3232,7 @@ def simulate_strategy(
         return _simulate_runtime_strategy(
             bars=bars, strategy=strategy, initial_capital=initial_capital, on_progress=on_progress
         )
-    if interface == "script":
+    if interface in {"script", "ctx-v1"}:
         return _simulate_script_strategy(
             bars=bars, strategy=strategy, initial_capital=initial_capital, on_progress=on_progress
         )
@@ -3528,24 +3569,34 @@ def _simulate_script_strategy(
     symbol = strategy.get("_symbol") or ""
     primary_bars = _primary_bar_series(bars, symbol)
     interval = strategy.get("_interval") or primary_bars[0].get("interval") or "1h"
-    source, filename = _load_script_source(strategy, params)
-    # Compile/exec errors (syntax, forbidden import, missing initialize/handle_data)
-    # are the user's, not the engine's — surface them as a clean ValueError so the
-    # API returns a 400 with the reason, never a 500.
+    interface = strategy.get("interface") or "script"
     try:
-        engine_strategy = load_script_strategy(
-            source=source,
-            filename=filename,
-            params=params,
-            trusted=params.get("sourceKind") == "local",
-        )
+        if interface == "ctx-v1":
+            from ..strategy_bundles import load_bundle_strategy
+
+            engine_strategy = load_bundle_strategy(
+                bundle_snapshot=strategy["bundleSnapshot"],
+                params=strategy.get("ctxParams") or {},
+                strategy_id=strategy["id"],
+                strategy_name=strategy["name"],
+                market=strategy.get("market") or "futures",
+            )
+        else:
+            source, filename = _load_script_source(strategy, params)
+            engine_strategy = load_script_strategy(
+                source=source,
+                filename=filename,
+                params=params,
+                trusted=params.get("sourceKind") == "local",
+            )
     except (SyntaxError, ImportError, ValueError, TypeError, NameError) as exc:
-        raise ValueError(f"策略脚本加载失败：{exc}") from exc
+        raise ValueError(f"策略加载失败：{exc}") from exc
 
     # Account-level assumptions belong to the strategy. A literal declaration
     # takes precedence over workflow/UI defaults and is frozen into the report.
-    params.update(engine_strategy.runtime.strategy_config)
-    params.update(params.get("workflowOverrides") or {})
+    if interface == "script":
+        params.update(engine_strategy.runtime.strategy_config)
+        params.update(params.get("workflowOverrides") or {})
     market = str(params.get("market", strategy.get("market", "futures"))).strip().lower()
     if market not in {"spot", "futures"}:
         raise ValueError("script strategy market must be spot or futures")

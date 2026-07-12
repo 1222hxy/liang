@@ -21,6 +21,7 @@ _ALLOWED_ROOT_ENTRIES = {"strategy.toml", "strategy.py", "lib", "tests", "fixtur
 _FORBIDDEN_IMPORT_PREFIXES = (
     "aiohttp",
     "binance",
+    "builtins",
     "ccxt",
     "ctypes",
     "httpx",
@@ -29,12 +30,14 @@ _FORBIDDEN_IMPORT_PREFIXES = (
     "pathlib",
     "pip",
     "requests",
+    "random",
     "setuptools",
     "shutil",
     "socket",
     "subprocess",
     "sys",
     "tempfile",
+    "time",
     "urllib",
     "websockets",
 )

@@ -61,16 +61,19 @@ def write_bundle(
         newline="\n",
     )
     (bundle / "strategy.py").write_text(
-        strategy
-        or dedent(
-            '''\
-            def initialize(ctx):
-                ctx.state.setdefault("bars", 0)
+        (
+            dedent(strategy)
+            if strategy is not None
+            else dedent(
+                '''\
+                def initialize(ctx):
+                    ctx.state.setdefault("bars", 0)
 
 
-            def on_bar(ctx):
-                ctx.state["bars"] += 1
-            '''
+                def on_bar(ctx):
+                    ctx.state["bars"] += 1
+                '''
+            )
         ),
         encoding="utf-8",
         newline="\n",
