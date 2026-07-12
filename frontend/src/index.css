@@ -99,6 +99,13 @@
   --chart-4: oklch(0.7 0.15 75);
   --chart-5: oklch(0.62 0.2 21);
   --radius: 0.75rem;
+  --page-gap: 1.5rem;
+  --section-gap: 1rem;
+  --card-padding: 1rem;
+  --stat-height: 5.5rem;
+  --table-row-height: 2.75rem;
+  --control-height: 2rem;
+  --form-max-width: 40rem;
   --sidebar: oklch(0.968 0.01 151);
   --sidebar-foreground: oklch(0.25 0.025 151);
   --sidebar-primary: oklch(0.515 0.137 158);
@@ -401,7 +408,15 @@
 [data-radius="precise"] { --radius: 0.45rem; }
 [data-radius="balanced"] { --radius: 0.75rem; }
 [data-radius="soft"] { --radius: 1rem; }
-[data-density="compact"] { font-size: 15px; }
+[data-density="compact"] {
+  font-size: 15px;
+  --page-gap: 1rem;
+  --section-gap: 0.75rem;
+  --card-padding: 0.75rem;
+  --stat-height: 4.5rem;
+  --table-row-height: 2.375rem;
+  --control-height: 1.875rem;
+}
 [data-reduce-motion="true"] *,
 [data-reduce-motion="true"] *::before,
 [data-reduce-motion="true"] *::after {

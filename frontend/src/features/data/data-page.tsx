@@ -2,6 +2,8 @@ import { Activity, CheckCircle2, Database, FileUp, HardDriveDownload, RefreshCw,
 import { useMemo, useState } from 'react'
 import { toast } from 'sonner'
 import { PageHeader } from '@/components/layout/page-header'
+import { StatTile } from '@/components/layout/stat-tile'
+import { WorkspacePage } from '@/components/layout/workspace-page'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -60,13 +62,13 @@ export function DataPage() {
   }
 
   return (
-    <div className="space-y-8">
-      <PageHeader eyebrow="Data foundation" title="数据中心" description="管理研究数据集、质量检查与 L1 采集状态。数据提供者通过后端适配器接入，浏览器不直接访问交易所。" actions={<Button variant="outline" onClick={() => datasets.refetch()} disabled={datasets.isFetching}><RefreshCw className={datasets.isFetching ? 'size-4 animate-spin' : 'size-4'} />刷新清单</Button>} />
+    <WorkspacePage>
+      <PageHeader title="数据中心" actions={<Button variant="outline" onClick={() => datasets.refetch()} disabled={datasets.isFetching}><RefreshCw className={datasets.isFetching ? 'size-4 animate-spin' : 'size-4'} />刷新清单</Button>} />
 
-      <section className="grid gap-4 sm:grid-cols-3">
-        <Summary label="数据集" value={datasets.data?.datasets.length ?? 0} icon={Database} tone="bg-info/10 text-info" />
-        <Summary label="L1 数据集" value={datasets.data?.inventory.l1Datasets.length ?? 0} icon={Activity} tone="bg-violet/10 text-violet" />
-        <Summary label="采集状态" value={collector.isError ? '未连接' : statusLabel(collector.data?.status)} icon={ServerCog} tone="bg-success/10 text-success" />
+      <section className="grid gap-3 sm:grid-cols-3" aria-label="数据摘要">
+        <StatTile label="数据集" value={datasets.data?.datasets.length ?? 0} icon={Database} tone="info" />
+        <StatTile label="L1 数据集" value={datasets.data?.inventory.l1Datasets.length ?? 0} icon={Activity} tone="violet" />
+        <StatTile label="采集状态" value={collector.isError ? '未连接' : statusLabel(collector.data?.status)} icon={ServerCog} tone={collector.isError ? 'destructive' : 'success'} />
       </section>
 
       <Tabs defaultValue="inventory" className="space-y-5">
@@ -91,11 +93,10 @@ export function DataPage() {
           <Card className="shadow-none"><CardHeader><CardTitle className="text-base">采集器状态</CardTitle></CardHeader><CardContent className="space-y-4"><DataRow label="状态" value={statusLabel(collector.data?.status)} /><DataRow label="接收序列" value={formatNumber(collector.data?.receiveSequence, 0)} /><DataRow label="写入队列" value={formatNumber(collector.data?.writerQueueDepth, 0)} /><DataRow label="重连次数" value={formatNumber(collector.data?.reconnects, 0)} /><DataRow label="最近错误" value={collector.data?.lastError || collector.data?.writerError || '无'} /></CardContent></Card>
         </TabsContent>
       </Tabs>
-    </div>
+    </WorkspacePage>
   )
 }
 
-function Summary({ label, value, icon: Icon, tone }: { label: string; value: string | number; icon: typeof Database; tone: string }) { return <Card className="shadow-none"><CardContent className="flex items-center justify-between p-5"><div><p className="text-xs text-muted-foreground">{label}</p><p className="numeric mt-2 text-2xl font-medium tracking-[-0.03em]">{value}</p></div><span className={`grid size-9 place-items-center rounded-xl ${tone}`}><Icon className="size-4" /></span></CardContent></Card> }
 function DataFact({ label, value }: { label: string; value: string }) { return <div className="rounded-lg bg-muted/40 p-3"><p className="text-muted-foreground">{label}</p><p className="numeric mt-1 truncate font-medium">{value}</p></div> }
 function DataRow({ label, value }: { label: string; value: string }) { return <div className="flex items-start justify-between gap-4 border-b pb-3 last:border-0 last:pb-0"><span className="text-xs text-muted-foreground">{label}</span><span className="max-w-40 break-words text-right text-xs font-medium">{value}</span></div> }
 function IntervalSelect({ value, onChange }: { value: KlineInterval; onChange: (value: KlineInterval) => void }) { return <div className="grid gap-2"><Label>周期</Label><Select value={value} onValueChange={(next) => onChange(next as KlineInterval)}><SelectTrigger><SelectValue /></SelectTrigger><SelectContent>{['1m','5m','15m','1h','4h','1d'].map((item) => <SelectItem key={item} value={item}>{item}</SelectItem>)}</SelectContent></Select></div> }

@@ -2,6 +2,7 @@ import { Ban, CheckCircle2, Clock3, FileChartColumn, ListChecks, LoaderCircle, R
 import { Link } from 'react-router-dom'
 import { toast } from 'sonner'
 import { PageHeader } from '@/components/layout/page-header'
+import { WorkspacePage } from '@/components/layout/workspace-page'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -34,8 +35,8 @@ export function TasksPage() {
   }
 
   return (
-    <div className="space-y-8">
-      <PageHeader eyebrow="Automation" title="任务中心" description="查看自动回测与验证任务的生命周期、进度和结果。这里管理的是量化计算任务，不是交易所订单。" actions={<><Button variant="outline" onClick={() => tasks.refetch()} disabled={tasks.isFetching}><RefreshCw className={tasks.isFetching ? 'size-4 animate-spin' : 'size-4'} />刷新</Button><Button asChild><Link to="/experiments/new">新建实验</Link></Button></>} />
+    <WorkspacePage>
+      <PageHeader title="任务中心" actions={<><Button variant="outline" onClick={() => tasks.refetch()} disabled={tasks.isFetching}><RefreshCw className={tasks.isFetching ? 'size-4 animate-spin' : 'size-4'} />刷新</Button><Button asChild><Link to="/experiments/new">新建实验</Link></Button></>} />
 
       {tasks.error ? <Alert variant="destructive"><XCircle className="size-4" /><AlertTitle>任务列表加载失败</AlertTitle><AlertDescription>{tasks.error.message}</AlertDescription></Alert> : null}
 
@@ -58,6 +59,6 @@ export function TasksPage() {
         ))}
         {!tasks.isLoading && !tasks.data?.items.length ? <div className="rounded-2xl border border-dashed py-20 text-center"><ListChecks className="mx-auto size-6 text-muted-foreground" /><p className="mt-4 text-sm font-medium">还没有自动任务</p><p className="mt-1 text-xs text-muted-foreground">从回测实验开始一次可追踪的量化计算。</p></div> : null}
       </div>
-    </div>
+    </WorkspacePage>
   )
 }

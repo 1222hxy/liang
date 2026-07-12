@@ -1,6 +1,7 @@
 import { Check, Monitor, Moon, Palette, RotateCcw, Sparkles, Sun } from 'lucide-react'
 import { useTheme } from 'next-themes'
 import { PageHeader } from '@/components/layout/page-header'
+import { WorkspacePage } from '@/components/layout/workspace-page'
 import { type DensityName, type PaletteName, type RadiusName, useThemePreferences } from '@/app/theme-preferences'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -21,8 +22,8 @@ export function ThemeCenterPage() {
   const preferences = useThemePreferences()
 
   return (
-    <div className="space-y-8">
-      <PageHeader eyebrow="Personalization" title="主题中心" description="选择外观模式、语义主色、圆角和界面密度。主题只改变视觉表达，不改变数据含义、安全门或运行行为。" actions={<Button variant="outline" onClick={preferences.reset}><RotateCcw className="size-4" />恢复默认</Button>} />
+    <WorkspacePage>
+      <PageHeader title="主题中心" actions={<Button variant="outline" onClick={preferences.reset}><RotateCcw className="size-4" />恢复默认</Button>} />
 
       <section className="grid gap-5 xl:grid-cols-[minmax(0,1fr)_24rem]">
         <div className="space-y-5">
@@ -41,7 +42,7 @@ export function ThemeCenterPage() {
           <Card className="overflow-hidden shadow-none"><div className="surface-grid border-b bg-muted/25 p-6"><div className="rounded-2xl border bg-card p-5 shadow-sm"><div className="flex items-center justify-between"><span className="grid size-9 place-items-center rounded-xl bg-primary text-primary-foreground"><Sparkles className="size-4" /></span><Badge variant="secondary">Preview</Badge></div><h3 className="mt-8 text-2xl font-medium tracking-[-0.04em]">策略研究</h3><p className="mt-2 text-sm leading-6 text-muted-foreground">干净、克制且以证据为中心的量化界面。</p><div className="mt-6 grid grid-cols-2 gap-3"><div className="rounded-xl border p-3"><p className="text-xs text-muted-foreground">稳健性</p><p className="numeric mt-2 text-lg font-medium text-primary">82.4</p></div><div className="rounded-xl border p-3"><p className="text-xs text-muted-foreground">风险状态</p><p className="mt-2 text-sm font-medium text-success">正常</p></div></div><Button className="mt-5 w-full">创建实验</Button></div></div><CardHeader><CardTitle className="text-base">实时预览</CardTitle><CardDescription>所有修改立即应用并自动保存到当前浏览器。</CardDescription></CardHeader></Card>
         </aside>
       </section>
-    </div>
+    </WorkspacePage>
   )
 }
 

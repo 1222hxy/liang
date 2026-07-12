@@ -124,7 +124,7 @@ export function AppShell() {
           <ThemeToggle />
         </header>
 
-        <main className="mx-auto w-full max-w-[104rem] px-4 py-7 sm:px-6 sm:py-9 lg:px-9 lg:py-10">
+        <main className="mx-auto w-full max-w-[104rem] px-4 py-4 sm:px-6 sm:py-5 lg:px-9 lg:py-6">
           <Outlet />
         </main>
       </div>

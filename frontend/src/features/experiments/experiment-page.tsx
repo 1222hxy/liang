@@ -6,6 +6,7 @@ import { useNavigate, useSearchParams } from 'react-router-dom'
 import { toast } from 'sonner'
 import { z } from 'zod'
 import { PageHeader } from '@/components/layout/page-header'
+import { WorkspacePage } from '@/components/layout/workspace-page'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -144,8 +145,8 @@ export function ExperimentPage() {
   }
 
   return (
-    <div className="space-y-8">
-      <PageHeader eyebrow="Reproducible experiment" title="新建回测实验" description="将策略、数据、成本、执行模型和风险参数组合成可复现快照，由自动任务运行并生成审计报告。" />
+    <WorkspacePage>
+      <PageHeader title="新建回测实验" />
 
       <div className="grid gap-6 xl:grid-cols-[17rem_minmax(0,1fr)]">
         <aside className="space-y-2">
@@ -186,7 +187,7 @@ export function ExperimentPage() {
           </Card>
         </form>
       </div>
-    </div>
+    </WorkspacePage>
   )
 }
 

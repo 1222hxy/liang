@@ -1,6 +1,7 @@
 import { Database, Info, LockKeyhole, MonitorCog, ShieldCheck, SlidersHorizontal } from 'lucide-react'
 import { useTheme } from 'next-themes'
 import { PageHeader } from '@/components/layout/page-header'
+import { WorkspacePage } from '@/components/layout/workspace-page'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
@@ -15,8 +16,8 @@ export function SettingsPage() {
   const configuredApi = String(import.meta.env.VITE_API_BASE_URL ?? '').trim()
 
   return (
-    <div className="space-y-8">
-      <PageHeader eyebrow="Preferences & safety" title="系统设置" description="管理本地显示偏好，检查服务连接和安全状态。主机与端口完全由外部运行配置决定，不在前端固化。" />
+    <WorkspacePage>
+      <PageHeader title="系统设置" />
 
       <Alert><Info className="size-4" /><AlertTitle>客户端不保存交易凭据</AlertTitle><AlertDescription>API Key、Secret、主网地址与 Live 授权均由服务端和交换所适配层管理。浏览器设置无法开启实盘。</AlertDescription></Alert>
 
@@ -40,6 +41,6 @@ export function SettingsPage() {
           <div className="rounded-xl border bg-muted/20 p-4"><Database className="size-4 text-info" /><p className="mt-3 text-sm font-medium">适配器可替换</p><p className="mt-2 text-xs leading-5 text-muted-foreground">上层页面只消费通用能力与元数据，不把某个交易所固化为产品结构。</p></div>
         </CardContent></Card>
       </section>
-    </div>
+    </WorkspacePage>
   )
 }

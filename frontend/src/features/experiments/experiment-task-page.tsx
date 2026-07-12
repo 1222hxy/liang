@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { toast } from 'sonner'
 import { PageHeader } from '@/components/layout/page-header'
+import { WorkspacePage } from '@/components/layout/workspace-page'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -44,8 +45,8 @@ export function ExperimentTaskPage() {
   const isTerminal = terminal.has(current?.status || '')
 
   return (
-    <div className="space-y-8">
-      <PageHeader eyebrow="Task stream" title="实验运行" description="任务由后端自动运行。页面刷新后会重新读取状态并恢复事件流，不依赖浏览器持续在线。" actions={!isTerminal ? <Button variant="outline" onClick={cancel} disabled={cancelTask.isPending}><Ban className="size-4" />取消任务</Button> : current?.reportPath ? <Button asChild><Link to={`/reports/detail?path=${encodeURIComponent(current.reportPath)}`}><FileChartColumn className="size-4" />打开报告</Link></Button> : undefined} />
+    <WorkspacePage>
+      <PageHeader title="实验运行" meta={taskId} actions={!isTerminal ? <Button variant="outline" onClick={cancel} disabled={cancelTask.isPending}><Ban className="size-4" />取消任务</Button> : current?.reportPath ? <Button asChild><Link to={`/reports/detail?path=${encodeURIComponent(current.reportPath)}`}><FileChartColumn className="size-4" />打开报告</Link></Button> : undefined} />
 
       {statusError ? <Alert variant="destructive"><XCircle className="size-4" /><AlertTitle>无法读取任务</AlertTitle><AlertDescription>{statusError.message}</AlertDescription></Alert> : null}
 
@@ -56,6 +57,6 @@ export function ExperimentTaskPage() {
       </section>
 
       <Card className="overflow-hidden border-code-foreground/10 bg-code-surface text-code-foreground shadow-none"><CardHeader className="border-b border-code-foreground/10"><CardTitle className="flex items-center gap-2 text-sm text-inherit"><TerminalSquare className="size-4 text-code-accent" />任务事件</CardTitle><CardDescription className="text-code-muted">SSE 日志与进度事件</CardDescription></CardHeader><CardContent className="p-0"><ScrollArea className="h-80"><div className="space-y-1 p-5 font-mono text-xs leading-5">{events.length ? events.map((event, index) => <div key={`${event.timestamp}-${index}`} className="grid grid-cols-[5rem_5.5rem_minmax(0,1fr)] gap-3"><span className="text-code-muted/70">{String(event.timestamp || '').slice(11, 19) || '—'}</span><span className="text-code-accent">{event.type}</span><span className="break-words text-code-foreground/80">{'message' in event ? String(event.message) : event.type === 'metric' ? `权益 ${event.equity} · 收益 ${event.returnPercent}%` : JSON.stringify(event)}</span></div>) : <p className="text-code-muted">等待任务事件…</p>}</div></ScrollArea></CardContent></Card>
-    </div>
+    </WorkspacePage>
   )
 }

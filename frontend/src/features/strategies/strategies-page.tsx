@@ -8,10 +8,12 @@ import {
   Layers3,
   RefreshCw,
   Search,
-  Sparkles,
 } from "lucide-react"
 import { Link } from "react-router-dom"
 
+import { PageHeader } from "@/components/layout/page-header"
+import { StatTile } from "@/components/layout/stat-tile"
+import { WorkspacePage } from "@/components/layout/workspace-page"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -315,63 +317,22 @@ export function StrategiesPage({
   ).size
 
   return (
-    <div className="space-y-8">
-      <header className="flex flex-col gap-5 lg:flex-row lg:items-end lg:justify-between">
-        <div className="max-w-3xl">
-          <div className="mb-3 flex items-center gap-2 text-sm font-medium text-primary">
-            <Sparkles className="size-4" aria-hidden="true" />
-            策略目录
-          </div>
-          <h1 className="text-3xl font-semibold tracking-tight sm:text-4xl">
-            从策略假设开始，而不是从订单开始
-          </h1>
-          <p className="mt-3 max-w-2xl text-base leading-7 text-muted-foreground">
-            浏览后端注册的自动化策略，核对数据适用范围和参数方案，然后创建可复现的量化实验。
-          </p>
-        </div>
-        <Button asChild size="lg">
+    <WorkspacePage>
+      <PageHeader
+        title="策略中心"
+        actions={<Button asChild>
           <Link to="/experiments/new">
             新建空白实验
             <ArrowRight data-icon="inline-end" />
           </Link>
-        </Button>
-      </header>
+        </Button>}
+      />
 
       {!loading && !error && (
         <section className="grid gap-3 sm:grid-cols-3" aria-label="策略目录摘要">
-          <Card size="sm">
-            <CardContent className="flex items-center gap-3">
-              <div className="rounded-lg bg-emerald-500/10 p-2 text-emerald-700 dark:text-emerald-300">
-                <Layers3 className="size-4" />
-              </div>
-              <div>
-                <p className="text-xs text-muted-foreground">可用策略</p>
-                <p className="text-xl font-semibold tabular-nums">{strategies.length}</p>
-              </div>
-            </CardContent>
-          </Card>
-          <Card size="sm">
-            <CardContent className="flex items-center gap-3">
-              <div className="rounded-lg bg-violet-500/10 p-2 text-violet-700 dark:text-violet-300">
-                <Bot className="size-4" />
-              </div>
-              <div>
-                <p className="text-xs text-muted-foreground">运行时策略</p>
-                <p className="text-xl font-semibold tabular-nums">{runtimeCount}</p>
-              </div>
-            </CardContent>
-          </Card>
-          <Card size="sm">
-            <CardContent className="flex items-center gap-3">
-              <div className="rounded-lg bg-blue-500/10 p-2 text-blue-700 dark:text-blue-300">
-                <CheckCircle2 className="size-4" />
-              </div>
-              <div>
-                <p className="text-xs text-muted-foreground">参数方案</p>
-                <p className="text-xl font-semibold tabular-nums">{parameterSetCount}</p>
-              </div>
-            </CardContent>
-          </Card>
+          <StatTile icon={Layers3} label="可用策略" value={strategies.length} tone="success" />
+          <StatTile icon={Bot} label="运行时策略" value={runtimeCount} tone="violet" />
+          <StatTile icon={CheckCircle2} label="参数方案" value={parameterSetCount} tone="info" />
         </section>
       )}
 
@@ -455,6 +416,6 @@ export function StrategiesPage({
           </Button>
         </div>
       ) : null}
-    </div>
+    </WorkspacePage>
   )
 }

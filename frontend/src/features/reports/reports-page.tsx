@@ -3,6 +3,8 @@ import { useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { toast } from 'sonner'
 import { PageHeader } from '@/components/layout/page-header'
+import { StatTile } from '@/components/layout/stat-tile'
+import { WorkspacePage } from '@/components/layout/workspace-page'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
@@ -30,9 +32,13 @@ export function ReportsPage() {
   const averageReturn = runs.data?.runs.length ? runs.data.runs.reduce((sum, item) => sum + item.totalReturn, 0) / runs.data.runs.length : 0
 
   return (
-    <div className="space-y-8">
-      <PageHeader eyebrow="Evidence & audit" title="报告中心" description="比较策略绩效、成本、风险和稳健性证据。报告是自动任务的只读审计结果，不提供任何人工交易操作。" actions={<Button variant="outline" onClick={() => runs.refetch()} disabled={runs.isFetching}><RefreshCw className={runs.isFetching ? 'size-4 animate-spin' : 'size-4'} />刷新报告</Button>} />
-      <section className="grid gap-4 sm:grid-cols-3"><Metric label="报告数量" value={String(runs.data?.runs.length ?? 0)} hint="可复现历史实验" /><Metric label="正收益报告" value={String(positive)} hint="仅描述回测样本" /><Metric label="平均收益" value={formatPercent(averageReturn)} hint="跨当前报告集合" /></section>
+    <WorkspacePage>
+      <PageHeader title="报告中心" actions={<Button variant="outline" onClick={() => runs.refetch()} disabled={runs.isFetching}><RefreshCw className={runs.isFetching ? 'size-4 animate-spin' : 'size-4'} />刷新报告</Button>} />
+      <section className="grid gap-3 sm:grid-cols-3" aria-label="报告摘要">
+        <StatTile icon={FileChartColumn} label="报告数量" value={String(runs.data?.runs.length ?? 0)} hint="可复现历史实验" tone="info" />
+        <StatTile icon={TrendingUp} label="正收益报告" value={String(positive)} hint="仅描述回测样本" tone="success" />
+        <StatTile label="平均收益" value={formatPercent(averageReturn)} hint="跨当前报告集合" valueClassName={averageReturn >= 0 ? 'text-success' : 'text-destructive'} tone={averageReturn >= 0 ? 'success' : 'destructive'} />
+      </section>
       <div className="relative max-w-md"><Search className="absolute top-1/2 left-3 size-4 -translate-y-1/2 text-muted-foreground" /><Input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="搜索策略、标的或周期" className="pl-9" /></div>
       {runs.error ? <Alert variant="destructive"><FileChartColumn className="size-4" /><AlertTitle>报告清单加载失败</AlertTitle><AlertDescription>{runs.error.message}</AlertDescription></Alert> : null}
       <Card className="overflow-hidden shadow-none"><CardContent className="p-0">
@@ -40,8 +46,6 @@ export function ReportsPage() {
         {!runs.isLoading && !filtered.length ? <div className="py-20 text-center"><FileChartColumn className="mx-auto size-6 text-muted-foreground" /><p className="mt-4 text-sm font-medium">没有符合条件的报告</p><p className="mt-1 text-xs text-muted-foreground">运行一次回测实验，或调整当前搜索条件。</p></div> : null}
       </CardContent></Card>
       <p className="text-xs text-muted-foreground">清单总文件体积：{formatBytes(runs.data?.runs.reduce((sum, item) => sum + item.bytes, 0))}</p>
-    </div>
+    </WorkspacePage>
   )
 }
-
-function Metric({ label, value, hint }: { label: string; value: string; hint: string }) { return <Card className="shadow-none"><CardContent className="p-5"><p className="text-xs text-muted-foreground">{label}</p><p className="numeric mt-2 text-2xl font-medium tracking-[-0.03em]">{value}</p><p className="mt-2 text-xs text-muted-foreground">{hint}</p></CardContent></Card> }
