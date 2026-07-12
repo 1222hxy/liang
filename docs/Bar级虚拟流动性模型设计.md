@@ -1,5 +1,10 @@
 # you asked
 
+> **研究对话原稿**：本文保存早期 Bar 级虚拟流动性讨论，不是当前实现规格。
+> 当前订单能力、Bar/L1 差异与撮合边界见
+> [`runtime-boundaries.md`](./runtime-boundaries.md) 和
+> [`runtime-matching-engine.md`](./runtime-matching-engine.md)。
+
 message time: 2026-07-10 12:40:33
 
 Bar 级虚拟流动性模型，不是完整的虚拟订单簿。

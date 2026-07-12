@@ -63,8 +63,70 @@ def test_build_report_runs_script_and_carries_fills():
     assert report["orderLifecycle"], "lifecycle events expected"
     assert report["orderFills"], "order fills expected in the report"
     assert "custom" not in report["series"]
-    for f in report["orderFills"]:
-        assert f["engineOrderId"] and f["clientOrderId"]
+    for fill in report["orderFills"]:
+        assert fill["engineOrderId"] and fill["clientOrderId"]
+
+
+def test_spot_script_uses_cash_long_only_runtime():
+    source = """
+def initialize(context):
+    set_universe("BTCUSDT")
+    g.stage = 0
+
+def handle_data(context, data):
+    if g.stage == 0:
+        order_target_percent("BTCUSDT", 1.0)
+        g.stage = 1
+    elif g.stage == 1:
+        order_target_percent("BTCUSDT", 0)
+        g.stage = 2
+"""
+    strategy = normalize_custom_strategy({
+        "id": "spot-script",
+        "market": "spot",
+        "sourceCode": source,
+        "parameters": {"market": "spot", "feeRate": 0.001, "slippageRate": 0.0005},
+    })
+
+    report = build_analysis_report(
+        bars=_bars(), strategy=strategy, symbol="BTCUSDT", interval="1h",
+        initial_capital=10_000.0, data_files=[], source_mode="mock",
+    )
+
+    assert report["configSnapshot"]["dataset"]["marketType"] == "spot"
+    assert report["meta"]["engine"] == "spot-runtime-engine"
+    assert {trade["direction"] for trade in report["trades"]} == {"LONG"}
+    assert report["orderLifecycle"] and report["orderFills"]
+    assert report["trades"][0]["quantity"] > 0
+    assert report["trades"][0]["netCapitalAfterTrade"] >= 0
+    futures_keys = {"positionSide", "marginMode", "leverage", "fundingPaid", "liquidation"}
+    assert all(not futures_keys.intersection(trade) for trade in report["trades"])
+    assert "futures" not in report["configSnapshot"]
+
+
+def test_spot_script_rejects_short_from_flat():
+    source = """
+def initialize(context):
+    set_universe("BTCUSDT")
+    g.placed = False
+
+def handle_data(context, data):
+    if not g.placed:
+        order_target_percent("BTCUSDT", -0.5)
+        g.placed = True
+"""
+    strategy = normalize_custom_strategy({
+        "id": "spot-short",
+        "market": "spot",
+        "sourceCode": source,
+        "parameters": {"market": "spot"},
+    })
+
+    with pytest.raises(ValueError, match="spot-short-not-allowed"):
+        build_analysis_report(
+            bars=_bars(), strategy=strategy, symbol="BTCUSDT", interval="1h",
+            initial_capital=10_000.0, data_files=[], source_mode="mock",
+        )
 
 
 def test_record_series_are_reported_deterministically():

@@ -72,6 +72,7 @@ export const analysisReportSchema = z
       })
       .catchall(z.unknown()),
     series: analysisSeriesSchema.optional().default({}),
+    events: z.array(z.record(z.string(), z.unknown())).optional().default([]),
     trades: z.array(z.record(z.string(), z.unknown())).optional().default([]),
   })
   .catchall(z.unknown())

@@ -181,7 +181,9 @@ assert ctx.state["counter"] == 2
 ```
 
 写入值必须能通过 `json.dumps`；不可序列化对象会立即抛 `TypeError`。当前仍只
-在内存中保存，尚未实现 checkpoint、schema version 和跨进程恢复。
+Bar runtime 已支持带 engine/config/data fingerprint 校验的严格 JSON checkpoint 与
+确定性 resume。checkpoint 由调用者持有；任务落盘、跨进程恢复和 live venue 对账恢复
+仍未实现。
 
 ## 3. 长期稳定生命周期
 

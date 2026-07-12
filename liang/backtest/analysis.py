@@ -34,6 +34,14 @@ ANALYSIS_NOTES = [
 DEFAULT_MOCK_START = "2026-06-20"
 DEFAULT_MOCK_END = "2026-06-27"
 
+
+class WarehouseDataUnavailableError(RuntimeError):
+    """Raised when strict warehouse loading cannot satisfy a requested range."""
+
+    def __init__(self, message: str, missing_ranges: list[list[int]] | None = None):
+        super().__init__(message)
+        self.missing_ranges = missing_ranges or []
+
 STRATEGY_PRESETS: list[dict[str, Any]] = [
     {
         "id": "trend-follow",
@@ -223,7 +231,7 @@ def normalize_custom_strategy(raw: dict[str, Any]) -> dict[str, Any]:
         "description": raw.get("description") or "用户脚本策略（initialize / handle_data）",
         "parameterSetId": str(raw.get("parameterSetId") or "custom"),
         "parameterLabel": raw.get("parameterLabel") or "Custom",
-        "market": raw.get("market") or "futures",
+        "market": raw.get("market") or params.get("market") or "futures",
         "interface": raw.get("interface") or "script",
         "parameters": params,
         "behavior": raw.get("behavior") or "custom",
@@ -262,6 +270,80 @@ def declared_script_universe(source: str) -> list[str]:
     return []
 
 
+def declared_script_config(source: str) -> dict[str, Any]:
+    """Read and merge literal top-level ``set_strategy_config`` declarations."""
+    tree = ast.parse(str(source), filename="<strategy-config>")
+    calls = [
+        node for node in tree.body
+        if isinstance(node, ast.Expr)
+        and isinstance(node.value, ast.Call)
+        and isinstance(node.value.func, ast.Name)
+        and node.value.func.id == "set_strategy_config"
+    ]
+    if not calls:
+        return {}
+    aliases = {
+        "market": "market",
+        "leverage": "leverage",
+        "margin_mode": "marginMode",
+        "max_position_fraction": "capitalFraction",
+        "max_total_exposure": "maxTotalExposure",
+    }
+    config: dict[str, Any] = {}
+    for expression in calls:
+        call = expression.value
+        if call.args:
+            raise ValueError("set_strategy_config only accepts keyword arguments")
+        raw: dict[str, Any] = {}
+        for keyword in call.keywords:
+            if keyword.arg is None:
+                raise ValueError("set_strategy_config does not accept **kwargs")
+            try:
+                raw[keyword.arg] = ast.literal_eval(keyword.value)
+            except (ValueError, TypeError) as exc:
+                raise ValueError(
+                    f"set_strategy_config {keyword.arg!r} must be a literal"
+                ) from exc
+        unknown = sorted(set(raw) - set(aliases))
+        if unknown:
+            raise ValueError("unsupported strategy config: " + ", ".join(unknown))
+        config.update({aliases[key]: value for key, value in raw.items()})
+
+        market = str(config.get("market", "futures")).strip().lower()
+        if market not in {"spot", "futures"}:
+            raise ValueError("strategy market must be 'spot' or 'futures'")
+
+        def positive(key: str, default: float) -> float:
+            try:
+                number = float(config.get(key, default))
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError(f"strategy {key} must be a number") from exc
+            if not math.isfinite(number) or number <= 0:
+                raise ValueError(f"strategy {key} must be positive and finite")
+            return number
+
+        leverage = positive("leverage", 1.0)
+        if leverage > 125:
+            raise ValueError("strategy leverage must be between 1 and 125")
+        if market == "spot" and leverage != 1:
+            raise ValueError("spot strategies must use leverage=1")
+        margin_mode = str(config.get("marginMode", "cross")).strip().lower()
+        if margin_mode not in {"cross", "isolated"}:
+            raise ValueError("strategy marginMode must be 'cross' or 'isolated'")
+        max_position = positive("capitalFraction", 1.0)
+        max_total = positive("maxTotalExposure", leverage)
+        if max_position > max_total:
+            raise ValueError("max_position_fraction cannot exceed max_total_exposure")
+        config = {
+            "market": market,
+            "leverage": leverage,
+            "marginMode": margin_mode,
+            "capitalFraction": max_position,
+            "maxTotalExposure": max_total,
+        }
+    return config
+
+
 def _analysis_universe(
     primary_symbol: str,
     explicit: str | Iterable[str] | None,
@@ -283,6 +365,12 @@ def _analysis_universe(
         if not source:
             continue
         declared = declared_script_universe(str(source))
+        if params.get("quickSingleSymbol"):
+            if declared and primary not in declared:
+                raise ValueError(
+                    f"strategy does not declare requested symbol {primary!r}"
+                )
+            continue
         if declared and declared[0] != primary:
             raise ValueError(
                 f"strategy primary symbol {declared[0]!r} does not match "
@@ -356,6 +444,9 @@ def generate_analysis_bundle(
     custom_strategies: list[dict[str, Any]] | None = None,
     universe: str | Iterable[str] | None = None,
     on_progress: Callable[[int, int], None] | None = None,
+    strict_warehouse: bool = False,
+    report_metadata: dict[str, Any] | None = None,
+    strategy_overrides: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     # Custom (user-authored) strategies bypass the preset registry entirely.
     if custom_strategies:
@@ -363,6 +454,10 @@ def generate_analysis_bundle(
     else:
         selected = [preset for preset in STRATEGY_PRESETS
                     if strategies is None or preset["id"] in strategies]
+    if strategy_overrides:
+        selected = [deepcopy(item) for item in selected]
+        for item in selected:
+            item.setdefault("parameters", {}).update(strategy_overrides)
     symbols = _analysis_universe(symbol, universe, selected)
     requires_futures_data = any(
         str(
@@ -409,6 +504,13 @@ def generate_analysis_bundle(
         except Exception as exc:
             if not use_warehouse_data:
                 raise
+            if strict_warehouse:
+                if isinstance(exc, WarehouseDataUnavailableError):
+                    raise
+                raise WarehouseDataUnavailableError(
+                    f"Warehouse load failed: {exc}",
+                    getattr(exc, "missing_ranges", None),
+                ) from exc
             warehouse_error = str(exc)
             loaded = load_multi_symbol_market_data(
                 symbols,
@@ -427,7 +529,12 @@ def generate_analysis_bundle(
         if not requires_futures_data:
             funding_data = None
             risk_data = None
-        mode = "warehouse" if warehouse_error is None and use_warehouse_data else "binance-download"
+        warehouse_fetched = any(item.get("warehouseFetched") for item in loaded.values())
+        mode = (
+            "warehouse-fetched" if warehouse_error is None and use_warehouse_data and warehouse_fetched
+            else "warehouse" if warehouse_error is None and use_warehouse_data
+            else "binance-download"
+        )
         fallback_reason = (
             f"Warehouse load failed; used public archive fallback: {warehouse_error}"
             if warehouse_error else None
@@ -455,9 +562,10 @@ def generate_analysis_bundle(
             use_binance_data=use_binance_data,
             use_warehouse_data=use_warehouse_data,
             warehouse_market="futures" if requires_futures_data else "spot",
+            strict_warehouse=strict_warehouse,
         )
     reports_root.mkdir(parents=True, exist_ok=True)
-    if funding_data is None and mode in {"binance-download", "warehouse"} and requires_futures_data:
+    if funding_data is None and mode in {"binance-download", "warehouse", "warehouse-fetched"} and requires_futures_data:
         primary_bars = _primary_bar_series(bars, symbol)
         funding_data = fetch_funding_rates(
             symbol,
@@ -483,8 +591,19 @@ def generate_analysis_bundle(
             risk_data=risk_data,
             on_progress=on_progress,
         )
+        if report_metadata:
+            metadata = dict(report_metadata)
+            playground_metadata = metadata.pop("playground", None)
+            metadata["dataOrigin"] = mode
+            report.update({
+                "draft": bool(metadata.get("draft", False)),
+                "runKind": metadata.get("runKind", "formal"),
+            })
+            report.setdefault("meta", {}).update(metadata)
+            if playground_metadata:
+                report["configSnapshot"].setdefault("playground", {}).update(playground_metadata)
         path = reports_root / report_filename(report, unique_suffix=uuid.uuid4().hex[:8])
-        path.write_text(json.dumps(report, indent=2, ensure_ascii=True), encoding="utf-8")
+        write_analysis_report(path, report)
         created.append(report_index_item(path, report))
     return {
         "created": created,
@@ -588,7 +707,7 @@ def generate_l1_analysis_bundle(
     )
     reports_root.mkdir(parents=True, exist_ok=True)
     path = reports_root / report_filename(report, unique_suffix=uuid.uuid4().hex[:8])
-    path.write_text(json.dumps(report, indent=2, ensure_ascii=True), encoding="utf-8")
+    write_analysis_report(path, report)
     return {
         "created": [report_index_item(path, report)],
         "mode": "l1-observed-replay",
@@ -704,12 +823,17 @@ def generate_validation_bundle(
     universe: str | Iterable[str] | None = None,
     validation_config: dict[str, Any] | None = None,
     on_progress: Callable[[str, int], None] | None = None,
+    strategy_overrides: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if custom_strategies:
         selected = [normalize_custom_strategy(raw) for raw in custom_strategies]
     else:
         selected = [preset for preset in STRATEGY_PRESETS
                     if strategies is None or preset["id"] in strategies]
+    if strategy_overrides:
+        selected = [deepcopy(item) for item in selected]
+        for item in selected:
+            item.setdefault("parameters", {}).update(strategy_overrides)
     symbols = _analysis_universe(symbol, universe, selected)
     requires_futures_data = any(
         str(
@@ -804,7 +928,7 @@ def generate_validation_bundle(
             warehouse_market="futures" if requires_futures_data else "spot",
         )
     reports_root.mkdir(parents=True, exist_ok=True)
-    if funding_data is None and mode in {"binance-download", "warehouse"} and requires_futures_data:
+    if funding_data is None and mode in {"binance-download", "warehouse", "warehouse-fetched"} and requires_futures_data:
         primary_bars = _primary_bar_series(bars, symbol)
         funding_data = fetch_funding_rates(
             symbol,
@@ -832,7 +956,7 @@ def generate_validation_bundle(
             on_validation_progress=on_progress,
         )
         path = reports_root / report_filename(report, unique_suffix=uuid.uuid4().hex[:8])
-        path.write_text(json.dumps(report, indent=2, ensure_ascii=True), encoding="utf-8")
+        write_analysis_report(path, report)
         created.append(report_index_item(path, report))
     return {
         "created": created,
@@ -864,9 +988,58 @@ def ensure_mock_reports(reports_root: Path) -> list[dict[str, Any]]:
 
 def list_analysis_reports(reports_root: Path) -> list[dict[str, Any]]:
     reports_root.mkdir(parents=True, exist_ok=True)
-    items = [report_index_item(path, load_analysis_report(path)) for path in sorted(reports_root.glob("*.json"))]
+    items = []
+    for path in sorted(reports_root.glob("*.json")):
+        index_path = _report_index_path(path)
+        try:
+            stat = path.stat()
+        except OSError:
+            continue
+        try:
+            item = json.loads(index_path.read_text(encoding="utf-8"))
+            if (
+                not isinstance(item, dict)
+                or item.get("path") != path.as_posix()
+                or item.get("indexVersion") != 3
+                or item.get("bytes") != stat.st_size
+                or item.get("modifiedNs") != stat.st_mtime_ns
+            ):
+                raise ValueError("stale report index")
+        except (OSError, ValueError, json.JSONDecodeError):
+            try:
+                report = load_analysis_report(path)
+            except (OSError, ValueError, json.JSONDecodeError):
+                continue
+            item = report_index_item(path, report)
+            _write_json_atomic(index_path, item)
+        items.append(item)
     items.sort(key=lambda item: item["modified"], reverse=True)
     return items
+
+
+def write_analysis_report(path: Path, report: dict[str, Any]) -> None:
+    """Atomically publish a report and its lightweight listing index."""
+    _write_json_atomic(path, report)
+    _write_json_atomic(_report_index_path(path), report_index_item(path, report))
+
+
+def _report_index_path(report_path: Path) -> Path:
+    root = report_path.parent / "_report_index"
+    root.mkdir(parents=True, exist_ok=True)
+    return root / f"{report_path.name}.index.json"
+
+
+def _write_json_atomic(path: Path, payload: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_suffix(f"{path.suffix}.{uuid.uuid4().hex}.tmp")
+    try:
+        temp.write_text(json.dumps(payload, indent=2, ensure_ascii=True), encoding="utf-8")
+        temp.replace(path)
+    finally:
+        try:
+            temp.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def list_hft_datasets(data_root: Path) -> list[dict[str, Any]]:
@@ -1431,7 +1604,7 @@ def generate_hft_backtest_analysis(
     )
     reports_root.mkdir(parents=True, exist_ok=True)
     report_path = reports_root / report_filename(report, unique_suffix=uuid.uuid4().hex[:8])
-    report_path.write_text(json.dumps(report, indent=2, ensure_ascii=True), encoding="utf-8")
+    write_analysis_report(report_path, report)
     return report_index_item(report_path, report)
 
 
@@ -2026,12 +2199,20 @@ def build_analysis_report(
         start_time=first,
         end_time=last,
         initial_capital=initial_capital,
-        maker_fee_rate=strategy["parameters"].get("feeRate", 0.0),
-        taker_fee_rate=strategy["parameters"].get("feeRate", 0.0),
-        buy_slippage_rate=strategy["parameters"].get("slippageRate", 0.0),
-        sell_slippage_rate=strategy["parameters"].get("slippageRate", 0.0),
+        maker_fee_rate=strategy["parameters"].get(
+            "makerFee", strategy["parameters"].get("feeRate", 0.0)
+        ),
+        taker_fee_rate=strategy["parameters"].get(
+            "takerFee", strategy["parameters"].get("feeRate", 0.0)
+        ),
+        buy_slippage_rate=strategy["parameters"].get(
+            "buySlippageRate", strategy["parameters"].get("slippageRate", 0.0)
+        ),
+        sell_slippage_rate=strategy["parameters"].get(
+            "sellSlippageRate", strategy["parameters"].get("slippageRate", 0.0)
+        ),
         risk_params=strategy["parameters"],
-        execution_params={},
+        execution_params=strategy["parameters"],
     )
     cost_audit = build_cost_audit(summary)
     trades = enrich_trade_records(simulation["trades"], symbol=symbol)
@@ -2125,7 +2306,7 @@ def build_analysis_report(
             "downloadedFrom": (
                 "https://data.binance.vision"
                 if source_mode == "binance-download"
-                else "local-parquet" if source_mode == "warehouse" else "synthetic"
+                else "local-parquet" if source_mode in {"warehouse", "warehouse-fetched"} else "synthetic"
             ),
             "tags": [symbol, interval, strategy["id"], strategy["parameterSetId"]],
         },
@@ -2163,6 +2344,17 @@ def build_analysis_report(
     if strategy.get("market") == "futures":
         _augment_futures_report(report, strategy=strategy, simulation=simulation,
                                 symbol=symbol, interval=interval)
+    elif simulation.get("_engineTag") == "spot-runtime-engine":
+        report["meta"]["engine"] = "spot-runtime-engine"
+        report["meta"]["engineFeatures"] = [
+            "cash-account-long-only",
+            "next-open-execution",
+            "imperative-ctx-orders",
+            "order-lifecycle-state-machine",
+            "maker-taker-fees",
+        ]
+        report["orderLifecycle"] = simulation.get("orderLifecycle", [])
+        report["orderFills"] = simulation.get("orderFills", [])
     return report
 
 
@@ -2513,7 +2705,7 @@ def build_config_snapshot(
         "dataset": {
             "datasetId": stable_hash({"symbol": symbol, "interval": interval, "files": data_files})[:16],
             "datasetVersion": stable_hash({"files": data_files, "start": start_time, "end": end_time})[:16],
-            "exchange": "Binance" if source_mode in {"binance-download", "warehouse"} else "Local",
+            "exchange": "Binance" if source_mode in {"binance-download", "warehouse", "warehouse-fetched"} else "Local",
             "marketType": "spot",
             "symbol": symbol,
             "timeframe": interval,
@@ -2528,37 +2720,55 @@ def build_config_snapshot(
             "initialBalance": round(float(initial_capital), 6),
             "quoteCurrency": "USDT",
             "maxPositionPercent": round(float(strategy_params.get("capitalFraction", 1.0)), 6),
-            "maxTotalExposurePercent": 1.0,
-            "allowFullPosition": False,
-            "allowAddPosition": False,
+            "maxTotalExposurePercent": round(float(
+                strategy_params.get(
+                    "maxTotalExposure", strategy_params.get("leverage", 1.0)
+                )
+            ), 6),
+            "allowFullPosition": float(
+                strategy_params.get("capitalFraction", 1.0)
+            ) >= 1.0,
+            "allowAddPosition": True,
         },
         "cost": {
             "makerFeeRate": round(float(maker_fee_rate or 0.0), 8),
             "takerFeeRate": round(float(taker_fee_rate or 0.0), 8),
             "feeCurrencyMode": "quote",
             "minimumFee": 0.0,
-            "slippageModel": "percent",
+            "slippageModel": str(strategy_params.get("slippageModel", "percent")),
             "buySlippageRate": round(float(buy_slippage_rate or 0.0), 8),
             "sellSlippageRate": round(float(sell_slippage_rate or 0.0), 8),
-            "minimumOrderNotional": 5.0,
-            "minimumOrderQuantity": round(float(execution_params.get("lotSize") or 0.0), 8),
+            "minimumOrderNotional": round(float(execution_params.get("minNotional") or 0.0), 8),
+            "minimumOrderQuantity": round(float(
+                execution_params.get("lotSize") or execution_params.get("stepSize") or 0.0
+            ), 8),
             "pricePrecision": precision_from_step(execution_params.get("tickSize")),
-            "quantityPrecision": precision_from_step(execution_params.get("lotSize")),
+            "quantityPrecision": precision_from_step(
+                execution_params.get("lotSize") or execution_params.get("stepSize")
+            ),
         },
         "execution": {
             "signalPriceModel": "current_close",
             "fillPriceModel": "next_open" if source_mode != "hftbacktest-replay" else "custom",
-            "executionDelayBars": 1 if source_mode != "hftbacktest-replay" else 0,
+            "executionDelayBars": (
+                int(strategy_params.get(
+                    "executionDelayBars",
+                    int(strategy_params.get("fillLatencyBars", 0)) + 1,
+                ))
+                if source_mode != "hftbacktest-replay" else 0
+            ),
             "orderType": "market" if source_mode != "hftbacktest-replay" else "limit",
             "allowPartialFill": False,
-            "volumeLimitPercent": 0.10,
+            "volumeLimitPercent": round(float(
+                strategy_params.get("maxParticipation", 1.0)
+            ), 6),
             "rejectOnInsufficientLiquidity": True,
         },
         "risk": {
             "stopLossPercent": risk_params.get("stopLoss"),
             "takeProfitPercent": risk_params.get("takeProfit"),
             "trailingStopPercent": None,
-            "maxDrawdownStopPercent": None,
+            "maxDrawdownStopPercent": risk_params.get("maxDrawdownStop"),
             "maxConsecutiveLosses": None,
             "dailyLossLimitPercent": None,
             "maxHoldBars": risk_params.get("maxHoldBars"),
@@ -3009,6 +3219,8 @@ def simulate_strategy(
         taker_fee=float(params.get("takerFee", params.get("feeRate", 0.001))),
         slippage_model=str(params.get("slippageModel", "percent")),
         slippage_rate=float(params.get("slippageRate", 0.0005)),
+        buy_slippage_rate=_optional_float_param(params, "buySlippageRate"),
+        sell_slippage_rate=_optional_float_param(params, "sellSlippageRate"),
         volume_impact=float(params.get("volumeImpact", 0.5)),
     )
     config = EngineConfig(
@@ -3020,6 +3232,7 @@ def simulate_strategy(
         max_total_exposure=float(params.get("maxTotalExposure", 1.0)),
         allow_pyramiding=bool(params.get("allowPyramiding", False)),
         max_hold_bars=params.get("maxHoldBars"),
+        max_drawdown_stop=params.get("maxDrawdownStop"),
     )
 
     result = run_backtest(bars, engine_strategy, config, on_progress)
@@ -3037,6 +3250,27 @@ def simulate_strategy(
         "totalSlippage": result.total_slippage,
         "totalPrecisionLoss": result.total_precision_loss,
         "metrics": result.metrics,
+    }
+
+
+def _optional_float_param(params: dict[str, Any], key: str) -> float | None:
+    value = params.get(key)
+    return None if value is None else float(value)
+
+
+def _runtime_engine_config(params: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "fill_latency_bars": max(0, int(params.get("fillLatencyBars", 0))),
+        "max_participation": float(params.get("maxParticipation", 1.0)),
+        "market_fill_policy": str(params.get("marketFillPolicy", "bar_participation")),
+        "risk_max_leverage": float(params.get("riskMaxLeverage", 125.0)),
+        "risk_max_open_orders": (
+            None if params.get("riskMaxOpenOrders") is None
+            else int(params["riskMaxOpenOrders"])
+        ),
+        "risk_max_order_notional": _optional_float_param(params, "riskMaxOrderNotional"),
+        "risk_max_symbol_notional": _optional_float_param(params, "riskMaxSymbolNotional"),
+        "risk_max_total_notional": _optional_float_param(params, "riskMaxTotalNotional"),
     }
 
 
@@ -3137,6 +3371,8 @@ def _simulate_futures_strategy(
         taker_fee=float(params.get("takerFee", params.get("feeRate", 0.0004))),
         slippage_model=str(params.get("slippageModel", "percent")),
         slippage_rate=float(params.get("slippageRate", 0.0005)),
+        buy_slippage_rate=_optional_float_param(params, "buySlippageRate"),
+        sell_slippage_rate=_optional_float_param(params, "sellSlippageRate"),
         volume_impact=float(params.get("volumeImpact", 0.5)),
     )
     config = FuturesEngineConfig(
@@ -3148,7 +3384,9 @@ def _simulate_futures_strategy(
         margin_mode=str(params.get("marginMode", "cross")),
         max_position_fraction=float(params.get("capitalFraction", 1.0)),
         max_total_exposure=float(params.get("maxTotalExposure", float(params.get("leverage", 1.0)))),
+        max_drawdown_stop=params.get("maxDrawdownStop"),
         max_hold_bars=params.get("maxHoldBars"),
+        **_runtime_engine_config(params),
         **_funding_config(strategy, params),
         **_risk_config(strategy, params),
     )
@@ -3209,6 +3447,8 @@ def _simulate_runtime_strategy(
         taker_fee=float(params.get("takerFee", params.get("feeRate", 0.0004))),
         slippage_model=str(params.get("slippageModel", "percent")),
         slippage_rate=float(params.get("slippageRate", 0.0005)),
+        buy_slippage_rate=_optional_float_param(params, "buySlippageRate"),
+        sell_slippage_rate=_optional_float_param(params, "sellSlippageRate"),
         volume_impact=float(params.get("volumeImpact", 0.5)),
     )
     config = FuturesEngineConfig(
@@ -3220,7 +3460,9 @@ def _simulate_runtime_strategy(
         margin_mode=str(params.get("marginMode", "cross")),
         max_position_fraction=float(params.get("capitalFraction", 1.0)),
         max_total_exposure=float(params.get("maxTotalExposure", float(params.get("leverage", 1.0)))),
+        max_drawdown_stop=params.get("maxDrawdownStop"),
         max_hold_bars=params.get("maxHoldBars"),
+        **_runtime_engine_config(params),
         **_funding_config(strategy, params),
         **_risk_config(strategy, params),
     )
@@ -3300,6 +3542,15 @@ def _simulate_script_strategy(
     except (SyntaxError, ImportError, ValueError, TypeError, NameError) as exc:
         raise ValueError(f"策略脚本加载失败：{exc}") from exc
 
+    # Account-level assumptions belong to the strategy. A literal declaration
+    # takes precedence over workflow/UI defaults and is frozen into the report.
+    params.update(engine_strategy.runtime.strategy_config)
+    params.update(params.get("workflowOverrides") or {})
+    market = str(params.get("market", strategy.get("market", "futures"))).strip().lower()
+    if market not in {"spot", "futures"}:
+        raise ValueError("script strategy market must be spot or futures")
+    strategy["market"] = market
+
     rules = ExchangeRules(
         tick_size=float(params.get("tickSize", 0.01)),
         step_size=float(params.get("stepSize", 0.00001)),
@@ -3310,19 +3561,31 @@ def _simulate_script_strategy(
         taker_fee=float(params.get("takerFee", params.get("feeRate", 0.0004))),
         slippage_model=str(params.get("slippageModel", "percent")),
         slippage_rate=float(params.get("slippageRate", 0.0005)),
+        buy_slippage_rate=_optional_float_param(params, "buySlippageRate"),
+        sell_slippage_rate=_optional_float_param(params, "sellSlippageRate"),
         volume_impact=float(params.get("volumeImpact", 0.5)),
     )
+    funding_config = _funding_config(strategy, params)
+    if market == "spot":
+        funding_config["funding_enabled"] = False
     config = FuturesEngineConfig(
         initial_capital=float(initial_capital),
         interval_seconds=float(interval_seconds(interval)),
         rules=rules,
         cost=cost,
-        leverage=float(params.get("leverage", 1.0)),
-        margin_mode=str(params.get("marginMode", "cross")),
+        market_type=market,
+        leverage=1.0 if market == "spot" else float(params.get("leverage", 1.0)),
+        margin_mode="cash" if market == "spot" else str(params.get("marginMode", "cross")),
         max_position_fraction=float(params.get("capitalFraction", 1.0)),
-        max_total_exposure=float(params.get("maxTotalExposure", float(params.get("leverage", 1.0)))),
+        max_total_exposure=(
+            min(float(params.get("maxTotalExposure", 1.0)), 1.0)
+            if market == "spot"
+            else float(params.get("maxTotalExposure", float(params.get("leverage", 1.0))))
+        ),
+        max_drawdown_stop=params.get("maxDrawdownStop"),
         max_hold_bars=params.get("maxHoldBars"),
-        **_funding_config(strategy, params),
+        **_runtime_engine_config(params),
+        **funding_config,
         **_risk_config(strategy, params),
     )
 
@@ -3350,12 +3613,13 @@ def _simulate_script_strategy(
         "totalSlippage": result.total_slippage,
         "totalPrecisionLoss": result.total_precision_loss,
         "metrics": result.metrics,
-        "futuresSummary": result.futures,
         "orderLifecycle": runtime.order_events,
         "orderFills": runtime.order_fills,
         "events": result.events,
-        "_engineTag": "futures-runtime-engine",
+        "_engineTag": f"{market}-runtime-engine",
     }
+    if market == "futures":
+        simulation["futuresSummary"] = result.futures
     if runtime.custom_series:
         simulation["customSeries"] = runtime.custom_series
     return simulation
@@ -3755,6 +4019,7 @@ def load_price_bars(
     use_binance_data: bool,
     use_warehouse_data: bool = False,
     warehouse_market: str = "spot",
+    strict_warehouse: bool = False,
 ) -> tuple[list[dict[str, Any]], list[str], str, str | None]:
     fallback_reason = None
     if use_warehouse_data:
@@ -3769,7 +4034,10 @@ def load_price_bars(
                 root=data_root / "bars", market=warehouse_market,
             )
             if collected["missingRanges"]:
-                raise ValueError(f"remaining gaps: {collected['missingRanges']}")
+                raise WarehouseDataUnavailableError(
+                    "Warehouse remains incomplete after on-demand collection.",
+                    collected["missingRanges"],
+                )
             bars = load_bars(
                 symbol, interval, start_time, end_time,
                 root=data_root / "bars", market=warehouse_market,
@@ -3780,8 +4048,15 @@ def load_price_bars(
                 symbol, start_time, end_time,
                 root=data_root / "bars", market=warehouse_market,
             )
-            return bars, [path.as_posix() for path in files], "warehouse", None
+            origin = "warehouse-fetched" if collected.get("requestedGaps") else "warehouse"
+            return bars, [path.as_posix() for path in files], origin, None
         except Exception as exc:
+            if strict_warehouse:
+                if isinstance(exc, WarehouseDataUnavailableError):
+                    raise
+                raise WarehouseDataUnavailableError(
+                    f"Warehouse load failed: {exc}"
+                ) from exc
             fallback_reason = f"Warehouse load failed: {exc}"
     if use_binance_data or use_warehouse_data:
         try:
@@ -3898,7 +4173,12 @@ def report_index_item(path: Path, report: dict[str, Any]) -> dict[str, Any]:
     source = report["source"]
     strategy = report["strategy"]
     stat = path.stat()
+    meta = report.get("meta") or {}
+    snapshot = report.get("configSnapshot") or {}
+    dataset = snapshot.get("dataset") or {}
+    futures = snapshot.get("futures") or {}
     return {
+        "indexVersion": 3,
         "id": report["reportId"],
         "path": path.as_posix(),
         "name": path.name,
@@ -3924,6 +4204,24 @@ def report_index_item(path: Path, report: dict[str, Any]) -> dict[str, Any]:
         "createdAt": report.get("createdAt"),
         "bytes": stat.st_size,
         "modified": stat.st_mtime,
+        "modifiedNs": stat.st_mtime_ns,
+        "draft": bool(report.get("draft", meta.get("draft", False))),
+        "runKind": report.get("runKind") or meta.get("runKind") or "formal",
+        "sourcePath": meta.get("sourcePath")
+        or ((report.get("configSnapshot") or {}).get("strategy") or {}).get("params", {}).get("sourcePath"),
+        "sourceSha256": meta.get("sourceSha256")
+        or ((report.get("configSnapshot") or {}).get("strategy") or {}).get("params", {}).get("sourceSha256"),
+        "sourceMtime": meta.get("sourceMtime")
+        or ((report.get("configSnapshot") or {}).get("strategy") or {}).get("params", {}).get("sourceMtime"),
+        "dataOrigin": meta.get("dataOrigin") or source.get("mode"),
+        "defaultsProfile": meta.get("defaultsProfile"),
+        "scenarioKey": meta.get("scenarioKey"),
+        "marketType": dataset.get("marketType") or strategy.get("market") or "spot",
+        "requestedRange": {
+            "start": dataset.get("startTime"),
+            "end": dataset.get("endTime"),
+        },
+        "leverage": futures.get("leverage") or strategy.get("leverage"),
     }
 
 

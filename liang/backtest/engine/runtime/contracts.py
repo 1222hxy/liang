@@ -22,6 +22,7 @@ from .types import (
     OrderTicket,
     OrderView,
     PositionView,
+    PositionConfigView,
 )
 
 
@@ -191,6 +192,18 @@ class OrderGatewayLike(Protocol):
 
     @abstractmethod
     def fills(self, client_order_id: str | None = None) -> list[FillView]: ...
+
+    @abstractmethod
+    def position_config(self, symbol: str) -> PositionConfigView: ...
+
+    @abstractmethod
+    def set_leverage(
+        self,
+        symbol: str,
+        leverage: float,
+        *,
+        now: int,
+    ) -> PositionConfigView: ...
 
     @abstractmethod
     def estimate(

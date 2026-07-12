@@ -1,5 +1,6 @@
 import json
 import uuid
+from copy import deepcopy
 from decimal import Decimal
 from pathlib import Path
 
@@ -8,15 +9,45 @@ import pytest
 from liang.backtest.fees import FeeSchedule
 from liang.backtest.filters import SymbolRules
 from liang.backtest.analysis import (
+    STRATEGY_PRESETS,
+    build_analysis_report,
+    build_mock_price_bars,
     build_analysis_report_from_hft_records,
     generate_analysis_bundle,
+    list_analysis_reports,
     load_analysis_report,
+    write_analysis_report,
 )
 from liang.backtest.microstructure.hftbacktest.data import (
     convert_binance_jsonl_to_hft_npz,
     summarize_hft_npz,
 )
 from liang.backtest.microstructure.hftbacktest.runner import summarize_tiny_maker_output
+
+
+def test_report_index_rebuilds_when_report_file_changes(tmp_path: Path):
+    root = tmp_path / "reports"
+    root.mkdir()
+    bars = build_mock_price_bars(
+        symbol="BTCUSDT", interval="1h",
+        start_date="2025-01-01", end_date="2025-01-03",
+    )
+    strategy = deepcopy(next(item for item in STRATEGY_PRESETS if item["id"] == "trend-follow"))
+    report = build_analysis_report(
+        bars=bars, strategy=strategy, symbol="BTCUSDT", interval="1h",
+        initial_capital=10_000.0, data_files=[], source_mode="mock",
+    )
+    path = root / "report.json"
+    write_analysis_report(path, report)
+    assert list_analysis_reports(root)[0]["finalCapital"] == report["summary"]["finalCapital"]
+
+    changed = json.loads(path.read_text(encoding="utf-8"))
+    changed["summary"]["finalCapital"] = 12345.0
+    path.write_text(json.dumps(changed), encoding="utf-8")
+
+    rebuilt = list_analysis_reports(root)[0]
+    assert rebuilt["finalCapital"] == 12345.0
+    assert rebuilt["modifiedNs"] == path.stat().st_mtime_ns
 
 
 def test_symbol_rules_quantize_and_notional():

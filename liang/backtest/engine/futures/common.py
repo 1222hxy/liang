@@ -34,6 +34,7 @@ class FuturesEngineConfig:
     margin_mode: str = "cross"
     max_position_fraction: float = 1.0
     max_total_exposure: float = 1.0
+    max_drawdown_stop: float | None = None
     max_hold_bars: int | None = None
     fill_latency_bars: int = 0
     max_participation: float = 1.0
@@ -58,6 +59,7 @@ class FuturesEngineConfig:
     mark_price_bars: list[dict[str, Any]] = field(default_factory=list)
     mark_price_metadata: dict[str, Any] = field(default_factory=dict)
     liquidation_insurance_fee: float = 0.005
+    market_type: str = "futures"
 
 
 @dataclass

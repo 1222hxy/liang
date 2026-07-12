@@ -174,20 +174,15 @@ on-demand 精确补洞；重复运行幂等。
 **验收**：warehouse 源跑通单/多标的回测；与旧源同数据 parity；缺口自动补齐；
 全量 pytest 绿。
 
-## 阶段 F：Quick Test 对接（已暂停，待重新设计）
+## 阶段 F：Quick Test 对接 → 已迁出到 ctx/16
 
-> 原固定 7 天 / 1h / cache-or-mock 方案已否决，不得按下列旧设计实现。
-> 后续需按聚宽式交互重新设计，由用户指定回测时间范围和 bar 参数。
-
-**目标（旧设计，仅留历史）**：ctx/14 阶段 C 的 `cache-or-mock` 架在仓库上。
-
-1. Quick Test 预设固定 7 天 / 由 1min 仓库 resample 到 1h：仓库有数据→用真实、
-   resample；无数据→mock 并标注"仅代码冒烟"。
-2. 不触发网络下载（离线优先）；draft 报告记 `dataOrigin=warehouse|mock`。
-3. 在能力清单登记 `DAT-06 cache-or-mock 数据来源`（缺失→可用）。
-
-**验收**：有缓存走真实 resample、无缓存走 mock 且不联网；draft 字段正确；
-接 ctx/14 阶段 C/D 的行内快测。
+> 旧固定 7 天 / 1h / cache-or-mock 方案已否决。Quick Test 的权威规格现为
+> **`docs/ctx/16-quick-test-playground-and-progress.md`**（策略详情页 Playground：
+> 三参数 + 播放迭代、warehouse 优先 + 按需联网、报告全留、基本图表、策略进步查看器）。
+>
+> 本仓库对 Quick Test 的职责收敛为**数据供给**：QB 的覆盖检查与 on-demand 联网补齐
+> 由本仓库的阶段 B（重采样读取）+ 阶段 D（采集器）提供；Quick Test 的产品与前端
+> 设计全部见 ctx/16，本文不再重复。
 
 ## 阶段 G：前端数据中心接线（可后置）
 
@@ -209,7 +204,7 @@ on-demand 精确补洞；重复运行幂等。
 3. `feat(data): fetch klines via public REST`（C）
 4. `feat(data): add bar collector (backfill/increment/on-demand)`（D）
 5. `refactor(backtest): read bars from warehouse data source`（E，核心）
-6. `feat(backtest): back quick-test with warehouse cache-or-mock`（F）
+6. Quick Test 已迁出到 ctx/16；仓库职责为严格覆盖检查与 on-demand 补齐（F）
 7. `feat(frontend): bar warehouse coverage and sync`（G）
 
 ## 7. 质量门禁

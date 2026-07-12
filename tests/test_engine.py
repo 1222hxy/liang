@@ -124,6 +124,51 @@ def test_slippage_is_adverse_and_directional():
     assert sell.fill_price < 100.0  # sells receive less
 
 
+def test_asymmetric_slippage_rates_are_applied_by_side():
+    cost = CostModel(
+        0.0, 0.0, "percent", 0.0,
+        buy_slippage_rate=0.01,
+        sell_slippage_rate=0.02,
+    )
+    broker = Broker(ExchangeRules(0.0001, 0.00001, 0), cost)
+    buy = broker.build_fill(
+        side="BUY", reference_price=100.0, requested_quantity=1.0,
+        bar_volume=1000, is_maker=False,
+    )
+    sell = broker.build_fill(
+        side="SELL", reference_price=100.0, requested_quantity=1.0,
+        bar_volume=1000, is_maker=False,
+    )
+    assert buy.fill_price == 101.0
+    assert sell.fill_price == 98.0
+
+
+def test_legacy_spot_drawdown_stop_closes_and_prevents_reentry():
+    class AlwaysEnter(Strategy):
+        def prepare(self, bars):
+            pass
+
+        def decide(self, index, bar, in_position):
+            return Decision(
+                action="hold" if in_position else "enter",
+                target_fraction=0.5,
+                reason="always-enter",
+            )
+
+    result = run_backtest(
+        _bars([100.0, 100.0, 75.0, 75.0, 80.0, 85.0]),
+        AlwaysEnter({}),
+        EngineConfig(
+            initial_capital=10_000,
+            rules=ExchangeRules(0.01, 0.00001, 0),
+            cost=CostModel(0.0, 0.0, "percent", 0.0),
+            max_drawdown_stop=0.1,
+        ),
+    )
+    assert result.trades[0]["exitReason"] == "max-drawdown-stop"
+    assert len([order for order in result.orders if order["side"] == "BUY"]) == 1
+
+
 def test_volume_based_slippage_scales_with_participation():
     cost = CostModel(0.0, 0.0, "volume_based", 0.001, volume_impact=1.0)
     broker = Broker(ExchangeRules(0.0001, 0.00001, 0), cost)
@@ -208,6 +253,6 @@ def test_adx_bounds():
 def test_bollinger_ordering():
     values = [100 + math.sin(i / 5) * 5 for i in range(40)]
     mid, upper, lower = indicators.bollinger(values, 20, 2.0)
-    for m, u, l in zip(mid, upper, lower):
-        if m is not None:
-            assert l <= m <= u
+    for middle, upper_value, lower_value in zip(mid, upper, lower):
+        if middle is not None:
+            assert lower_value <= middle <= upper_value

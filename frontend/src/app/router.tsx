@@ -4,6 +4,7 @@ import { AppShell } from '@/components/layout/app-shell'
 
 const OverviewPage = lazy(() => import('@/features/overview/overview-page').then((module) => ({ default: module.OverviewPage })))
 const StrategiesPage = lazy(() => import('@/features/strategies').then((module) => ({ default: module.StrategiesPage })))
+const StrategyDetailPage = lazy(() => import('@/features/strategies/strategy-detail-page').then((module) => ({ default: module.StrategyDetailPage })))
 const ExperimentPage = lazy(() => import('@/features/experiments/experiment-page').then((module) => ({ default: module.ExperimentPage })))
 const ExperimentTaskPage = lazy(() => import('@/features/experiments/experiment-task-page').then((module) => ({ default: module.ExperimentTaskPage })))
 const DataPage = lazy(() => import('@/features/data').then((module) => ({ default: module.DataPage })))
@@ -26,6 +27,7 @@ export const router = createHashRouter([
       { index: true, element: <Navigate to="/overview" replace /> },
       { path: 'overview', element: route(<OverviewPage />) },
       { path: 'strategies', element: route(<StrategiesPage />) },
+      { path: 'strategies/:strategyId', element: route(<StrategyDetailPage />) },
       { path: 'experiments/new', element: route(<ExperimentPage />) },
       { path: 'experiments/:taskId', element: route(<ExperimentTaskPage />) },
       { path: 'data', element: route(<DataPage />) },

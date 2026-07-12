@@ -1,5 +1,10 @@
 # 回测功能后端整改记录 / 交接文档
 
+> **历史交付记录**：本文基线为 2026-07-07，不能作为当前缺口清单。当前回测、
+> 后台任务、checkpoint 和报告边界见
+> [`system-design/02-backtest.md`](./system-design/02-backtest.md) 与
+> [`backend-capability-inventory.md`](./backend-capability-inventory.md)。
+
 最后更新：2026-07-07
 
 本文档记录"回测研究台"整改工作的**已完成成果**，以及**当前正在推进、尚未实现**的后端加固任务的完整背景，供后续接手继续。

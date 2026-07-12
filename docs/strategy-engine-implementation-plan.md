@@ -1,5 +1,9 @@
 # 策略引擎实现流程规划
 
+> **历史实施计划**：本文用于早期 `ctx.*` runtime 的阶段 0–2。当前标准 runtime
+> 边界、已实现能力和剩余路线分别见 [`runtime-boundaries.md`](./runtime-boundaries.md)、
+> [`ctx/README.md`](./ctx/README.md) 和 [`ctx/09-roadmap.md`](./ctx/09-roadmap.md)。
+
 来源文档：`docs/deep-research-report-策略.md`
 
 本文档把 deep research 报告中的架构建议落成可执行的工程路线。目标不是立刻实现代码，而是让后续 Agent 和开发者按同一条路径推进，避免每次重新理解全项目。

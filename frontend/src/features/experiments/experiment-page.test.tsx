@@ -30,6 +30,7 @@ function values(overrides: Partial<ExperimentValues> = {}): ExperimentValues {
     l1DatasetPath: '',
     leverage: 2,
     makerFee: 0.001,
+    marketType: 'spot',
     maxDrawdown: 0.2,
     monteCarloIterations: 40,
     monteCarloSeed: 17,
@@ -62,6 +63,8 @@ describe('experiment request builder', () => {
 
     expect(snapshot.dataset).toMatchObject({ dataSource: 'mock', symbol: 'BTCUSDT', symbols: ['BTCUSDT', 'ETHUSDT'], timeframe: '1h' })
     expect(snapshot.execution).toMatchObject({ matchingMode: 'bar', fillPriceModel: 'next_open', executionDelayBars: 1 })
+    expect(snapshot.capital).toMatchObject({ maxTotalExposurePercent: 1 })
+    expect(snapshot.cost).toMatchObject({ slippageModel: 'percent', buySlippageRate: 0.0005, sellSlippageRate: 0.0005 })
     expect(snapshot.validation).toEqual({
       embargoBars: 0,
       folds: 3,

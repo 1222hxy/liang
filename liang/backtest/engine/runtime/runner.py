@@ -104,6 +104,7 @@ def run_runtime_backtest(bars: list[dict[str, Any]] | dict[str, list[dict[str, A
     broker = Broker(config.rules, config.cost)
     account = FuturesAccount(
         initial_capital=config.initial_capital,
+        market_type=config.market_type,
         leverage=config.leverage,
         margin_mode=config.margin_mode,
         max_position_fraction=config.max_position_fraction,
@@ -126,18 +127,24 @@ def run_runtime_backtest(bars: list[dict[str, Any]] | dict[str, list[dict[str, A
         max_order_notional=config.risk_max_order_notional,
         max_symbol_notional=config.risk_max_symbol_notional,
         max_total_notional=config.risk_max_total_notional,
+        allow_short=config.market_type == "futures",
     )
     gateway = BacktestOrderGateway(symbol, account, config.leverage, broker=broker,
                                    matcher=matcher, latency=latency, risk=risk)
     if checkpoint_state is not None:
         gateway.restore_state(checkpoint_state["orders"])
-    data = DataProvider(bars, symbol, "usdm_futures")
-    account_prov = AccountProvider(account, config.cost)
+    instrument_type = "spot" if config.market_type == "spot" else "usdm_futures"
+    data = DataProvider(bars, symbol, instrument_type)
+    account_prov = AccountProvider(
+        account,
+        config.cost,
+        account_type="SPOT" if config.market_type == "spot" else "USDM_FUTURES",
+    )
     pos_prov = PositionProvider(account, symbol)
     orders_facade = OrdersFacade(gateway)
     ctx = RuntimeContext(
         data=data, account=account_prov, positions=pos_prov, orders=orders_facade,
-        symbol=symbol, instrument_type="usdm_futures", params=getattr(strategy, "params", {}) or {},
+        symbol=symbol, instrument_type=instrument_type, params=getattr(strategy, "params", {}) or {},
         state=StrategyState(
             checkpoint_state["strategyState"]
             if checkpoint_state is not None
@@ -162,6 +169,9 @@ def run_runtime_backtest(bars: list[dict[str, Any]] | dict[str, list[dict[str, A
         float(checkpoint_state["runner"]["peakEquity"])
         if checkpoint_state is not None
         else config.initial_capital
+    )
+    risk_stopped = bool(
+        checkpoint_state and checkpoint_state["runner"].get("riskStopped", False)
     )
     total = len(bars)
     progress_step = max(1, total // 100)          # ~100 progress ticks, not one per bar
@@ -205,21 +215,35 @@ def run_runtime_backtest(bars: list[dict[str, Any]] | dict[str, list[dict[str, A
         before_open, at_open = funding.crossed(previous_time, time)
 
         settle_funding_points(account, before_open, mark_price=mark_bar["open"])
-        liquidation = liquidate_if_needed(
-            account, mark_bar, time=time, index=index, cost=config.cost,
-            insurance_fee_rate=config.liquidation_insurance_fee,
+        liquidation = (
+            liquidate_if_needed(
+                account, mark_bar, time=time, index=index, cost=config.cost,
+                insurance_fee_rate=config.liquidation_insurance_fee,
+            )
+            if config.market_type == "futures" else None
         )
         if liquidation is not None:
             gateway.expire_all(now=time, reason="liquidation")
             gateway.markers.append(_liquidation_marker(liquidation, account.liquidation_count))
 
+        if risk_stopped:
+            gateway.expire_all(now=time, reason="max-drawdown-stop")
+            if account.position is not None:
+                gateway.force_close(
+                    bar, broker, float(bar["open"]), "max-drawdown-stop",
+                    volume, index,
+                )
+
         # 1) Match orders queued on the PREVIOUS close, at THIS bar's open/range.
         if liquidation is None:
             gateway.match(bar, broker, index, mark_bar=mark_bar)
         settle_funding_points(account, at_open, mark_price=mark_bar["open"])
-        liquidation = liquidate_if_needed(
-            account, mark_bar, time=time, index=index, cost=config.cost,
-            insurance_fee_rate=config.liquidation_insurance_fee,
+        liquidation = (
+            liquidate_if_needed(
+                account, mark_bar, time=time, index=index, cost=config.cost,
+                insurance_fee_rate=config.liquidation_insurance_fee,
+            )
+            if config.market_type == "futures" else None
         )
         if liquidation is not None:
             gateway.expire_all(now=time, reason="liquidation")
@@ -245,7 +269,7 @@ def run_runtime_backtest(bars: list[dict[str, Any]] | dict[str, list[dict[str, A
                 gateway.force_close(bar, broker, close, "end-of-range", volume, index)
             dispatcher.dispatch_once()
             gateway.expire_all(now=time)
-        else:
+        elif not risk_stopped:
             if not initialized:
                 _initialize_strategy(strategy, ctx)
                 initialized = True
@@ -257,15 +281,24 @@ def run_runtime_backtest(bars: list[dict[str, Any]] | dict[str, list[dict[str, A
         equity = account.equity(mark_bar["close"])
         peak_equity = max(peak_equity, equity)
         equity_series.append({"time": time, "value": round(equity, 6)})
+        drawdown = 0.0 if peak_equity == 0 else equity / peak_equity - 1
         drawdown_series.append({
             "time": time,
-            "value": round(0.0 if peak_equity == 0 else equity / peak_equity - 1, 6),
+            "value": round(drawdown, 6),
             "amount": round(equity - peak_equity, 6),
         })
         exposure_series.append({"time": time, "value": round(account.exposure(mark_bar["close"]), 6)})
         leverage_used = account.leverage_used(mark_bar["close"])
         leverage_series.append({"time": time, "value": round(leverage_used, 6)})
         account.max_leverage_used = max(account.max_leverage_used, leverage_used)
+        if _drawdown_stop_reached(drawdown, config.max_drawdown_stop) and not risk_stopped:
+            risk_stopped = True
+            gateway.expire_all(now=time, reason="max-drawdown-stop")
+            ctx.runtime_events.append({
+                "type": "risk-stop", "reason": "max-drawdown-stop",
+                "time": time, "drawdown": round(abs(drawdown), 6),
+                "limit": config.max_drawdown_stop,
+            })
 
         if on_progress is not None and (index % progress_step == 0 or index == total - 1):
             on_progress(index + 1, total)
@@ -288,6 +321,7 @@ def run_runtime_backtest(bars: list[dict[str, Any]] | dict[str, list[dict[str, A
                 leverage_series=leverage_series,
                 runner_state={
                     "peakEquity": peak_equity,
+                    "riskStopped": risk_stopped,
                     "lastMark": float(mark_bar["close"]),
                     "markSchedule": marks.snapshot(),
                 },
@@ -374,6 +408,15 @@ def _validate_checkpoint_at(
     if resumed_cursor is not None and checkpoint_at <= resumed_cursor:
         raise ValueError("checkpoint_at must be after the resumed checkpoint cursor")
     return checkpoint_at
+
+
+def _drawdown_stop_reached(drawdown: float, limit: float | None) -> bool:
+    if limit is None:
+        return False
+    threshold = float(limit)
+    if not 0 < threshold <= 1:
+        raise ValueError("max_drawdown_stop must be in (0, 1]")
+    return drawdown <= -threshold
 
 
 def _initialize_strategy(strategy: Any, ctx: RuntimeContext) -> None:
@@ -507,7 +550,8 @@ def _run_multi_runtime_backtest(
     primary = str(symbol).upper() if symbol else (symbols[0] if symbols else "")
     if primary not in normalized:
         raise ValueError(f"primary symbol {primary!r} has no bars")
-    data = DataProvider(normalized, primary, "usdm_futures")
+    instrument_type = "spot" if config.market_type == "spot" else "usdm_futures"
+    data = DataProvider(normalized, primary, instrument_type)
     alignment = data.alignment
     if alignment is None or len(alignment.timeline) < 2:
         raise ValueError("Need at least 2 aligned clock points to run the engine.")
@@ -541,7 +585,8 @@ def _run_multi_runtime_backtest(
         for item in symbols
     }
     account = FuturesAccount(
-        initial_capital=config.initial_capital, leverage=config.leverage,
+        initial_capital=config.initial_capital, market_type=config.market_type,
+        leverage=config.leverage,
         margin_mode=config.margin_mode,
         max_position_fraction=config.max_position_fraction,
         max_total_exposure=config.max_total_exposure,
@@ -568,16 +613,21 @@ def _run_multi_runtime_backtest(
             max_order_notional=config.risk_max_order_notional,
             max_symbol_notional=config.risk_max_symbol_notional,
             max_total_notional=config.risk_max_total_notional,
+            allow_short=config.market_type == "futures",
         ),
     )
     if checkpoint_state is not None:
         gateway.restore_state(checkpoint_state["orders"])
-    account_prov = AccountProvider(account, config.cost)
+    account_prov = AccountProvider(
+        account,
+        config.cost,
+        account_type="SPOT" if config.market_type == "spot" else "USDM_FUTURES",
+    )
     pos_prov = PositionProvider(account, [primary, *symbols])
     orders_facade = OrdersFacade(gateway)
     ctx = RuntimeContext(
         data=data, account=account_prov, positions=pos_prov, orders=orders_facade,
-        symbol=primary, instrument_type="usdm_futures",
+        symbol=primary, instrument_type=instrument_type,
         params=getattr(strategy, "params", {}) or {},
         state=StrategyState(
             checkpoint_state["strategyState"]
@@ -643,6 +693,7 @@ def _run_multi_runtime_backtest(
         if checkpoint_state is not None
         else config.initial_capital
     )
+    risk_stopped = bool(runner_checkpoint.get("riskStopped", False))
     initialized = False
     total = len(alignment.timeline)
     progress_step = max(1, total // 100)
@@ -693,16 +744,32 @@ def _run_multi_runtime_backtest(
             settle_funding_points(
                 account, crossed[item][0], mark_price=mark_bar["open"], symbol=item
             )
-        liquidated = _liquidate_multi_if_needed(
-            account, last_marks, gateway, time, clock_index, config,
-            mark_bars={item: value[1] for item, value in fresh.items()},
-            source_indices={
-                item: alignment.visible_indices[item][clock_index]
-                for item in account.positions
-            },
+        liquidated = (
+            _liquidate_multi_if_needed(
+                account, last_marks, gateway, time, clock_index, config,
+                mark_bars={item: value[1] for item, value in fresh.items()},
+                source_indices={
+                    item: alignment.visible_indices[item][clock_index]
+                    for item in account.positions
+                },
+            )
+            if config.market_type == "futures" else False
         )
 
-        if not liquidated:
+        if risk_stopped:
+            gateway.expire_all(now=int(time), reason="max-drawdown-stop")
+            for item in symbols:
+                if item not in fresh or account.get_position(item) is None:
+                    continue
+                bar = fresh[item][0]
+                source_index = alignment.visible_indices[item][clock_index]
+                gateway.force_close(
+                    bar, brokers[item], float(bar["open"]), "max-drawdown-stop",
+                    float(bar.get("volume", 0.0)), clock_index, symbol=item,
+                    now=int(time), position_index=source_index,
+                )
+
+        if not liquidated and not risk_stopped:
             for item in symbols:
                 if item not in fresh:
                     continue
@@ -720,14 +787,15 @@ def _run_multi_runtime_backtest(
                 account, crossed[item][1], mark_price=mark_bar["open"], symbol=item
             )
             previous_symbol_time[item] = int(time)
-        _liquidate_multi_if_needed(
-            account, last_marks, gateway, time, clock_index, config,
-            mark_bars={item: value[1] for item, value in fresh.items()},
-            source_indices={
-                item: alignment.visible_indices[item][clock_index]
-                for item in account.positions
-            },
-        )
+        if config.market_type == "futures":
+            _liquidate_multi_if_needed(
+                account, last_marks, gateway, time, clock_index, config,
+                mark_bars={item: value[1] for item, value in fresh.items()},
+                source_indices={
+                    item: alignment.visible_indices[item][clock_index]
+                    for item in account.positions
+                },
+            )
 
         for item, (_, mark_bar) in fresh.items():
             last_marks[item] = float(mark_bar["close"])
@@ -768,7 +836,7 @@ def _run_multi_runtime_backtest(
                 )
             dispatcher.dispatch_once()
             gateway.expire_all(now=int(time))
-        else:
+        elif not risk_stopped:
             if not initialized:
                 _initialize_strategy(strategy, ctx)
                 initialized = True
@@ -780,9 +848,10 @@ def _run_multi_runtime_backtest(
         equity = account.equity(last_marks)
         peak_equity = max(peak_equity, equity)
         equity_series.append({"time": int(time), "value": round(equity, 6)})
+        drawdown = 0.0 if peak_equity == 0 else equity / peak_equity - 1
         drawdown_series.append({
             "time": int(time),
-            "value": round(0.0 if peak_equity == 0 else equity / peak_equity - 1, 6),
+            "value": round(drawdown, 6),
             "amount": round(equity - peak_equity, 6),
         })
         exposure_series.append({
@@ -794,6 +863,14 @@ def _run_multi_runtime_backtest(
         account.max_leverage_used = max(
             account.max_leverage_used, account.leverage_used(last_marks)
         )
+        if _drawdown_stop_reached(drawdown, config.max_drawdown_stop) and not risk_stopped:
+            risk_stopped = True
+            gateway.expire_all(now=int(time), reason="max-drawdown-stop")
+            ctx.runtime_events.append({
+                "type": "risk-stop", "reason": "max-drawdown-stop",
+                "time": int(time), "drawdown": round(abs(drawdown), 6),
+                "limit": config.max_drawdown_stop,
+            })
         if on_progress is not None and (
             clock_index % progress_step == 0 or clock_index == total - 1
         ):
@@ -817,6 +894,7 @@ def _run_multi_runtime_backtest(
                 leverage_series=leverage_series,
                 runner_state={
                     "peakEquity": peak_equity,
+                    "riskStopped": risk_stopped,
                     "lastMarks": dict(sorted(last_marks.items())),
                     "lastBars": {
                         item: dict(last_bars[item]) for item in sorted(last_bars)

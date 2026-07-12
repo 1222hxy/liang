@@ -1,5 +1,11 @@
 # 当前 `ctx` 契约实施说明（A–K）
 
+> 历史交付快照：本文主要记录 2026-07-10 的 A–K 基线。其后的动态 universe、
+> checkpoint/misfire、研究函数和工作台能力见
+> [12-delivery-plan-research-workbench-completion.md](./12-delivery-plan-research-workbench-completion.md)
+> 与 [`runtime-boundaries.md`](../runtime-boundaries.md)。正文中的“尚未”应按该后续记录
+> 和当前代码重新核对。
+
 本文记录截至 2026-07-10 已由代码和测试锁定、但过去在文档中描述不完整或
 已经过时的契约。它是实施索引，不替代各主题文档：
 
@@ -60,7 +66,8 @@ bar backtest、L1 replay 和 demo/live gateway 共用 `OrderIntent`、订单状�
 ### 尚未完成
 
 `ctx.clock/log/risk/environment/portfolio/accounts` 仍是后续原生对象；`ctx.state`
-与 `ctx.scheduler` 已进入当前契约，但 checkpoint、misfire 持久化、Spot `ctx`、
+与 `ctx.scheduler` 已进入当前契约，Bar runtime checkpoint/resume 和显式 misfire policy
+已由后续阶段交付，但任务/live 持久化、Spot `ctx`、
 L1/demo/live 多 symbol、原生多账户/portfolio 和统一事件内核仍未完成。
 
 ## B. demo/live 订单 polling reconcile
@@ -70,10 +77,15 @@ L1/demo/live 多 symbol、原生多账户/portfolio 和统一事件内核仍未�
 订单启用的 `LiveRuntimeSession.sync()` 会在每次同步时并行拉取：
 
 ```text
+position mode
 open orders
 order history（当前 limit=100）
 trades（当前 limit=100）
 ```
+
+当前下单模型是 signed net position，只支持 one-way 模式。adapter 缺少
+`position_mode()`，或交易所返回 hedge / 未知模式时，会话在应用账户快照和
+订单 reconcile 前 fail closed；不会把 LONG/SHORT 两行错误净额化后继续下单。
 
 `LiveOrderGateway.reconcile()` 仅对当前进程内已经存在本地 `OrderView` 的订单
 执行以下处理：

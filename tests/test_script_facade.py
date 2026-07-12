@@ -20,6 +20,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from liang.backtest.analysis import declared_script_config
 from liang.backtest.engine.broker import Broker, CostModel, ExchangeRules, Fill
 from liang.backtest.engine.futures import FuturesEngineConfig
 from liang.backtest.engine.futures.position import FuturesAccount
@@ -61,6 +62,46 @@ def _fill(side, price, qty, *, fee=0.0, slippage=0.0):
 def _open_long(acc, qty, price, *, fee=0.0, lev=1.0):
     acc.open(_fill("BUY", price, qty, fee=fee), side_sign=1, time=0, index=0, reason="t",
              leverage=lev, mark_price=price, stop=None, take=None, trail=None)
+
+
+def test_strategy_declares_account_and_position_management_config():
+    strategy = load_script_strategy(
+        source=(
+            "set_strategy_config(market='futures', leverage=5, margin_mode='cross', "
+            "max_position_fraction=0.75, max_total_exposure=3)\n"
+            "set_universe(['BTCUSDT', 'ETHUSDT'])\n"
+            "def initialize(context):\n    pass\n"
+            "def handle_data(context, data):\n    pass\n"
+        ),
+        filename="managed.py",
+        params={"leverage": 2},
+    )
+
+    assert strategy.runtime.strategy_config == {
+        "market": "futures",
+        "leverage": 5.0,
+        "marginMode": "cross",
+        "capitalFraction": 0.75,
+        "maxTotalExposure": 3.0,
+    }
+
+
+def test_static_strategy_config_merges_multiple_calls_like_runtime():
+    source = (
+        "set_strategy_config(market='spot')\n"
+        "set_strategy_config(max_position_fraction=0.5)\n"
+    )
+    runtime = FacadeRuntime()
+    runtime.set_strategy_config(market="spot")
+    runtime.set_strategy_config(max_position_fraction=0.5)
+
+    assert declared_script_config(source) == runtime.strategy_config == {
+        "market": "spot",
+        "leverage": 1.0,
+        "marginMode": "cross",
+        "capitalFraction": 0.5,
+        "maxTotalExposure": 1.0,
+    }
 
 
 # --- add_to_position: blended entry, no realized PnL ------------------------

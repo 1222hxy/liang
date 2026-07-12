@@ -37,6 +37,7 @@ from .types import (
     OrderTicket,
     OrderView,
     PositionView,
+    PositionConfigView,
 )
 from . import strategies_runtime  # noqa: F401  (registers runtime strategies on import)
 
@@ -64,4 +65,5 @@ __all__ = [
     "AccountType",
     "AccountView",
     "PositionView",
+    "PositionConfigView",
 ]

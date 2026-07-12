@@ -16,7 +16,7 @@ order lifecycle transitions for the script-style ``order_target_*`` façade.
 from __future__ import annotations
 
 from collections.abc import Collection, Mapping
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from typing import Any
 
 from ..broker import Broker, Side
@@ -42,6 +42,7 @@ from .types import (
     OrderStatus,
     OrderTicket,
     OrderView,
+    PositionConfigView,
     normalize_order_intent,
     order_ticket_accepted,
     snapshot_order_view,
@@ -77,6 +78,8 @@ class BacktestOrderGateway(OrderGatewayLike):
         self._symbol = str(symbol).upper()
         self._account = account
         self._leverage = leverage if leverage > 0 else 1.0
+        self._leverage_by_symbol: dict[str, float] = {}
+        self._config_updated_at: dict[str, int] = {}
         self._broker = broker                          # stored so estimate() can dry-run
         self._allowed_symbols = frozenset(
             str(item).upper() for item in broker
@@ -108,13 +111,76 @@ class BacktestOrderGateway(OrderGatewayLike):
         execution = self._executions.get(normalized)
         if execution is None:
             execution = BacktestExecutionEngine(
-                normalized, self._account, self._leverage, self._fids
+                normalized, self._account, self.leverage_for(normalized), self._fids
             )
             execution.order_records = self.order_records
             execution.fill_records = self.fill_records
             execution.markers = self.markers
             self._executions[normalized] = execution
         return execution
+
+    def leverage_for(self, symbol: str) -> float:
+        normalized = str(symbol).upper()
+        return self._leverage_by_symbol.get(
+            normalized,
+            self._account.leverage_for(
+                normalized if self._account.multi_symbol_mode else None
+            ),
+        )
+
+    def position_config(self, symbol: str) -> PositionConfigView:
+        normalized = str(symbol).upper()
+        return PositionConfigView(
+            symbol=normalized,
+            leverage=self.leverage_for(normalized),
+            margin_mode=self._account.margin_mode,
+            updated_at=self._config_updated_at.get(normalized, 0),
+        )
+
+    def set_leverage(
+        self,
+        symbol: str,
+        leverage: float,
+        *,
+        now: int,
+    ) -> PositionConfigView:
+        normalized = str(symbol).upper()
+        value = float(leverage)
+        if not value.is_integer() or not 1 <= value <= 125:
+            raise ValueError("leverage must be a whole number between 1 and 125")
+        if normalized not in self._allowed_symbols:
+            raise ValueError(f"symbol is outside the runtime universe: {normalized}")
+        mark = self._mark_prices.get(normalized)
+        position = self._account.get_position(
+            normalized if self._account.multi_symbol_mode else None
+        )
+        if position is not None:
+            margin_price = float(mark or position.entry_price)
+            proposed_margin = position.notional(margin_price) / value
+            position_margin = sum(
+                item.initial_margin for item in self._account.positions.values()
+            ) - position.initial_margin + proposed_margin
+            try:
+                equity = self._account.equity(self._mark_prices)
+            except (KeyError, TypeError, ValueError):
+                equity = self._account.wallet_balance + position.unrealized_pnl(
+                    margin_price
+                )
+            if position_margin + self.reserved_margin() > equity + 1e-12:
+                raise ValueError(
+                    "leverage change would exceed available account margin"
+                )
+        self._account.set_leverage(
+            value,
+            symbol=(normalized if self._account.multi_symbol_mode else None),
+            mark_price=mark,
+        )
+        self._leverage_by_symbol[normalized] = value
+        self._config_updated_at[normalized] = int(now)
+        execution = self._executions.get(normalized)
+        if execution is not None:
+            execution.set_leverage(value)
+        return self.position_config(normalized)
 
     # --- strategy-facing API --------------------------------------------
     def next_client_order_id(self) -> str:
@@ -135,6 +201,8 @@ class BacktestOrderGateway(OrderGatewayLike):
         backtest).
         """
         intent = normalize_order_intent(intent, symbol_fallback=self._symbol)
+        if intent.leverage is None:
+            intent = replace(intent, leverage=self.leverage_for(intent.symbol))
         eid = self._eids.next()
         cid = intent.client_order_id or self.next_client_order_id()
         qty = self._intended_quantity(intent)
@@ -209,6 +277,8 @@ class BacktestOrderGateway(OrderGatewayLike):
             and intent.margin_mode.lower() != self._account.margin_mode
         ):
             return RiskDecision(False, "margin-mode-mismatch")
+        if abs(float(intent.leverage) - self.leverage_for(routed_symbol)) > 1e-12:
+            return RiskDecision(False, "leverage-mismatch")
         try:
             pending_deltas = self._pending_position_deltas(
                 exclude_engine_id=current.view.engine_order_id
@@ -238,13 +308,13 @@ class BacktestOrderGateway(OrderGatewayLike):
         self,
         *,
         exclude_engine_id: str | None,
-    ) -> dict[str, float]:
-        """Signed remaining quantities for accepted non-reduce orders.
+    ) -> dict[str, list[float]]:
+        """Independent signed deltas for accepted non-reduce orders.
 
-        Projecting signed quantities lets opposite-side pending orders offset
-        the current position before any excess becomes new exposure.
+        Keeping each order separate lets risk evaluate every reachable endpoint;
+        opposite-side orders must not disappear through netting before they fill.
         """
-        deltas: dict[str, float] = {}
+        deltas: dict[str, list[float]] = {}
         for live in self._active_orders.values():
             if live.view.engine_order_id == exclude_engine_id:
                 continue
@@ -253,7 +323,7 @@ class BacktestOrderGateway(OrderGatewayLike):
             remaining = max(live.view.orig_qty - live.view.executed_qty, 0.0)
             signed = remaining if live.view.side == "BUY" else -remaining
             symbol = str(live.view.symbol).upper()
-            deltas[symbol] = deltas.get(symbol, 0.0) + signed
+            deltas.setdefault(symbol, []).append(signed)
         return deltas
 
     def set_mark_prices(self, marks: Mapping[str, float]) -> None:
@@ -280,6 +350,8 @@ class BacktestOrderGateway(OrderGatewayLike):
             "version": 1,
             "barIndex": self._bar_index,
             "markPrices": dict(sorted(self._mark_prices.items())),
+            "leverageBySymbol": dict(sorted(self._leverage_by_symbol.items())),
+            "configUpdatedAt": dict(sorted(self._config_updated_at.items())),
             "activeSymbols": (
                 None
                 if self._active_symbols is None
@@ -360,6 +432,14 @@ class BacktestOrderGateway(OrderGatewayLike):
         self._mark_prices = {
             str(symbol).upper(): float(price)
             for symbol, price in dict(state.get("markPrices") or {}).items()
+        }
+        self._leverage_by_symbol = {
+            str(symbol).upper(): float(value)
+            for symbol, value in dict(state.get("leverageBySymbol") or {}).items()
+        }
+        self._config_updated_at = {
+            str(symbol).upper(): int(value)
+            for symbol, value in dict(state.get("configUpdatedAt") or {}).items()
         }
         active = state.get("activeSymbols")
         self._active_symbols = (
@@ -489,7 +569,8 @@ class BacktestOrderGateway(OrderGatewayLike):
                 continue  # closing/reducing order reserves no new margin
             if live.view.price:  # only resting limit orders have a known price
                 remaining = live.view.orig_qty - live.view.executed_qty
-                total += (live.view.price * remaining) / self._leverage
+                leverage = live.intent.leverage or self.leverage_for(live.view.symbol)
+                total += (live.view.price * remaining) / leverage
         return total
 
     # --- runner-facing matching -----------------------------------------

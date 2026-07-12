@@ -4,6 +4,10 @@
 >
 > 基线日期：2026-07-10
 >
+> 这是历史交付快照。之后完成的动态 universe、checkpoint/misfire 和研究工作台阶段
+> 见 [12-delivery-plan-research-workbench-completion.md](./12-delivery-plan-research-workbench-completion.md)；
+> 本文末尾保留的缺口不代表 2026-07-12 的当前状态。
+>
 > 本文记录当前优先实施顺序。它把既有长期 `ctx` 路线图拆成可独立验收的
 > A–F 阶段；长期架构方向仍以 [09-roadmap.md](./09-roadmap.md) 为准。
 

@@ -400,6 +400,16 @@ class PositionView:
     updated_at: int = 0
 
 
+@dataclass(frozen=True)
+class PositionConfigView:
+    """Per-symbol execution settings effective for subsequent position changes."""
+
+    symbol: str
+    leverage: float
+    margin_mode: str = "cross"
+    updated_at: int = 0
+
+
 class OrderIdGenerator:
     """Deterministic, reproducible order-id source for a single run.
 

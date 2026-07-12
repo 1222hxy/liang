@@ -1,5 +1,8 @@
 # 币安 Demo 合约交易页 — 前端设计逆向
 
+> **历史研究材料（2026-07-08）**：本文记录 Binance 页面逆向，不描述当前 Liang
+> React 前端。当前产品不提供人工交易终端，见 [03-frontend.md](./03-frontend.md)。
+
 > 页面：`https://demo.binance.com/zh-CN/futures/ETHUSDT` | 分析时间：2026-07-08
 > 目的：完整复刻前端 UI 设计 —— 布局、字体、颜色、间距、交互动效、组件库
 

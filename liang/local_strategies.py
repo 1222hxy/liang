@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .backtest.analysis import declared_script_universe
+from .backtest.analysis import declared_script_config, declared_script_universe
 
 
 APP_ROOT = Path(__file__).resolve().parent.parent
@@ -85,6 +85,7 @@ def inspect_local_strategy(path: Path) -> dict[str, Any]:
         "sourceSha256": "",
         "docstring": "",
         "declaredUniverse": [],
+        "strategyConfig": {},
         "syntaxOk": False,
         "syntaxError": None,
     }
@@ -100,6 +101,7 @@ def inspect_local_strategy(path: Path) -> dict[str, Any]:
         base.update({
             "docstring": _docstring_first_paragraph(tree),
             "declaredUniverse": declared_script_universe(source),
+            "strategyConfig": declared_script_config(source),
             "syntaxOk": True,
         })
     except SyntaxError as exc:
@@ -108,6 +110,8 @@ def inspect_local_strategy(path: Path) -> dict[str, Any]:
             "line": exc.lineno,
             "column": exc.offset,
         }
+    except (ValueError, TypeError) as exc:
+        base["syntaxError"] = {"message": str(exc), "line": None, "column": None}
     except (OSError, UnicodeError, LocalStrategyPathError) as exc:
         base["syntaxError"] = {"message": str(exc), "line": None, "column": None}
     return base

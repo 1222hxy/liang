@@ -46,6 +46,7 @@ class EngineConfig:
     max_total_exposure: float = 1.0
     allow_pyramiding: bool = False
     max_hold_bars: int | None = None
+    max_drawdown_stop: float | None = None
 
 
 @dataclass
@@ -84,9 +85,13 @@ def run_backtest(bars: list[dict[str, Any]], strategy: Strategy, config: EngineC
     orders: list[dict[str, Any]] = []
     indicator_accum: dict[str, list[dict[str, Any]]] = {}
     peak_equity = config.initial_capital
+    risk_stopped = False
+    if config.max_drawdown_stop is not None:
+        threshold = float(config.max_drawdown_stop)
+        if not 0 < threshold <= 1:
+            raise ValueError("max_drawdown_stop must be in (0, 1]")
 
     pending: Decision | None = None       # decision from previous bar, to execute at this open
-    pending_from_index = -1
     total = len(bars)
     progress_step = max(1, total // 100)
 
@@ -99,7 +104,14 @@ def run_backtest(bars: list[dict[str, Any]], strategy: Strategy, config: EngineC
         time = int(bar["time"])
 
         # 1) Execute the decision made on the PREVIOUS bar close, at THIS open.
-        if pending is not None:
+        if risk_stopped:
+            pending = None
+            if portfolio.lot is not None:
+                _sell_all(
+                    portfolio, broker, bar, index, open_price,
+                    "max-drawdown-stop", volume, orders, markers, open_price,
+                )
+        elif pending is not None:
             _execute(pending, portfolio, broker, bar, index, open_price, volume, orders, markers)
             pending = None
 
@@ -124,22 +136,28 @@ def run_backtest(bars: list[dict[str, Any]], strategy: Strategy, config: EngineC
         if is_last and portfolio.lot is not None:
             # Liquidate at the final close so equity reflects a flat book.
             _sell_all(portfolio, broker, bar, index, close, "end-of-range", volume, orders, markers, close)
-        elif not is_last and decision.action in ("enter", "exit"):
+        elif not is_last and not risk_stopped and decision.action in ("enter", "exit"):
             if decision.action == "enter" and portfolio.lot is not None and not config.allow_pyramiding:
                 pending = None
             else:
                 pending = decision
-                pending_from_index = index
 
         # 5) Mark-to-market on this close.
         equity = portfolio.equity(close)
         peak_equity = max(peak_equity, equity)
         equity_series.append({"time": time, "value": round(equity, 6)})
+        drawdown = 0.0 if peak_equity == 0 else equity / peak_equity - 1
         drawdown_series.append({
             "time": time,
-            "value": round(0.0 if peak_equity == 0 else equity / peak_equity - 1, 6),
+            "value": round(drawdown, 6),
             "amount": round(equity - peak_equity, 6),
         })
+        if (
+            config.max_drawdown_stop is not None
+            and drawdown <= -float(config.max_drawdown_stop)
+        ):
+            risk_stopped = True
+            pending = None
         exposure_series.append({"time": time, "value": round(portfolio.exposure(close), 6)})
 
         if on_progress is not None and (index % progress_step == 0 or index == total - 1):
@@ -158,8 +176,13 @@ def _execute(decision: Decision, portfolio: Portfolio, broker: Broker, bar: dict
             _record_order(orders, bar, "BUY", open_price, 0.0, None, rejected=True,
                           reason="no-capital")
             return
-        fill = broker.build_fill(side="BUY", reference_price=open_price,
-                                 requested_quantity=qty, bar_volume=volume, is_maker=False)
+        fill = broker.build_affordable_buy(
+            reference_price=open_price,
+            requested_quantity=qty,
+            bar_volume=volume,
+            quote_budget=portfolio.cash,
+            is_maker=False,
+        )
         _record_order(orders, bar, "BUY", open_price, fill.quantity, fill,
                       rejected=fill.rejected, reason=fill.reject_reason or decision.reason)
         if fill.rejected:

@@ -21,6 +21,7 @@ from ..types import (
     OrderStatus,
     OrderTicket,
     OrderView,
+    PositionConfigView,
     PositionView,
     normalize_order_intent,
     order_ticket_accepted,
@@ -323,6 +324,29 @@ class EventOrderGateway(OrderGatewayLike):
 
     def next_client_order_id(self) -> str:
         return self._cids.next()
+
+    def position_config(self, symbol: str) -> PositionConfigView:
+        target = str(symbol).upper()
+        return PositionConfigView(
+            symbol=target,
+            leverage=1.0,
+            margin_mode="isolated",
+            updated_at=self._now_ns // 1_000_000_000,
+        )
+
+    def set_leverage(
+        self,
+        symbol: str,
+        leverage: float,
+        *,
+        now: int,
+    ) -> PositionConfigView:
+        del now
+        if float(leverage) != 1.0:
+            raise NotImplementedError(
+                "observed-liquidity runtime does not model dynamic leverage"
+            )
+        return self.position_config(symbol)
 
     def place(self, intent: OrderIntent, *, now: int, reference_price: float | None = None) -> OrderTicket:
         intent = normalize_order_intent(

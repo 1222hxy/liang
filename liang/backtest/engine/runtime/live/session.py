@@ -23,8 +23,14 @@ from typing import Any, Callable
 
 from ..context import OrdersFacade, RuntimeContext
 from ..dispatcher import RuntimeEventDispatcher
+from ..risk import LiveRiskEngine
 from .orders import LiveOrderGateway
-from .providers import LiveAccountProvider, LiveDataProvider, LivePositionProvider
+from .providers import (
+    LiveAccountProvider,
+    LiveDataProvider,
+    LivePositionProvider,
+    position_view_from_dict,
+)
 
 
 class LiveRuntimeSession:
@@ -35,7 +41,12 @@ class LiveRuntimeSession:
                  live_confirmation: str | None = None,
                  fee_maker: float = 0.0002, fee_taker: float = 0.0004,
                  klines_limit: int = 500, drop_unclosed: bool = True,
-                 params: dict[str, Any] | None = None) -> None:
+                 params: dict[str, Any] | None = None,
+                 risk: LiveRiskEngine | None = None,
+                 risk_max_open_orders: int | None = 100,
+                 risk_max_order_notional: float | None = None,
+                 max_position_fraction: float = 1.0,
+                 max_total_exposure: float = 1.0) -> None:
         self.symbol = str(symbol).upper()
         self.environment = environment
         self._interval = interval
@@ -54,6 +65,7 @@ class LiveRuntimeSession:
                 "place_order",
                 "cancel_order",
                 "cancel_all_orders",
+                "position_mode",
                 "open_orders",
                 "order_history",
                 "trades",
@@ -69,9 +81,22 @@ class LiveRuntimeSession:
         self._data = LiveDataProvider(self.symbol)
         self._account = LiveAccountProvider(fee_maker=fee_maker, fee_taker=fee_taker)
         self._positions = LivePositionProvider(self.symbol)
-        self._gateway = LiveOrderGateway(adapter, self.symbol, dry_run=not allow_orders,
-                                         live_confirmation=live_confirmation,
-                                         fee_maker=fee_maker, fee_taker=fee_taker)
+        risk_policy = risk if risk is not None else LiveRiskEngine(
+            max_open_orders=risk_max_open_orders,
+            max_order_notional=risk_max_order_notional,
+            max_position_fraction=max_position_fraction,
+            max_total_exposure=max_total_exposure,
+            require_snapshot=allow_orders,
+        )
+        self._gateway = LiveOrderGateway(
+            adapter,
+            self.symbol,
+            dry_run=not allow_orders,
+            live_confirmation=live_confirmation,
+            fee_maker=fee_maker,
+            fee_taker=fee_taker,
+            risk=risk_policy,
+        )
         self._orders_facade = OrdersFacade(self._gateway)
         self._ctx = RuntimeContext(
             data=self._data, account=self._account, positions=self._positions,
@@ -118,6 +143,7 @@ class LiveRuntimeSession:
         ]
         if self.allow_orders:
             tasks.extend([
+                asyncio.to_thread(self._adapter.position_mode),
                 asyncio.to_thread(self._adapter.open_orders, symbol=self.symbol),
                 asyncio.to_thread(
                     self._adapter.order_history,
@@ -137,6 +163,14 @@ class LiveRuntimeSession:
         positions = list(snapshot[3])
         venue_now_ms = _snapshot_time_ms(mark)
 
+        if self.allow_orders:
+            position_mode = dict(snapshot[4])
+            if position_mode.get("dualSidePosition") is not False:
+                raise RuntimeError(
+                    "order-enabled live sessions require one-way position mode; "
+                    "hedge or unknown position mode is unsupported"
+                )
+
         if self._drop_unclosed and klines:
             klines = [
                 bar
@@ -151,6 +185,11 @@ class LiveRuntimeSession:
         self._data.refresh(klines, mark.get("markPrice", 0.0), mark.get("lastFundingRate", 0.0))
         self._account.refresh(account)
         self._positions.refresh(positions)
+        self._gateway.update_risk_snapshot(
+            self._account.snapshot(),
+            self._positions.list(),
+            position_configs=[position_view_from_dict(item) for item in positions],
+        )
         snapshot_now = (
             int(klines[-1].get("time") or 0)
             if klines
@@ -158,9 +197,9 @@ class LiveRuntimeSession:
         )
         if self.allow_orders:
             self._gateway.reconcile(
-                open_orders=list(snapshot[4]),
-                order_history=list(snapshot[5]),
-                trades=list(snapshot[6]),
+                open_orders=list(snapshot[5]),
+                order_history=list(snapshot[6]),
+                trades=list(snapshot[7]),
                 now=snapshot_now,
             )
         if not klines:
@@ -215,7 +254,11 @@ class LiveRuntimeSession:
     async def step(self, strategy: Any) -> int | None:
         """``sync()`` then run the strategy once on the current bar. Returns the bar time."""
         self._assert_strategy_allowed(strategy)
-        bar_time = await self.sync()
+        try:
+            bar_time = await self.sync()
+        except BaseException as exc:
+            await self._cleanup_orders("session-sync-failure-order-cleanup", exc)
+            raise
         if bar_time is None:
             return None
         if not self._should_dispatch_bar(bar_time):
@@ -238,28 +281,42 @@ class LiveRuntimeSession:
         """
         self._assert_strategy_allowed(strategy)
         steps = 0
-        while True:
-            if should_stop is not None and should_stop():
-                break
-            if max_steps is not None and steps >= max_steps:
-                break
-            bar_time = await self.sync()
-            if bar_time is not None and self._should_dispatch_bar(bar_time):
-                try:
+        failed = False
+        try:
+            while True:
+                if should_stop is not None and should_stop():
+                    break
+                if max_steps is not None and steps >= max_steps:
+                    break
+                bar_time = await self.sync()
+                if bar_time is not None and self._should_dispatch_bar(bar_time):
                     await asyncio.to_thread(self._dispatch, strategy)
-                except BaseException as exc:
-                    await self._cleanup_after_strategy_failure(exc)
-                    raise
-                self._last_bar_time = bar_time
-                steps += 1
-            if should_stop is not None and should_stop():
-                break
-            if max_steps is not None and steps >= max_steps:
-                break
-            await asyncio.sleep(poll_seconds)
+                    self._last_bar_time = bar_time
+                    steps += 1
+                if should_stop is not None and should_stop():
+                    break
+                if max_steps is not None and steps >= max_steps:
+                    break
+                await asyncio.sleep(poll_seconds)
+        except BaseException as exc:
+            failed = True
+            await self._cleanup_orders("session-failure-order-cleanup", exc)
+            raise
+        finally:
+            if not failed:
+                await self._cleanup_orders("session-stop-order-cleanup")
         return steps
 
     async def _cleanup_after_strategy_failure(self, exc: BaseException) -> None:
+        await self._cleanup_orders("strategy-failure-order-cleanup", exc)
+
+    async def _cleanup_orders(
+        self,
+        event: str,
+        exc: BaseException | None = None,
+    ) -> None:
+        if not self.allow_orders or self._gateway.open_order_count(self.symbol) == 0:
+            return
         now = self._data.now or int(time.time())
         canceled = 0
         cleanup_error = ""
@@ -274,8 +331,8 @@ class LiveRuntimeSession:
         remaining = self._gateway.open_order_count(self.symbol)
         self.safety_events.append({
             "time": now,
-            "event": "strategy-failure-order-cleanup",
-            "error": f"{type(exc).__name__}: {exc}",
+            "event": event,
+            "error": "" if exc is None else f"{type(exc).__name__}: {exc}",
             "canceled": canceled,
             "remainingActive": remaining,
             "cleanupError": cleanup_error,

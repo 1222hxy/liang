@@ -282,6 +282,8 @@ class AccountProvider(AccountRead):
 
     @property
     def initial_margin(self) -> float:
+        if self._account.is_spot:
+            return 0.0
         return sum(
             pos.initial_margin for pos in self._account.positions.values()
         ) + self._reserved_order_margin
@@ -292,11 +294,18 @@ class AccountProvider(AccountRead):
 
     @property
     def unrealized_pnl(self) -> float:
+        if self._account.is_spot:
+            return sum(
+                position.unrealized_pnl(self._account._mark(self._mark_price, symbol))
+                for symbol, position in self._account.positions.items()
+            )
         return self.equity - self.wallet_balance
 
     @property
     def available_balance(self) -> float:
         """Equity minus margin locked by the open position and working orders."""
+        if self._account.is_spot:
+            return max(self.wallet_balance - self._reserved_order_margin, 0.0)
         return max(self.equity - self.initial_margin, 0.0)
 
     @property
@@ -323,7 +332,7 @@ class AccountProvider(AccountRead):
                 free=self.available_balance,
                 locked=self.initial_margin,
                 wallet_balance=self.wallet_balance,
-                margin_available=True,
+                margin_available=not self._account.is_spot,
             )],
             permissions=[self._account_type.value],
         )
@@ -361,7 +370,7 @@ class PositionProvider(PositionRead):
         single_legacy = len(self._symbols) == 1
         return PositionView(
             symbol=symbol,
-            kind="futures",
+            kind="spot" if self._account.is_spot else "futures",
             position_side=pos.side,
             qty=pos.quantity,
             entry_price=pos.entry_price,
@@ -369,16 +378,21 @@ class PositionProvider(PositionRead):
             notional=pos.notional(mark),
             unrealized_pnl=pos.unrealized_pnl(mark),
             leverage=pos.leverage,
-            margin_mode=self._account.margin_mode,
-            initial_margin=pos.initial_margin,
+            margin_mode="cash" if self._account.is_spot else self._account.margin_mode,
+            initial_margin=0.0 if self._account.is_spot else pos.initial_margin,
             maint_margin=(
-                self._account.maint_margin(mark)
-                if single_legacy else self._account.maint_margin(mark, symbol)
+                0.0
+                if self._account.is_spot else (
+                    self._account.maint_margin(mark)
+                    if single_legacy else self._account.maint_margin(mark, symbol)
+                )
             ),
             break_even_price=pos.entry_price,
-            liquidation_price=self._account.liquidation_price(
-                None if single_legacy else symbol,
-                None if single_legacy else self._mark_price,
+            liquidation_price=(
+                None if self._account.is_spot else self._account.liquidation_price(
+                    None if single_legacy else symbol,
+                    None if single_legacy else self._mark_price,
+                )
             ),
             updated_at=self._time,
         )

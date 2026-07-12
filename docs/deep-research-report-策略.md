@@ -1,5 +1,9 @@
 # 币安模拟盘策略引擎的上下文与接口规范分析与设计报告
 
+> **研究原稿，不是当前契约**：引用和建议保留用于设计追溯。当前可调用接口见
+> [`ctx/README.md`](./ctx/README.md)，执行所有权见
+> [`runtime-boundaries.md`](./runtime-boundaries.md)。
+
 建议采用“统一策略上下文 + 环境适配器 + 事件驱动内核”方案：对现货与合约、回测与实盘暴露同一套 `ctx.*` 契约，差异沉入 Binance 适配层与回测兼容层，以控制复杂度并降低后续扩展成本。 citeturn17view0turn9search0turn29view0turn29view1
 
 ## 执行摘要

@@ -422,6 +422,23 @@ SUBMITTED -> RiskEngine -> latency -> ACCEPTED -> matcher -> execution
 - 最大活动订单数；
 - 最大订单名义额、每 symbol 名义额和账户总名义额。
 
+活动挂单按“每笔订单可能独立成交”计算最坏可达仓位，不会把两笔反向挂单
+直接净额抵消。明确的 `reduce_only` / `close_position` 退出单不受挂单数和
+开仓名义额上限阻挡，但执行端和交易所仍必须保证它们不能反向开仓。
+
+demo/live 的 `LiveOrderGateway` 同样固定经过 `LiveRiskEngine`。具备真实下单
+能力的 `LiveRuntimeSession` 要求账户/持仓快照已经同步，并默认检查：
+
+- venue 持仓模式必须明确为 one-way；hedge 或未知模式在下单前 fail closed；
+- 最大活动订单数；
+- 单笔订单名义额（配置后）；
+- 单品种名义敞口 / 权益；
+- 账户总名义敞口 / 权益；
+- 订单杠杆与实际品种杠杆一致。
+
+live adapter 的启用开关、确认短语和硬性单笔上限仍是更外层的独立安全门，
+不能被 runtime 风控替代。
+
 风险插件抛异常时，订单会被拒绝：
 
 ```text

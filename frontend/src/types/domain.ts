@@ -45,6 +45,7 @@ export interface LocalStrategy {
   path: string
   sizeBytes: number
   sourceSha256: string
+  strategyConfig?: Record<string, JsonValue>
   syntaxError: LocalStrategySyntaxError | null
   syntaxOk: boolean
 }
@@ -68,8 +69,47 @@ export interface BacktestConfigSnapshot {
 
 export interface CreateBacktestRequest {
   configSnapshot: BacktestConfigSnapshot
+  defaultsProfile?: string
   name?: string
+  quick?: boolean
 }
+
+export interface PlaygroundDefaults {
+  cost: Record<string, number>
+  execution: Record<string, JsonValue>
+  futures: Record<string, JsonValue> | null
+  intervals: KlineInterval[]
+  market: 'spot' | 'futures'
+  profile: string
+  risk: Record<string, number>
+}
+
+export interface StrategyRunAttempt {
+  createdAt: string
+  dataOrigin?: string | null
+  defaultsProfile?: string | null
+  draft: boolean
+  error?: { message?: string; errorType?: string; traceback?: string } | null
+  initialCapital: number
+  interval: string
+  leverage?: number | null
+  marketType: string
+  range: { start: string; end: string }
+  reportPath?: string
+  runId: string
+  runKind: string
+  scenarioKey: string
+  sourceMtime?: string | null
+  sourcePath: string
+  sourceSha256: string
+  status: string
+  summary?: AnalysisReportSummary | null
+  symbol: string
+  taskId: string
+  updatedAt: string
+}
+
+export interface StrategyRunsResponse { runs: StrategyRunAttempt[] }
 
 export type BacktestStatus =
   | 'queued'
@@ -174,7 +214,12 @@ export interface BacktestCompletedEvent extends BacktestEventBase {
 }
 
 export interface BacktestErrorEvent extends BacktestEventBase {
+  column?: number | null
+  errorType?: string
+  line?: number | null
   message: string
+  missingRanges?: number[][]
+  traceback?: string
   type: 'error'
 }
 
@@ -252,6 +297,7 @@ export interface AnalysisReport extends Record<string, unknown> {
   createdAt?: string | number
   generatedAt?: string | number
   reportId: string
+  events?: Array<Record<string, unknown>>
   series?: AnalysisReportSeries
   source: Record<string, unknown>
   strategy: Record<string, unknown>

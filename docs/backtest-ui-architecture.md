@@ -1,5 +1,9 @@
 # Backtest UI Architecture
 
+> **Historical design snapshot.** The active React workbench and its current routes are
+> documented in [`system-design/03-frontend.md`](./system-design/03-frontend.md) and
+> [`system-design/12-quant-console-frontend.md`](./system-design/12-quant-console-frontend.md).
+
 ## Information architecture
 
 The backtest experience is organized as a desktop-first analysis workbench with four clear regions:

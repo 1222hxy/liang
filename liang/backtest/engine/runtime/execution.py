@@ -52,6 +52,9 @@ class BacktestExecutionEngine:
             self._symbol if self._account.multi_symbol_mode else None
         )
 
+    def set_leverage(self, leverage: float) -> None:
+        self._leverage = float(leverage)
+
     @property
     def _mutation_symbol(self) -> str | None:
         return self._symbol if self._account.multi_symbol_mode else None
@@ -150,8 +153,11 @@ class BacktestExecutionEngine:
         is_maker: bool,
     ) -> ExecutionOutcome:
         order_side: Side = "BUY" if side_sign > 0 else "SELL"
-        fill = self._build_fill(view, broker, side=order_side, reference_price=reference_price,
-                                requested_quantity=qty, bar_volume=volume, is_maker=is_maker)
+        fill = self._build_fill(
+            view, broker, side=order_side, reference_price=reference_price,
+            requested_quantity=qty, bar_volume=volume, is_maker=is_maker,
+            quote_budget=self._account.wallet_balance if self._account.is_spot else None,
+        )
         self._record_order(view, order_side, reference_price, fill)
         if fill.rejected:
             return ExecutionOutcome(OrderStatus.REJECTED, fill.reject_reason or "fill-rejected")
@@ -218,8 +224,11 @@ class BacktestExecutionEngine:
         is_maker: bool,
     ) -> ExecutionOutcome:
         order_side: Side = "BUY" if side_sign > 0 else "SELL"
-        fill = self._build_fill(view, broker, side=order_side, reference_price=reference_price,
-                                requested_quantity=qty, bar_volume=volume, is_maker=is_maker)
+        fill = self._build_fill(
+            view, broker, side=order_side, reference_price=reference_price,
+            requested_quantity=qty, bar_volume=volume, is_maker=is_maker,
+            quote_budget=self._account.wallet_balance if self._account.is_spot else None,
+        )
         self._record_order(view, order_side, reference_price, fill)
         if fill.rejected:
             return ExecutionOutcome(OrderStatus.REJECTED, fill.reject_reason or "fill-rejected")
@@ -355,8 +364,19 @@ class BacktestExecutionEngine:
         bar_volume: float,
         is_maker: bool,
         enforce_min_notional: bool = True,
+        quote_budget: float | None = None,
     ) -> Any:
         price_limit = view.price if view.type in _PRICE_LIMITED_TYPES else None
+        if side == "BUY" and quote_budget is not None:
+            return broker.build_affordable_buy(
+                reference_price=reference_price,
+                requested_quantity=requested_quantity,
+                bar_volume=bar_volume,
+                quote_budget=quote_budget,
+                is_maker=is_maker,
+                price_limit=price_limit,
+                enforce_min_notional=enforce_min_notional,
+            )
         return broker.build_fill(
             side=side,
             reference_price=reference_price,

@@ -1,3 +1,4 @@
+import json
 import time
 import zipfile
 from datetime import date
@@ -9,7 +10,9 @@ from fastapi.testclient import TestClient
 
 from liang.api import (
     BACKTEST_TASKS,
+    BacktestCreateRequest,
     FuturesOrderRequest,
+    _apply_snapshot_strategy_params,
     _futures_order_payload,
     app,
     build_futures_stream_names,
@@ -34,6 +37,25 @@ from liang.futures_adapter import (
     normalize_futures_trade,
 )
 from liang.network import ensure_binance_no_proxy
+
+
+def test_snapshot_market_defaults_script_execution_market():
+    request = BacktestCreateRequest.model_validate({
+        "configSnapshot": {
+            "strategy": {
+                "interface": "script",
+                "params": {"sourceCode": "def initialize(c): pass\ndef handle_data(c, d): pass"},
+            },
+            "dataset": {"marketType": "spot"},
+            "execution": {"matchingMode": "bar", "executionDelayBars": 1},
+        },
+    })
+
+    mapped = _apply_snapshot_strategy_params(request)
+
+    assert mapped.config_snapshot["strategy"]["market"] == "spot"
+    assert mapped.config_snapshot["strategy"]["params"]["market"] == "spot"
+    assert mapped.config_snapshot["strategy"]["params"]["fillLatencyBars"] == 0
 
 
 def test_health_reports_demo_environment():
@@ -277,9 +299,17 @@ def test_create_backtest_task_runs_ui_multi_symbol_script(monkeypatch):
     source = '''
 def initialize(context):
     set_universe(["BTCUSDT", "ETHUSDT"])
+    g.stage = 0
 
 def handle_data(context, data):
-    pass
+    if g.stage == 0:
+        order_target_percent("BTCUSDT", 0.1)
+        order_target_percent("ETHUSDT", -0.1)
+        g.stage = 1
+    elif g.stage == 1:
+        order_target_percent("BTCUSDT", 0)
+        order_target_percent("ETHUSDT", 0)
+        g.stage = 2
 '''
 
     with TestClient(app) as client:
@@ -301,6 +331,13 @@ def handle_data(context, data):
                         "dataSource": "mock",
                     },
                     "capital": {"initialBalance": 10_000},
+                    "cost": {
+                        "makerFeeRate": 0.001,
+                        "takerFeeRate": 0.002,
+                        "slippageModel": "percent",
+                        "buySlippageRate": 0.001,
+                        "sellSlippageRate": 0.002,
+                    },
                 },
             },
         )
@@ -312,12 +349,31 @@ def handle_data(context, data):
         ) as stream_response:
             body = "".join(stream_response.iter_text())
         assert "event: completed" in body
+        trade_events = [
+            json.loads(line.removeprefix("data: "))
+            for line in body.splitlines()
+            if line.startswith("data: ") and '"type": "trade"' in line
+        ]
+        assert {(event["symbol"], event["side"]) for event in trade_events} == {
+            ("BTCUSDT", "buy"),
+            ("ETHUSDT", "sell"),
+        }
 
         result_response = client.get(f"/api/backtests/{backtest_id}/result")
         assert result_response.status_code == 200
         result = result_response.json()
         assert result["source"]["symbols"] == ["BTCUSDT", "ETHUSDT"]
         assert set(result["series"]["prices"]) == {"BTCUSDT", "ETHUSDT"}
+        report_cost = result["configSnapshot"]["cost"]
+        assert report_cost["makerFeeRate"] == pytest.approx(0.001)
+        assert report_cost["takerFeeRate"] == pytest.approx(0.002)
+        assert report_cost["buySlippageRate"] == pytest.approx(0.001)
+        assert report_cost["sellSlippageRate"] == pytest.approx(0.002)
+        assert report_cost["slippageModel"] == "percent"
+        buy_fill = next(fill for fill in result["orderFills"] if fill["side"] == "BUY")
+        sell_fill = next(fill for fill in result["orderFills"] if fill["side"] == "SELL")
+        assert buy_fill["slippage"] / buy_fill["notional"] == pytest.approx(0.001, rel=0.02)
+        assert sell_fill["slippage"] / sell_fill["notional"] == pytest.approx(0.002, rel=0.02)
 
 
 def test_create_backtest_validation_task_status_stream_and_result(monkeypatch):

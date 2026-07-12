@@ -99,6 +99,15 @@ def _assert_rejected(intent: OrderIntent, reason: str, *, risk=None, price=100.0
     assert [event.event_type for event in gateway.events] == ["SUBMITTED", "REJECTED"]
 
 
+def test_account_position_fraction_is_enforced_for_imperative_orders():
+    _assert_rejected(
+        OrderIntent(symbol="BTCUSDT", side="BUY", quantity=1_001),
+        "max-position-fraction-exceeded",
+        risk=BacktestRiskEngine(),
+        price=100.0,
+    )
+
+
 def test_rejects_invalid_quantity_type_and_price():
     _assert_rejected(
         OrderIntent(symbol="BTCUSDT", side="BUY", quantity=math.nan),
@@ -194,6 +203,19 @@ def test_custom_risk_policy_is_isolated_and_can_reject():
         "risk-engine-error:RuntimeError",
         risk=_RiskRaises(),
     )
+
+
+def test_order_leverage_must_match_the_leverage_used_by_execution():
+    _, gateway = _gateway(risk=BacktestRiskEngine(max_leverage=5))
+
+    ticket = gateway.place(
+        OrderIntent(symbol="BTCUSDT", side="BUY", quantity=1.0, leverage=1.0),
+        now=1,
+        reference_price=100.0,
+    )
+
+    assert ticket.accepted is False
+    assert ticket.reject_reason == "leverage-mismatch"
     _assert_rejected(
         OrderIntent(symbol="BTCUSDT", side="BUY", quantity=1.0),
         "custom-risk",
@@ -236,6 +258,57 @@ def test_notional_limit_counts_already_accepted_orders():
     assert first.accepted is True
     assert second.accepted is False
     assert second.reject_reason == "max-symbol-notional-exceeded"
+
+
+def test_opposite_pending_orders_do_not_hide_a_same_side_worst_case():
+    _, gateway = _multi_gateway(
+        risk=BacktestRiskEngine(),
+        max_total_exposure=1.0,
+        initial_capital=1_000.0,
+    )
+    first = gateway.place(
+        OrderIntent(symbol="BTCUSDT", side="BUY", type="LIMIT", quantity=8.0, price=90.0),
+        now=1,
+        reference_price=100.0,
+    )
+    opposite = gateway.place(
+        OrderIntent(symbol="BTCUSDT", side="SELL", type="LIMIT", quantity=8.0, price=110.0),
+        now=1,
+        reference_price=100.0,
+    )
+    hidden_same_side = gateway.place(
+        OrderIntent(symbol="BTCUSDT", side="BUY", type="LIMIT", quantity=3.0, price=90.0),
+        now=1,
+        reference_price=100.0,
+    )
+
+    assert first.accepted is True
+    assert opposite.accepted is True
+    assert hidden_same_side.accepted is False
+    assert hidden_same_side.reject_reason == "max-total-exposure-exceeded"
+
+
+def test_reduce_only_exit_is_not_blocked_by_open_order_limit():
+    account, gateway = _gateway(risk=BacktestRiskEngine(max_open_orders=1))
+    _seed_long(account, symbol="BTCUSDT", quantity=1.0, entry_price=100.0)
+    resting = gateway.place(
+        OrderIntent(symbol="BTCUSDT", side="BUY", type="LIMIT", quantity=1.0, price=90.0),
+        now=1,
+        reference_price=100.0,
+    )
+    exit_order = gateway.place(
+        OrderIntent(
+            symbol="BTCUSDT",
+            side="SELL",
+            quantity=1.0,
+            reduce_only=True,
+        ),
+        now=2,
+        reference_price=100.0,
+    )
+
+    assert resting.accepted is True
+    assert exit_order.accepted is True
 
 
 def test_account_max_total_exposure_counts_pending_orders_across_symbols():

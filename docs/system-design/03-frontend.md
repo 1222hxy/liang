@@ -34,7 +34,7 @@
 | 表格与表单 | TanStack Table、React Hook Form、Zod |
 | 图表 | Recharts；TradingView Lightweight Charts 仅用于报告价格/信号图 |
 | 主题 | next-themes + 自定义 `ThemePreferencesProvider` |
-| 测试 | Vitest、Testing Library、MSW 依赖、Playwright 配置 |
+| 测试 | Vitest、Testing Library、Playwright 配置 |
 | 字体 | Geist Variable |
 
 常用命令：
@@ -124,6 +124,7 @@ Playwright 同样不写死地址，E2E 目标由 `PLAYWRIGHT_BASE_URL` 提供。
 |---|---|
 | `/overview` | 系统健康、量化流程、运行状态总览 |
 | `/strategies` | 策略目录与能力元数据 |
+| `/strategies/:strategyId` | 本地策略详情、Quick Test Playground 与历史进步记录 |
 | `/experiments/new` | 多步骤回测实验配置 |
 | `/experiments/:taskId` | 任务状态、进度和 SSE 事件 |
 | `/data` | 数据集库存、CSV 导入、数据准备、L1 采集状态/校验 |

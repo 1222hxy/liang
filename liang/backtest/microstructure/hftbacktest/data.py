@@ -2,7 +2,7 @@
 
 import json
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
 
 def require_hftbacktest():

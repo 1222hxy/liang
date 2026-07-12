@@ -26,6 +26,13 @@ from ..types import OrderIntent, OrderStatus
 _raw_get = object.__getattribute__
 _raw_set = object.__setattr__
 _MAX_CUSTOM_SERIES = 16
+_STRATEGY_CONFIG_KEYS = {
+    "market": "market",
+    "leverage": "leverage",
+    "margin_mode": "marginMode",
+    "max_position_fraction": "capitalFraction",
+    "max_total_exposure": "maxTotalExposure",
+}
 
 
 class _OpaqueFacadeObject:
@@ -289,6 +296,48 @@ class _Portfolio(_OpaqueFacadeObject):
         return {symbol: value / total for symbol, value in self.exposures.items()}
 
 
+class _PositionsControl(_OpaqueFacadeObject):
+    """Opaque script-facing proxy for the native dynamic position surface."""
+
+    __slots__ = ("_runtime",)
+
+    def __init__(self, runtime: "FacadeRuntime") -> None:
+        _raw_set(self, "_runtime", runtime)
+
+    def _positions(self) -> Any:
+        return _raw_get(self, "_runtime").ctx.positions
+
+    def list(self) -> list[Any]:
+        return _raw_get(self, "_positions")().list()
+
+    def get(self, symbol: str | None = None, side: str | None = None) -> Any:
+        return _raw_get(self, "_positions")().get(symbol, side)
+
+    def net_exposure(self, quote_asset: str = "USDT") -> float:
+        return _raw_get(self, "_positions")().net_exposure(quote_asset)
+
+    def config(self, symbol: str | None = None) -> Any:
+        return _raw_get(self, "_positions")().config(symbol)
+
+    def set_leverage(self, leverage: float, symbol: str | None = None) -> Any:
+        return _raw_get(self, "_positions")().set_leverage(leverage, symbol)
+
+    def target_quantity(self, quantity: float, symbol: str | None = None, **kwargs: Any) -> Any:
+        return _raw_get(self, "_positions")().target_quantity(quantity, symbol, **kwargs)
+
+    def target_value(self, value: float, symbol: str | None = None, **kwargs: Any) -> Any:
+        return _raw_get(self, "_positions")().target_value(value, symbol, **kwargs)
+
+    def target_percent(self, percent: float, symbol: str | None = None, **kwargs: Any) -> Any:
+        return _raw_get(self, "_positions")().target_percent(percent, symbol, **kwargs)
+
+    def target_portfolio(self, targets: Mapping[str, float], **kwargs: Any) -> list[Any]:
+        return _raw_get(self, "_positions")().target_portfolio(targets, **kwargs)
+
+    def close(self, symbol: str | None = None, **kwargs: Any) -> Any:
+        return _raw_get(self, "_positions")().close(symbol, **kwargs)
+
+
 class _Context(_OpaqueFacadeObject):
     """``context`` handed to ``initialize`` / ``handle_data`` / scheduled funcs."""
 
@@ -331,6 +380,12 @@ class _Context(_OpaqueFacadeObject):
         runtime = _raw_get(self, "_runtime")
         return str(runtime.ctx.symbol)
 
+    @property
+    def positions(self) -> _PositionsControl:
+        """Dynamic position surface without exposing runtime internals."""
+        runtime = _raw_get(self, "_runtime")
+        return _PositionsControl(runtime)
+
 
 class FacadeRuntime:
     """Per-run façade state: the live ctx, script globals, and the schedule table."""
@@ -349,6 +404,7 @@ class FacadeRuntime:
             tuple[str, Callable[[Any], None], int, str, str | None]
         ] = []
         self._custom_series: dict[str, dict[int, float]] = {}
+        self._strategy_config: dict[str, Any] = {}
 
     # --- runner glue -----------------------------------------------------
     def bind(self, ctx: Any) -> None:
@@ -397,6 +453,54 @@ class FacadeRuntime:
         if self._universe_symbols:
             return list(self._universe_symbols)
         return [self.universe] if self.universe else []
+
+    @property
+    def strategy_config(self) -> dict[str, Any]:
+        return dict(self._strategy_config)
+
+    def set_strategy_config(self, **values: Any) -> None:
+        """Declare account-level assumptions before the runtime is created."""
+        if self._ctx is not None:
+            raise RuntimeError("set_strategy_config must run at module load time")
+        unknown = sorted(set(values) - set(_STRATEGY_CONFIG_KEYS))
+        if unknown:
+            raise TypeError(
+                "unsupported strategy config: " + ", ".join(unknown)
+            )
+
+        config = dict(self._strategy_config)
+        config.update({
+            _STRATEGY_CONFIG_KEYS[key]: value
+            for key, value in values.items()
+        })
+        market = str(config.get("market", "futures")).strip().lower()
+        if market not in {"spot", "futures"}:
+            raise ValueError("strategy market must be 'spot' or 'futures'")
+        leverage = _finite_positive(config.get("leverage", 1.0), "leverage")
+        if leverage > 125:
+            raise ValueError("strategy leverage must be between 1 and 125")
+        if market == "spot" and leverage != 1:
+            raise ValueError("spot strategies must use leverage=1")
+        margin_mode = str(config.get("marginMode", "cross")).strip().lower()
+        if margin_mode not in {"cross", "isolated"}:
+            raise ValueError("margin_mode must be 'cross' or 'isolated'")
+        max_position = _finite_positive(
+            config.get("capitalFraction", 1.0), "max_position_fraction"
+        )
+        max_total = _finite_positive(
+            config.get("maxTotalExposure", leverage), "max_total_exposure"
+        )
+        if max_position > max_total:
+            raise ValueError(
+                "max_position_fraction cannot exceed max_total_exposure"
+            )
+        self._strategy_config = {
+            "market": market,
+            "leverage": leverage,
+            "marginMode": margin_mode,
+            "capitalFraction": max_position,
+            "maxTotalExposure": max_total,
+        }
 
     def current_data(self) -> dict[str, _BarData]:
         return {
@@ -557,6 +661,10 @@ class FacadeRuntime:
             for symbol in sorted(normalized)
         }
 
+    def set_leverage(self, security: str, leverage: float) -> Any:
+        symbol = self._check_symbol(security)
+        return self.ctx.positions.set_leverage(leverage, symbol)
+
     # --- data façade -----------------------------------------------------
     def history(self, security: str, count: int, field: str = "close",
                 unit: str | None = None) -> list[float]:
@@ -610,6 +718,13 @@ class FacadeRuntime:
         syms = list(dict.fromkeys(
             _normalize_symbol(symbol) for symbol in _as_symbol_list(security)
         ))
+        if syms and self.params.get("quickSingleSymbol"):
+            selected = _normalize_symbol(self.params.get("quickSymbol"))
+            if selected not in syms:
+                raise ValueError(
+                    f"Quick Test symbol {selected!r} is not in the strategy universe"
+                )
+            syms = [selected]
         if syms:
             if self._universe_declared and syms != self.universe_symbols:
                 raise ValueError(
@@ -761,6 +876,16 @@ def _normalize_symbol(symbol: Any) -> str:
     return normalized
 
 
+def _finite_positive(value: Any, name: str) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise TypeError(f"{name} must be a number") from exc
+    if not math.isfinite(number) or number <= 0:
+        raise ValueError(f"{name} must be positive and finite")
+    return number
+
+
 def _normalize_schedule_time(
     value: Any,
     *,
@@ -819,6 +944,7 @@ def build_namespace(runtime: FacadeRuntime) -> dict[str, Any]:
         "order_percent": _FacadeCallable(runtime.order_percent),
         "order_target_percent": _FacadeCallable(runtime.order_target_percent),
         "order_target_portfolio": _FacadeCallable(runtime.order_target_portfolio),
+        "set_leverage": _FacadeCallable(runtime.set_leverage),
         # data façade
         "history": _FacadeCallable(runtime.history),
         "attribute_history": _FacadeCallable(runtime.attribute_history),
@@ -828,6 +954,7 @@ def build_namespace(runtime: FacadeRuntime) -> dict[str, Any]:
         "set_universe": _FacadeCallable(runtime.set_universe),
         "set_active_universe": _FacadeCallable(runtime.set_active_universe),
         "set_benchmark": _FacadeCallable(runtime.set_benchmark),
+        "set_strategy_config": _FacadeCallable(runtime.set_strategy_config),
         "run_daily": _FacadeCallable(runtime.run_daily),
         "run_weekly": _FacadeCallable(runtime.run_weekly),
         "run_monthly": _FacadeCallable(runtime.run_monthly),

@@ -695,6 +695,45 @@ def test_runtime_max_leverage_samples_every_mark_to_market_bar():
     )
 
 
+def test_runtime_max_drawdown_stop_flattens_and_disables_strategy():
+    class BuyAndHold:
+        params = {}
+
+        def __init__(self):
+            self.calls = 0
+
+        def prepare(self, bars):
+            pass
+
+        def on_bar(self, ctx):
+            self.calls += 1
+            if self.calls == 1:
+                ctx.orders.place(OrderIntent(
+                    symbol=ctx.symbol, side="BUY", quantity=100.0,
+                ))
+
+    strategy = BuyAndHold()
+    runtime = run_runtime_backtest(
+        _bars([100.0, 100.0, 80.0, 80.0, 90.0]),
+        strategy,
+        FuturesEngineConfig(
+            initial_capital=10_000.0,
+            rules=ExchangeRules(0.01, 0.01, 0.0),
+            cost=CostModel(0.0, 0.0, "percent", 0.0),
+            leverage=1.0,
+            max_position_fraction=1.0,
+            max_total_exposure=1.0,
+            max_drawdown_stop=0.10,
+        ),
+        symbol="BTCUSDT",
+    )
+
+    assert strategy.calls == 3
+    assert runtime.result.trades[-1]["exitReason"] == "max-drawdown-stop"
+    assert runtime.result.exposure_series[-1]["value"] == 0
+    assert any(event.get("type") == "risk-stop" for event in runtime.result.events)
+
+
 def test_runtime_report_has_lifecycle_and_futures_fields():
     from liang.backtest.analysis import (
         STRATEGY_PRESETS,

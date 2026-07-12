@@ -162,6 +162,26 @@ def test_analysis_loader_uses_warehouse_without_archive_download(monkeypatch, tm
     assert reason is None
 
 
+def test_strict_warehouse_loader_never_falls_back_to_archive_or_mock(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        "liang.backtest.bar_collector.on_demand",
+        lambda *args, **kwargs: {"missingRanges": [[100, 160]], "requestedGaps": [[100, 160]]},
+    )
+    monkeypatch.setattr(
+        "liang.backtest.analysis.download_public_zip",
+        lambda **kwargs: pytest.fail("strict warehouse mode must not use archive fallback"),
+    )
+
+    with pytest.raises(RuntimeError, match="incomplete") as exc_info:
+        load_price_bars(
+            symbol="BTCUSDT", interval="1h", start_date="2026-01-01",
+            end_date="2026-01-01", data_root=tmp_path, use_binance_data=False,
+            use_warehouse_data=True, strict_warehouse=True,
+        )
+
+    assert getattr(exc_info.value, "missing_ranges") == [[100, 160]]
+
+
 def test_inventory_uses_manifest_coverage_and_checksum(tmp_path):
     start = int(datetime(2026, 1, 1, tzinfo=timezone.utc).timestamp())
     warehouse.write_month(

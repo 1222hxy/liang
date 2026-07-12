@@ -22,6 +22,7 @@ from liang.backtest.engine.runtime.contracts import (
     PositionRead,
 )
 from liang.backtest.engine.runtime.live.orders import LiveOrderGateway
+from liang.backtest.engine.runtime.facade.api import FacadeRuntime
 from liang.backtest.engine.runtime.live.providers import (
     LiveAccountProvider,
     LiveDataProvider,
@@ -216,6 +217,95 @@ def _l1_backend() -> _Backend:
         ),
         gateway,
     )
+
+
+def test_position_facade_targets_and_guards_against_duplicate_active_orders():
+    backend = _bar_backend()
+    config = backend.ctx.positions.set_leverage(5, "BTCUSDT")
+    assert (config.symbol, config.leverage, config.margin_mode) == (
+        "BTCUSDT", 5.0, "cross"
+    )
+    assert backend.ctx.runtime_events[-1] == {
+        "type": "position_config",
+        "time": 1,
+        "symbol": "BTCUSDT",
+        "field": "leverage",
+        "previous": 1.0,
+        "value": 5.0,
+        "marginMode": "cross",
+    }
+
+    ticket = backend.ctx.positions.target_percent(
+        0.2,
+        "BTCUSDT",
+        tags=["dynamic-target"],
+    )
+    assert ticket is not None and ticket.accepted
+    order = backend.ctx.orders.get(ticket.client_order_id)
+    assert order is not None
+    assert (order.side, order.orig_qty, order.tags) == (
+        "BUY", 2.0, ["dynamic-target"]
+    )
+    stored = backend.gateway._orders[ticket.engine_order_id]
+    assert stored.intent.leverage == 5.0
+
+    with pytest.raises(RuntimeError, match="active orders"):
+        backend.ctx.positions.target_quantity(3.0, "BTCUSDT")
+    with pytest.raises(RuntimeError, match="active orders"):
+        backend.ctx.positions.set_leverage(4, "BTCUSDT")
+
+
+def test_live_position_leverage_uses_adapter_boundary_and_confirmation():
+    calls = []
+
+    class Adapter:
+        def change_leverage(self, **kwargs):
+            calls.append(kwargs)
+            return {"symbol": kwargs["symbol"], "leverage": kwargs["leverage"]}
+
+    gateway = LiveOrderGateway(
+        Adapter(),
+        _SYMBOL,
+        dry_run=False,
+        live_confirmation="confirmed",
+    )
+    view = gateway.set_leverage(_SYMBOL, 7, now=123)
+    assert (view.symbol, view.leverage, view.updated_at) == (_SYMBOL, 7.0, 123)
+    assert calls == [{
+        "symbol": _SYMBOL,
+        "leverage": 7,
+        "live_confirmation": "confirmed",
+    }]
+
+
+@pytest.mark.parametrize("value", [0, 126, 2.5, float("inf")])
+def test_position_leverage_rejects_values_without_cross_backend_parity(value):
+    backend = _bar_backend()
+    with pytest.raises(ValueError, match="leverage"):
+        backend.ctx.positions.set_leverage(value)
+
+
+def test_dynamic_position_config_survives_gateway_checkpoint_restore():
+    original = _bar_backend()
+    original.ctx.positions.set_leverage(9, _SYMBOL)
+    snapshot = original.gateway.snapshot_state()
+
+    restored = _bar_backend()
+    restored.gateway.restore_state(snapshot)
+
+    assert restored.ctx.positions.config(_SYMBOL).leverage == 9.0
+
+
+def test_script_position_proxy_exposes_commands_without_runtime_internals():
+    backend = _bar_backend()
+    runtime = FacadeRuntime()
+    runtime.bind(backend.ctx)
+
+    positions = runtime.context.positions
+    with pytest.raises(AttributeError, match="private .* state"):
+        _ = positions._runtime
+    assert positions.set_leverage(6, _SYMBOL).leverage == 6.0
+    assert positions.config(_SYMBOL).leverage == 6.0
 
 
 @pytest.fixture(

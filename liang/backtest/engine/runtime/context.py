@@ -17,7 +17,15 @@ from typing import Any, Callable, Sequence
 
 from .contracts import AccountRead, DataRead, OrderGatewayLike, PositionRead
 from .scheduler import RuntimeScheduler
-from .types import FillView, OrderEstimate, OrderIntent, OrderTicket, OrderView
+from .types import (
+    FillView,
+    OrderEstimate,
+    OrderIntent,
+    OrderTicket,
+    OrderView,
+    PositionConfigView,
+    PositionView,
+)
 from .universe import RuntimeUniverse
 
 
@@ -205,12 +213,237 @@ class OrdersFacade:
     def next_client_order_id(self) -> str:
         return self._gateway.next_client_order_id()
 
+    def reference_price(self, symbol: str | None = None) -> float:
+        """Current decision price for a symbol, or zero when not yet available."""
+        target = str(symbol or self._primary_symbol).upper()
+        return self._last_close.get(target, self._last_close.get("", 0.0))
+
+    def position_config(self, symbol: str | None = None) -> PositionConfigView:
+        target = str(symbol or self._primary_symbol).upper()
+        return self._gateway.position_config(target)
+
+    def set_leverage(
+        self,
+        leverage: float,
+        symbol: str | None = None,
+    ) -> PositionConfigView:
+        target = str(symbol or self._primary_symbol).upper()
+        return self._gateway.set_leverage(target, leverage, now=self._now)
+
     def _set_active_symbols(self, symbols: tuple[str, ...]) -> bool:
         setter = getattr(self._gateway, "set_active_symbols", None)
         if not callable(setter):
             return False
         setter(symbols)
         return True
+
+
+class PositionsFacade(PositionRead):
+    """Unified position reads and target-based portfolio commands.
+
+    A target is always translated into an ``OrderIntent`` and routed through the
+    normal order gateway. This keeps matching, risk, adapter safety, and audit
+    behavior identical to direct ``ctx.orders`` usage.
+    """
+
+    def __init__(
+        self,
+        provider: PositionRead,
+        orders: OrdersFacade,
+        account: AccountRead,
+        primary_symbol: str,
+        events: list[dict[str, Any]] | None = None,
+        now: Callable[[], int] | None = None,
+    ) -> None:
+        self._provider = provider
+        self._orders = orders
+        self._account = account
+        self._primary_symbol = str(primary_symbol).upper()
+        self._events = events
+        self._now = now or (lambda: 0)
+
+    def list(self) -> list[PositionView]:
+        return self._provider.list()
+
+    def get(
+        self,
+        symbol: str | None = None,
+        side: str | None = None,
+    ) -> PositionView | None:
+        return self._provider.get(symbol, side)
+
+    def net_exposure(self, quote_asset: str = "USDT") -> float:
+        return self._provider.net_exposure(quote_asset)
+
+    def config(self, symbol: str | None = None) -> PositionConfigView:
+        target = self._symbol(symbol)
+        position = self.get(target)
+        configured = self._orders.position_config(target)
+        if position is None:
+            return configured
+        return PositionConfigView(
+            symbol=target,
+            leverage=(
+                configured.leverage
+                if configured.updated_at > 0
+                else position.leverage
+            ),
+            margin_mode=position.margin_mode,
+            updated_at=max(position.updated_at, configured.updated_at),
+        )
+
+    def set_leverage(
+        self,
+        leverage: float,
+        symbol: str | None = None,
+    ) -> PositionConfigView:
+        target = self._symbol(symbol)
+        if self._orders.open_order_count(target):
+            raise RuntimeError(
+                f"cannot change leverage for {target} while it has active orders"
+            )
+        before = self.config(target)
+        updated = self._orders.set_leverage(leverage, target)
+        if self._events is not None:
+            self._events.append({
+                "type": "position_config",
+                "time": self._now(),
+                "symbol": updated.symbol,
+                "field": "leverage",
+                "previous": before.leverage,
+                "value": updated.leverage,
+                "marginMode": updated.margin_mode,
+            })
+        return updated
+
+    def target_quantity(
+        self,
+        quantity: float,
+        symbol: str | None = None,
+        *,
+        order_type: str = "MARKET",
+        price: float | None = None,
+        leverage: float | None = None,
+        tags: Sequence[str] = (),
+    ) -> OrderTicket | None:
+        target = self._symbol(symbol)
+        desired = _finite_number(quantity, "target quantity")
+        current_view = self.get(target)
+        current = current_view.qty if current_view is not None else 0.0
+        delta = desired - current
+        if abs(delta) <= 1e-12:
+            return None
+        if self._orders.open_order_count(target):
+            raise RuntimeError(
+                f"cannot target {target} while it has active orders; cancel or wait first"
+            )
+        effective_leverage = (
+            self.set_leverage(leverage, target).leverage
+            if leverage is not None
+            else self.config(target).leverage
+        )
+        reducing = (
+            current != 0
+            and desired * current >= 0
+            and abs(desired) < abs(current)
+        )
+        return self._orders.place(OrderIntent(
+            symbol=target,
+            side="BUY" if delta > 0 else "SELL",
+            type=order_type,
+            quantity=abs(delta),
+            price=price,
+            reduce_only=reducing,
+            leverage=effective_leverage,
+            tags=list(tags) or ["position-target"],
+        ))
+
+    def target_value(
+        self,
+        value: float,
+        symbol: str | None = None,
+        **kwargs: Any,
+    ) -> OrderTicket | None:
+        target = self._symbol(symbol)
+        desired_value = _finite_number(value, "target value")
+        mark = self._orders.reference_price(target)
+        if mark <= 0:
+            raise ValueError(f"reference price is unavailable for {target}")
+        return self.target_quantity(desired_value / mark, target, **kwargs)
+
+    def target_percent(
+        self,
+        percent: float,
+        symbol: str | None = None,
+        **kwargs: Any,
+    ) -> OrderTicket | None:
+        fraction = _finite_number(percent, "target percent")
+        return self.target_value(self._account.equity * fraction, symbol, **kwargs)
+
+    def target_portfolio(
+        self,
+        targets: Mapping[str, float],
+        *,
+        leverage: float | Mapping[str, float] | None = None,
+        tags: Sequence[str] = (),
+    ) -> list[OrderTicket]:
+        """Target signed equity fractions, reducing exposure before increasing it."""
+        if not isinstance(targets, Mapping):
+            raise TypeError("position portfolio targets must be a symbol mapping")
+        normalized = {
+            self._symbol(symbol): _finite_number(value, f"target for {symbol}")
+            for symbol, value in targets.items()
+        }
+        leverage_by_symbol = (
+            {
+                self._symbol(symbol): _finite_number(
+                    value, f"leverage for {symbol}"
+                )
+                for symbol, value in leverage.items()
+            }
+            if isinstance(leverage, Mapping)
+            else None
+        )
+        current = {view.symbol: view.qty for view in self.list()}
+        changes: list[tuple[bool, str, float]] = []
+        for symbol, fraction in normalized.items():
+            mark = self._orders.reference_price(symbol)
+            if mark <= 0:
+                raise ValueError(f"reference price is unavailable for {symbol}")
+            desired = self._account.equity * fraction / mark
+            old = current.get(symbol, 0.0)
+            reducing = old != 0 and desired * old >= 0 and abs(desired) < abs(old)
+            changes.append((not reducing, symbol, desired))
+        tickets: list[OrderTicket] = []
+        for _increasing, symbol, desired in sorted(changes):
+            symbol_leverage = (
+                leverage_by_symbol.get(symbol)
+                if leverage_by_symbol is not None
+                else leverage
+            )
+            ticket = self.target_quantity(
+                desired,
+                symbol,
+                leverage=symbol_leverage,
+                tags=tags or ("portfolio-target",),
+            )
+            if ticket is not None:
+                tickets.append(ticket)
+        return tickets
+
+    def close(
+        self,
+        symbol: str | None = None,
+        *,
+        tags: Sequence[str] = (),
+    ) -> OrderTicket | None:
+        return self.target_quantity(0.0, symbol, tags=tags or ("position-close",))
+
+    def _symbol(self, symbol: str | None) -> str:
+        target = str(symbol or self._primary_symbol).strip().upper()
+        if not target:
+            raise ValueError("position symbol cannot be empty")
+        return target
 
 
 @dataclass
@@ -252,6 +485,15 @@ class RuntimeContext:
             now=lambda: self.now,
             apply_active=self.orders._set_active_symbols,
         )
+        if not isinstance(self.positions, PositionsFacade):
+            self.positions = PositionsFacade(
+                self.positions,
+                self.orders,
+                self.account,
+                self.symbol,
+                events=self.runtime_events,
+                now=lambda: self.now,
+            )
 
     @property
     def now(self) -> int:
@@ -315,3 +557,13 @@ def _coerce_intent(intent: OrderIntent | dict[str, Any]) -> OrderIntent:
         )
     kwargs = {_INTENT_ALIASES.get(k, k): v for k, v in intent.items()}
     return OrderIntent(**kwargs)
+
+
+def _finite_number(value: Any, name: str) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise TypeError(f"{name} must be a number") from exc
+    if not math.isfinite(number):
+        raise ValueError(f"{name} must be finite")
+    return number

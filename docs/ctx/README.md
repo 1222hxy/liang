@@ -1,5 +1,9 @@
 # Liang `ctx` 策略接口文档
 
+最后核对：2026-07-12。项目级文档分类和真相优先级见
+[`docs/README.md`](../README.md)，执行后端能力差异以
+[`runtime-boundaries.md`](../runtime-boundaries.md) 为准。
+
 `ctx` 是策略代码与交易引擎之间的稳定边界。策略通过它读取当前时点可见的
 行情、账户和仓位快照，并通过订单命令表达交易意图；策略不直接访问撮合器、
 账户可变对象、交易所 SDK 或网络客户端。
@@ -42,6 +46,12 @@
 | [09-roadmap.md](./09-roadmap.md) | 从当前实现演进到稳定 `ctx` 契约的顺序 |
 | [10-current-contract-implementation.md](./10-current-contract-implementation.md) | A–F 分层记录当前实现、公共契约、测试锚点与剩余边界 |
 | [11-delivery-plan-funding-to-contract-closure.md](./11-delivery-plan-funding-to-contract-closure.md) | 已完成的 funding、state/scheduler、回调、强平、多周期和文档收口计划 |
+| [12-delivery-plan-research-workbench-completion.md](./12-delivery-plan-research-workbench-completion.md) | 已完成的研究函数、验证、动态 universe、checkpoint 与 misfire 交付记录 |
+| [13-quant-console-workbench-remediation-plan.md](./13-quant-console-workbench-remediation-plan.md) | 已完成的 React Quant Console UI-A–UI-L 交付记录 |
+| [14-local-strategy-workflow-delivery-plan.md](./14-local-strategy-workflow-delivery-plan.md) | 本地 `strategies/*.py` 发现、运行与追溯工作流 |
+| [15-bar-warehouse-and-collector.md](./15-bar-warehouse-and-collector.md) | 1m Bar 仓库、采集、重采样与数据源迁移 |
+| [16-quick-test-playground-and-progress.md](./16-quick-test-playground-and-progress.md) | Quick Test Playground 与策略进步查看器的当前规格/交付记录 |
+| [17-risk-system-convergence-roadmap.md](./17-risk-system-convergence-roadmap.md) | 从临时 RiskEngine 收敛到完整风险系统的持续交付路线图 |
 
 ## 当前顶层对象
 
@@ -52,6 +62,7 @@ ctx.data
 ctx.account
 ctx.positions
 ctx.orders
+ctx.universe
 ctx.state
 ctx.scheduler
 ctx.symbol
@@ -67,12 +78,13 @@ ctx.index
 |---|---|---|
 | `ctx.data` | **有限可用** | bar 回测支持多 symbol 因果窗口、向上多周期聚合、mark、funding 和周期指标；L1/live 仍单 symbol |
 | `ctx.account` | **有限可用** | 单个 USD-M 合约资金池的只读投影 |
-| `ctx.positions` | **有限可用** | bar 回测返回每个 symbol 的 signed 净仓；实时 Provider 当前读取单 session 标的仓位 |
+| `ctx.positions` | **有限可用** | 读取 signed 净仓，并以 `target_*`/`close`/`set_leverage` 受控命令路由到正常订单、风险和 adapter 链路；各 backend 能力不同 |
 | `ctx.orders` | **当前可用** | 下单、撤单、查询挂单、查询成交、成本估算和 ID 生成 |
+| `ctx.universe` | **有限可用** | Bar runtime 可切换已预加载候选池的 active subset；L1/live 拒绝实质动态变化 |
 | `ctx.params` | **当前可用** | 运行时传入的策略参数字典；目前未强制不可变 |
 | `ctx.now` / `ctx.index` | **当前可用** | 当前决策点的时间整数和 bar 索引 |
 | `ctx.clock` | **已设计** | 统一事件时间、可见时间和 bar 边界 |
-| `ctx.state` | **当前可用** | 当前运行内 JSON 可序列化的策略状态；尚无 checkpoint |
+| `ctx.state` | **当前可用** | 严格 JSON-native 策略状态；Bar runtime 支持确定性 checkpoint/resume，尚无任务落盘或 live 重启恢复 |
 | `ctx.portfolio` | **已设计** | 原生对象尚未加入；脚本 façade 已有当前 cross-margin 账户的多 symbol 组合投影 |
 | `ctx.accounts` | **规划中** | Spot、USD-M 等账户注册表 |
 | `ctx.risk` | **已设计** | 只读风险状态和预检结果；当前风险引擎位于订单链路内部 |
@@ -147,10 +159,13 @@ façade 负责降低策略编写门槛，不负责定义订单最终事实。长
 
 当旧路线图与当前代码不一致时，按以下顺序判断：
 
-1. 当前代码和测试。
-2. 本目录中标记为“当前可用”的说明。
-3. [Runtime 撮合引擎架构](../runtime-matching-engine.md)。
-4. [策略引擎实现流程规划](../strategy-engine-implementation-plan.md)。
-5. [聚宽研究报告](../聚宽.md)和其他设计研究。
+1. 根 `AGENTS.md` 的安全约束。
+2. 当前代码和测试。
+3. [Runtime 执行边界](../runtime-boundaries.md)和本目录中标记为“当前可用”的说明。
+4. [Runtime 撮合引擎架构](../runtime-matching-engine.md)与带日期的交付记录。
+5. [完整风险系统目标架构](../system-design/13-risk-system-target-architecture.md)
+   等明确标记的目标规范，仅约束未来实现，不证明当前可用。
+6. 路线图、[策略引擎实现流程规划](../strategy-engine-implementation-plan.md)、
+   [聚宽研究报告](../聚宽.md)和其他设计研究。
 
 研究报告用于提供方向，不自动成为已实现契约。

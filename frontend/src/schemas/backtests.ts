@@ -26,6 +26,10 @@ export const localStrategySchema = z
     path: z.string(),
     sizeBytes: z.number(),
     sourceSha256: z.string(),
+    strategyConfig: z.record(
+      z.string(),
+      z.union([z.string(), z.number(), z.boolean(), z.null()]),
+    ).default({}),
     syntaxError: z
       .object({
         column: z.number().nullable(),
@@ -40,6 +44,36 @@ export const localStrategySchema = z
 export const localStrategiesResponseSchema = z
   .object({ strategies: z.array(localStrategySchema) })
   .catchall(z.unknown())
+
+export const playgroundDefaultsSchema = z.object({
+  cost: z.record(z.string(), z.number()),
+  execution: z.record(z.string(), z.unknown()),
+  futures: z.record(z.string(), z.unknown()).nullable(),
+  intervals: z.array(z.enum(['1m', '5m', '15m', '1h', '4h', '1d'])),
+  market: z.enum(['spot', 'futures']),
+  profile: z.string(),
+  risk: z.record(z.string(), z.number()),
+}).catchall(z.unknown())
+
+export const strategyRunsResponseSchema = z.object({
+  runs: z.array(z.object({
+    createdAt: z.string(),
+    draft: z.boolean(),
+    initialCapital: z.number(),
+    interval: z.string(),
+    marketType: z.string(),
+    range: z.object({ start: z.string(), end: z.string() }),
+    runId: z.string(),
+    runKind: z.string(),
+    scenarioKey: z.string(),
+    sourcePath: z.string(),
+    sourceSha256: z.string(),
+    status: z.string(),
+    symbol: z.string(),
+    taskId: z.string(),
+    updatedAt: z.string(),
+  }).catchall(z.unknown())),
+}).catchall(z.unknown())
 
 export const backtestTaskCreatedSchema = z
   .object({

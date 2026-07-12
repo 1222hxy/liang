@@ -331,8 +331,7 @@ class FuturesExchangeAdapter:
         kwargs = {"symbol": symbol} if symbol else {}
         rows = to_jsonable(self._client().rest_api.position_information_v3(**kwargs).data())
         rows = rows if isinstance(rows, list) else []
-        positions = [normalize_futures_position(item) for item in rows]
-        return [p for p in positions if p["positionAmt"] != 0]
+        return [normalize_futures_position(item) for item in rows]
 
     def open_orders(self, *, symbol: str) -> list[dict[str, Any]]:
         rows = to_jsonable(self._client().rest_api.current_all_open_orders(symbol=symbol).data())

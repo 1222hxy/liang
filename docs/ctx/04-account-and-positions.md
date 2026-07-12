@@ -113,6 +113,13 @@ maint_margin = Σ per-symbol bracket maintenance margin
 ctx.positions.list()
 ctx.positions.get(symbol=None, side=None)
 ctx.positions.net_exposure(quote_asset="USDT")
+ctx.positions.config(symbol=None)
+ctx.positions.set_leverage(leverage, symbol=None)
+ctx.positions.target_quantity(quantity, symbol=None, **order_options)
+ctx.positions.target_value(value, symbol=None, **order_options)
+ctx.positions.target_percent(percent, symbol=None, **order_options)
+ctx.positions.target_portfolio(targets, leverage=None, tags=())
+ctx.positions.close(symbol=None, tags=())
 ```
 
 `get()` 返回 `PositionView | None`：
@@ -162,6 +169,50 @@ signed quantity * mark price
 
 当前实时 Provider 可以保存 adapter 返回的同 symbol 多条仓位，但 `get()` 只返回
 第一个符合 symbol/side 的 view，尚不是完整多账户 PositionRegistry。
+
+### 3.1 动态仓位命令
+
+`ctx.positions` 的查询部分仍是只读快照；写操作是受控命令，不会直接修改
+Provider。所有 `target_*()` 和 `close()` 都先计算当前 signed quantity 与目标值
+的差额，再创建 `OrderIntent` 交给 `ctx.orders`。因此它们仍经过相同的风险校验、
+撮合、交易所 adapter、安全确认和订单审计。
+
+```python
+# BTC 目标名义价值为当前账户权益的 40%，使用该 symbol 的 5x 初始杠杆。
+ctx.positions.set_leverage(5, "BTCUSDT")
+ticket = ctx.positions.target_percent(
+    0.40,
+    "BTCUSDT",
+    tags=["rebalance", "btc"],
+)
+
+# 空头使用负目标；0 表示平仓。
+ctx.positions.target_percent(-0.20, "ETHUSDT", leverage=3)
+ctx.positions.close("BTCUSDT")
+```
+
+目标比例定义为 signed notional / 当前 `ctx.account.equity`，杠杆只决定初始保证金
+和风险上限，不会再次放大目标名义价值。`target_*()` 返回 `OrderTicket | None`：
+已经处于目标时返回 `None`；返回 Ticket 只代表订单已提交/接受，不代表已成交。
+
+同一 symbol 存在活动订单时，目标命令会拒绝再次计算，要求策略先等待成交或调用
+`ctx.orders.cancel_all(symbol)`。这一约束避免异步成交环境中使用旧仓位快照连续提交
+重复调仓单。杠杆变更同样禁止与该 symbol 的活动订单并发。`target_portfolio()` 先
+提交减仓，再提交增仓，并按 symbol 保持确定性；实际成交仍是异步的，组合风控可以
+在减仓成交前保守拒绝增仓，策略下一次决策再继续即可。
+
+`set_leverage()` 是逐 symbol 配置命令：
+
+- K 线回测更新后续成交杠杆；已有仓位会按当前 mark 重新计算初始保证金；
+- demo/live 通过 exchange adapter 的 `change_leverage` 能力提交，仍受 live 显式确认和
+  `LIANG_LIVE_MAX_LEVERAGE` 限制；
+- dry-run 只更新模拟配置，不发送网络写请求；
+- L1 observed-liquidity 后端当前只接受 1x，其他值明确抛出能力错误；
+- 配置变化写入 runtime event，并进入回测 checkpoint 的订单网关状态。
+
+`ctx.positions.config(symbol)` 返回 `PositionConfigView(symbol, leverage,
+margin_mode, updated_at)`。有交易所仓位快照且没有本轮新配置时，以快照为准；提交
+动态配置后，以新配置为准，直到后续同步确认。
 
 ## 4. 字段语义
 

@@ -1,9 +1,10 @@
 # `ctx` 契约演进路线
 
-> 近期 A–F 工程实施已经按
+> 基线更新：2026-07-12。近期 A–F 工程实施已经按
 > [11-delivery-plan-funding-to-contract-closure.md](./11-delivery-plan-funding-to-contract-closure.md)
-> 完成。本文继续作为长期架构路线；两者冲突时，以当前代码、测试和
-> A–F 实施文档中的明确验收边界为准。
+> 完成，后续研究工作台阶段见 [12](./12-delivery-plan-research-workbench-completion.md)。
+> 本文继续作为长期架构路线；冲突时以当前代码、测试、
+> [`runtime-boundaries.md`](../runtime-boundaries.md) 和后续交付记录为准。
 
 L1 采集、历史观察流动性撮合、实时模拟、Demo/Live user stream、合约账务与
 Shadow 的专项能力矩阵和验收顺序见
@@ -55,6 +56,8 @@ Shadow 的专项能力矩阵和验收顺序见
 - 旧订单快照防终态回退、异常成交累计量钳制和审计；
 - `OrderTicket.accepted` 已统一为“只有确定 `REJECTED` 才为 False”；
 - `ctx.state` 与 JSON 可序列化写入边界；
+- Bar runtime 严格 JSON checkpoint/resume，覆盖单/多标的、脚本 façade、账户、订单、
+  scheduler/dispatcher cursor、报告前缀和审计事件；
 - `context.g` 已代理 `ctx.state`；
 - `run_daily/weekly/monthly` 已按 UTC bar event time 跨点触发；
 - `ctx.on("fill" | "order_update", callback)` 与三后端共享 dispatcher；
@@ -79,8 +82,10 @@ Shadow 的专项能力矩阵和验收顺序见
 - 实时 user stream、断线补偿、跨进程恢复和完整订单发现未接入；
 - 原生 `prepare()` 生命周期仍未跨后端统一；
 - `ctx.log/environment/risk/portfolio/accounts` 尚未成为原生对象；
-- `ctx.state` 尚未 checkpoint、版本化或跨进程恢复；
-- scheduler 尚未实现 live misfire policy 和 occurrence 持久化；
+- `ctx.state` 已进入 Bar checkpoint，但尚无显式用户 schema migration、任务落盘或
+  Demo/Live 跨进程恢复；
+- scheduler 已有 `skip`/`fire_once` misfire 与 Bar checkpoint occurrence cursor，
+  尚无 live durable watermark 和重启恢复；
 - L1 回调仍按 bar close 单次派发，不是 tick 级派发；
 - 财务值仍为 `float`；
 - 回测历史 funding、maintenance margin 和 liquidation 已完成；ADL、逐仓独立钱包
@@ -200,8 +205,9 @@ shutdown
 
 ## 8. 阶段 F：状态、日志和调度
 
-**当前进度：内存 `ctx.state`、`context.g` 代理和 UTC
-`run_daily/weekly/monthly` 已完成；持久化、日志和 misfire 待完成。**
+**当前进度：严格 JSON `ctx.state`、`context.g` 代理、UTC
+`run_daily/weekly/monthly`、`skip`/`fire_once` misfire 和 Bar checkpoint/resume
+已完成；任务/live 持久化与结构化日志待完成。**
 
 交付：
 
@@ -216,8 +222,9 @@ ctx.scheduler
 - `context.g` 代理 `ctx.state`；【已完成】
 - 全局 `log` 代理 `ctx.log`；
 - `run_daily/weekly/monthly` 代理 scheduler；【已完成】
-- occurrence ID、misfire policy 和事件时间调度；
-- state schema/version 和受控序列化。
+- occurrence cursor、misfire policy 和事件时间调度；【Bar 已完成】
+- 受控序列化；【Bar 已完成】
+- state schema migration 与 live durable occurrence watermark。【待完成】
 
 验收：
 
@@ -383,7 +390,7 @@ liquidation 已完成，bar 引擎当前明确为 cross；完整 isolated、ADL/
 
 ## 16. 不应提前做的事
 
-- 在 EventLog 前实现复杂 checkpoint；
+- 把当前 Bar checkpoint 误当成 task/live 持久恢复；
 - 在统一 Clock 前继续扩展独立跨数据源或 partial bar；
 - 在 AccountRegistry 前伪造多账户 portfolio；
 - 在 user stream/reconcile 前宣称实时订单状态完整；

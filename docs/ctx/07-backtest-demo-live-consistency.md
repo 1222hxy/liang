@@ -432,7 +432,7 @@ bar 模型，并为后续 isolated USD-M 模型提供所需原始数据，不要
 | 用户数据流 | Futures user data stream | 未接入 runtime | 只能轮询，不能保证完整事件顺序和及时性 |
 | bar 级 maintenance/liquidation | funding + mark-price K 线 + bracket | cross-margin 计算、bar 内保守触发、费用和事件已实现 | 不等于 isolated、部分清算或 venue 逐事件回放 |
 | 多 symbol bar 组合 | 多 symbol K 线/funding/mark/bracket | 数据因果对齐、订单、共享账户、组合投影和报告已实现 | L1 replay 与 demo/live session 仍为单 symbol |
-| Scheduler 数据 | 内部 event clock/checkpoint | 不依赖 venue | daily/weekly/monthly 已按事件时间运行；仍缺 occurrence ID、misfire 状态和持久化 |
+| Scheduler 数据 | 内部 event clock/checkpoint | 不依赖 venue | daily/weekly/monthly 已按事件时间运行；Bar checkpoint 保存 occurrence cursor 并支持 `skip`/`fire_once` misfire，仍缺 live 持久化与重启恢复 |
 
 ### 14.3 当前本地数据实况
 

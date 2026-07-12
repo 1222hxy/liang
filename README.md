@@ -1,5 +1,8 @@
 # Liang
 
+> 文档总入口见 [`docs/README.md`](docs/README.md)。遇到实现、路线图和历史材料
+> 相互冲突时，按该页的真相优先级判断。
+
 Automated quantitative research workbench for data preparation, strategy
 experiments, backtests, validation, scheduled tasks, risk monitoring, and
 report audit. The active web frontend is intentionally not a manual spot or
@@ -116,7 +119,7 @@ Each of the `[backend]`, `[collector]`, and `[frontend]` sections accepts:
 | Key | Default | Purpose |
 | --- | --- | --- |
 | `enabled` | `true` | Whether the manager controls this service. |
-| `host` / `port` | `127.0.0.1` / `8000`,`8010`,`7586` | Address the service must open to count as ready. |
+| `host` / `port` | `127.0.0.1` / `8000`,`8010`,`7584` | Address the service must open to count as ready. |
 | `kill_on_port_conflict` | `false` | If the port is already open, terminate the owner before starting. When `false`, an open port is treated as an external service and left alone. |
 | `disable_auto_restart` | `false` | Opt out of automatic restart for this service (see below). |
 | `start_timeout_seconds` | `25` | How long to wait for the port to open before failing the start. |
@@ -185,8 +188,9 @@ Backend data and execution boundaries are:
   host serves the same production stream payloads and is reachable in environments
   where `fstream.binance.com` is blocked.
 
-Automated execution must read the account's actual position mode and preserve
-the adapter contract. Orders require `confirm=true`; live writes additionally
+Automated execution reads the account's actual position mode. The current
+order-enabled runtime supports one-way mode only and fails closed when the venue
+reports hedge mode or an unknown mode. Orders require `confirm=true`; live writes additionally
 require the live confirmation phrase and configured safety limits. Live mode is
 off by default.
 

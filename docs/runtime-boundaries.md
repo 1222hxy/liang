@@ -83,6 +83,26 @@ The shared futures config/result finalizer lives in
 - Capability differences are enforced before adapter submission. Adding the
   bar-only trailing type does not widen the demo/live or L1 surfaces.
 
+## Position command contract
+
+- `ctx.positions` combines read-only position views with controlled commands:
+  `config`, `set_leverage`, `target_quantity`, `target_value`,
+  `target_percent`, `target_portfolio`, and `close`.
+- Target commands never mutate a provider directly. They calculate a signed
+  delta and submit an `OrderIntent` through the normal order, risk, matching,
+  adapter-safety, and audit path. An `OrderTicket` is still not a fill.
+- A target or leverage change is rejected while the symbol has active orders,
+  preventing repeated targets from stale position snapshots.
+- `target_portfolio` submits reductions before increases in deterministic
+  symbol order. Risk remains conservative and may defer an increase until a
+  reduction actually fills.
+- Bar replay can update per-symbol leverage and checkpoints the configuration.
+  Demo/live delegates leverage changes to the exchange adapter, including live
+  confirmation and configured leverage limits. Observed L1 currently accepts
+  only 1x and rejects wider leverage explicitly.
+- A per-order leverage value must match the effective position configuration;
+  it is not an implicit venue leverage-change request.
+
 ## Checkpoint and scheduler contract
 
 - `ctx.state` is the strategy-owned persistence boundary. It accepts only

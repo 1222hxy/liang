@@ -90,6 +90,7 @@ def snapshot_account(account: FuturesAccount) -> dict[str, Any]:
         "multiSymbolMode": account.multi_symbol_mode,
         "legacySymbol": account._legacy_symbol,
         "walletBalance": account.wallet_balance,
+        "leverageBySymbol": dict(sorted(account.leverage_by_symbol.items())),
         "positions": {
             symbol: asdict(position)
             for symbol, position in sorted(account.positions.items())
@@ -125,6 +126,11 @@ def restore_account(account: FuturesAccount, snapshot: Mapping[str, Any]) -> Non
         raise ValueError("checkpoint account positions must be an object")
 
     account.wallet_balance = float(state["walletBalance"])
+    account.leverage_by_symbol.clear()
+    account.leverage_by_symbol.update({
+        str(symbol): float(value)
+        for symbol, value in dict(state.get("leverageBySymbol") or {}).items()
+    })
     account._legacy_symbol = str(state.get("legacySymbol") or "")
     account.positions.clear()
     account.positions.update({

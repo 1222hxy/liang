@@ -209,7 +209,7 @@ OrderIntent
 | --- | --- | --- | --- |
 | RUN-01 | 原生策略生命周期 | **可用** | `RuntimeStrategy.prepare`、`on_bar(ctx)` 运行在标准 runtime。 |
 | RUN-02 | 受控脚本策略加载 | **有限** | script façade 提供聚宽式入口及受限 imports/builtins；不是通用安全沙箱。 |
-| RUN-03 | 构建只读决策上下文 | **可用** | `ctx.data/account/positions/orders/state/scheduler/universe/params/now/index`。 |
+| RUN-03 | 构建受控决策上下文 | **可用** | `ctx.data/account` 为只读投影；`positions/orders/universe` 的命令仍经过风险、执行和审计边界。 |
 | RUN-04 | 严格 JSON 策略状态快照与恢复 | **可用** | `ctx.state` 拒绝非 JSON 值；snapshot/restore 是 detached 且原位恢复，脚本 `g` 同步纳入 checkpoint。 |
 | RUN-05 | 参数注入 | **可用** | `ctx.params` 向策略暴露运行参数；当前未强制不可变。 |
 | RUN-06 | 静态候选池声明 | **可用** | universe 在数据加载前声明，运行中不可任意拉取未声明标的。 |
@@ -224,12 +224,15 @@ OrderIntent
 | RUN-15 | 标准订单状态机 | **可用** | 统一 DRAFT、SUBMITTING、ACCEPTED、WORKING、PARTIALLY_FILLED、FILLED、CANCELED、REJECTED、EXPIRED、UNKNOWN。 |
 | RUN-16 | 订单、成交、成本查询 | **可用** | `OrdersFacade` 可下单、取消、查活动单/成交、估算成本及生成 ID。 |
 | RUN-17 | 统一订单意图校验 | **可用** | 检查类型组合、数量/价格/trigger、position side 与 capability。 |
-| RUN-18 | 运行时风险预检 | **有限** | `BacktestRiskEngine` 覆盖订单数、仓位/总敞口等；线上动态风险未闭环。 |
+| RUN-18 | 运行时风险预检 | **有限** | Bar/L1/Live gateway 都有不可绕过的预检；覆盖订单数、仓位/总敞口、杠杆一致性等，但尚无公开 `ctx.risk` 视图和完整线上动态风险。 |
 | RUN-19 | 日/周/月 UTC 调度 | **可用** | Scheduler 基于 bar event time 触发，支持 occurrence 语义。 |
 | RUN-20 | Bar scheduler occurrence checkpoint 与 misfire 策略 | **可用** | checkpoint 保存 occurrence cursor；`skip` / `fire_once` 对数据 gap 生成 `MISFIRE` 审计事件，未指定时保持 catch-up 兼容行为。 |
 | RUN-21 | 结构化策略日志 | **有限** | façade 已有 log 与报告日志；没有统一日志 schema、关联 ID 和外部收集。 |
 | RUN-22 | `ctx.clock` 与环境能力声明 | **设计中** | 仍需统一事件时间、可见时间、市场和模式能力。 |
 | RUN-23 | Live scheduler durable checkpoint 与 misfire 恢复 | **缺失** | 当前 scheduler checkpoint 只存在于调用者持有的 Bar snapshot；无持久 occurrence watermark、restart workflow 或 venue reconcile 门。 |
+| RUN-24 | 目标仓位与组合命令 | **可用** | `ctx.positions.target_quantity/value/percent/portfolio/close` 只生成正常 `OrderIntent`；活动订单存在时拒绝基于旧快照重复调仓。 |
+| RUN-25 | 逐 symbol 动态杠杆 | **有限** | Bar 可配置并 checkpoint；Demo/Live 经 adapter 和 live 上限；L1 明确只支持 1x。 |
+| RUN-26 | 脚本策略运行配置声明 | **可用** | 顶层 `set_strategy_config` 声明 market/leverage/margin mode/仓位与总敞口上限，Playground 和正式回测读取同一契约。 |
 
 ## 8. 历史回测、验证与研究报告
 
@@ -353,17 +356,18 @@ OrderIntent
 | LIV-09 | 归一化 user order/fill/account/position event | **缺失** | 尚无从 WebSocket 增量进入领域状态机的 adapter 边界。 |
 | LIV-10 | user event 去重、乱序合并 | **缺失** | 需使用 event/trade ID、水位和单调终态规则。 |
 | LIV-11 | WS 增量与 REST 快照同步屏障 | **缺失** | 重连、初始化、gap 后尚不能证明本地账与 venue 一致。 |
-| LIV-12 | reconcile 前仅允许撤单/减仓/平仓 | **缺失** | 需成为 session 状态机的硬性风险门。 |
+| LIV-12 | 首次风险快照门 | **有限** | 账户/仓位未同步时新订单以 `risk-snapshot-unavailable` 拒绝；重连/user-stream gap 后的完整 reconcile 状态机仍缺失。 |
 | LIV-13 | 启动后收编既有 venue 订单 | **缺失** | 当前 client→venue 映射不持久，重启后不能安全恢复。 |
 | LIV-14 | checkpoint 与 EventLog 恢复 | **缺失** | 需持久策略 state、订单映射、去重水位、账户快照、scheduler/stale 状态。 |
 | LIV-15 | 公共行情 stale/gap 风险门 | **缺失** | L1 collector 能检测 depth gap，但 live execution session 尚未消费这类健康状态。 |
 | LIV-16 | 用户流断线风险门 | **缺失** | 应在断线/reconciling 时拒绝新增风险。 |
-| LIV-17 | 动态账户风险限额 | **缺失** | 需覆盖单单、净/总敞口、订单数、杠杆、可用余额、MMR、日损失、回撤。 |
+| LIV-17 | 动态账户风险限额 | **有限** | 已覆盖活动订单数、可配置单单限额、单品种/账户总敞口占权益和杠杆一致性；可用余额/MMR、日损失、回撤仍缺失。 |
 | LIV-18 | 执行速率与异常熔断 | **缺失** | 需覆盖下撤单速率、重复意图、UNKNOWN 积压、ACK/fill 延迟、429/418/超时。 |
 | LIV-19 | kill switch | **缺失** | 应能原子停止新风险、撤单/减仓策略可配置并留下审计事件。 |
 | LIV-20 | 实时 L1 本地模拟 session | **缺失** | 采集器与历史 matcher 尚未连接为常驻 event loop；默认仍应是 simulated gateway。 |
 | LIV-21 | Demo/Live 与本地 L1 shadow 对照 | **缺失** | 尚无同一命令同时记录 venue truth 与 local expected fills 的比较管线。 |
 | LIV-22 | 多标的 demo/live 组合会话 | **缺失** | 当前 live/L1 session 单 symbol；bar runtime 的多标的能力不能直接外推。 |
+| LIV-23 | Session 退出/故障订单清理 | **有限** | 正常停止、策略异常和同步异常会尝试 adapter 全撤并记录 safety event；歧义撤单不冒充成功，但尚不是持久 kill switch。 |
 
 ## 11. 本地持久化、运维和可观测性
 

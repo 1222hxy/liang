@@ -47,6 +47,14 @@ class MarkPriceDataUnavailableError(RuntimeError):
     """Historical mark-price bars are unavailable or incomplete."""
 
 
+class WarehouseCoverageError(RuntimeError):
+    """One or more requested warehouse ranges remain incomplete."""
+
+    def __init__(self, symbol: str, missing_ranges: list[list[int]]):
+        super().__init__(f"Warehouse remains incomplete for {symbol}: {missing_ranges}")
+        self.missing_ranges = missing_ranges
+
+
 class PublicKlineAdapter(Protocol):
     """Swappable boundary for public historical OHLCV pages."""
 
@@ -950,9 +958,7 @@ def load_multi_symbol_market_data(
                 root=output_dir / "bars", market=warehouse_market,
             )
             if collected["missingRanges"]:
-                raise ValueError(
-                    f"Warehouse remains incomplete for {symbol}: {collected['missingRanges']}"
-                )
+                raise WarehouseCoverageError(symbol, collected["missingRanges"])
             bars = load_bars(
                 symbol, interval, start_time, end_time,
                 root=output_dir / "bars", market=warehouse_market,
@@ -982,6 +988,9 @@ def load_multi_symbol_market_data(
         item: dict[str, Any] = {
             "bars": bars,
             "klineFiles": [str(path.as_posix()) for path in paths],
+            "warehouseFetched": bool(
+                use_warehouse and collected.get("requestedGaps")
+            ),
         }
         if include_funding:
             item["funding"] = fetch_funding_rates(

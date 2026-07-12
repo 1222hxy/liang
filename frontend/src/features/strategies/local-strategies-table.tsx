@@ -47,7 +47,7 @@ export function LocalStrategiesTable({ isLoading, strategies }: LocalStrategiesT
       header: ({ column }) => <SortableTableHeader column={column} label="策略" />,
       cell: ({ row }) => (
         <div className="max-w-96">
-          <p className="truncate text-sm font-medium">{row.original.name}</p>
+          <Link to={`/strategies/${encodeURIComponent(row.original.id)}`} className="truncate text-sm font-medium hover:text-primary">{row.original.name}</Link>
           <p className="mt-0.5 truncate text-xs text-muted-foreground" title={row.original.docstring || row.original.path}>
             {row.original.docstring || row.original.path}
           </p>

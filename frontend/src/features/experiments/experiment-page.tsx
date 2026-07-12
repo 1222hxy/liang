@@ -36,6 +36,7 @@ export const experimentSchema = z.object({
   startDate: z.string().min(1, '请选择开始日期。'),
   endDate: z.string().min(1, '请选择结束日期。'),
   dataSource: z.enum(['mock', 'warehouse', 'binance-download', 'local-kline', 'l1-parquet']),
+  marketType: z.enum(['spot', 'futures']),
   datasetPath: z.string(),
   l1DatasetPath: z.string(),
   allowIncompleteData: z.boolean(),
@@ -125,14 +126,15 @@ function experimentSymbols(primarySymbol: string, universe: string) {
 
 export function buildExperimentSnapshot(data: ExperimentValues, selectedStrategy?: BacktestStrategy, selectedL1Dataset?: DatasetItem, selectedLocalStrategy?: LocalStrategy): BacktestConfigSnapshot {
   const isL1 = data.dataSource === 'l1-parquet'
+  const marketType = isL1 ? 'futures' : data.strategyMode === 'preset' && selectedStrategy?.market === 'futures' ? 'futures' : data.marketType
   const primarySymbol = (selectedL1Dataset?.symbol || data.primarySymbol).toUpperCase()
   const symbols = isL1 ? [primarySymbol] : experimentSymbols(primarySymbol, data.universe)
   const strategyName = data.strategyMode === 'local' ? selectedLocalStrategy?.name || data.sourcePath : data.strategyMode === 'inline' ? data.scriptName : selectedStrategy?.name || data.strategyId
   const snapshot: BacktestConfigSnapshot = {
     strategy: data.strategyMode === 'local'
-      ? { strategyId: `local-${selectedLocalStrategy?.id || 'strategy'}`, strategyName, interface: 'script', params: { sourcePath: data.sourcePath, leverage: data.leverage, interface: 'script' } }
+      ? { strategyId: `local-${selectedLocalStrategy?.id || 'strategy'}`, strategyName, interface: 'script', market: marketType, params: { sourcePath: data.sourcePath, market: marketType, leverage: data.leverage, interface: 'script' } }
       : data.strategyMode === 'inline'
-      ? { strategyId: 'script-strategy', strategyName, interface: 'script', params: { sourceCode: data.scriptSource, leverage: data.leverage, interface: 'script' } }
+      ? { strategyId: 'script-strategy', strategyName, interface: 'script', market: marketType, params: { sourceCode: data.scriptSource, market: marketType, leverage: data.leverage, interface: 'script' } }
       : { strategyId: data.strategyId, strategyName, strategyVersion: 'v1', params: {} },
     dataset: {
       symbol: primarySymbol,
@@ -141,12 +143,13 @@ export function buildExperimentSnapshot(data: ExperimentValues, selectedStrategy
       startTime: data.startDate,
       endTime: data.endDate,
       dataSource: data.dataSource,
+      marketType,
       allowIncompleteData: isL1 ? data.allowIncompleteData : false,
       ...(isL1 ? { datasetId: data.l1DatasetPath, dataPath: data.l1DatasetPath } : {}),
       ...(data.dataSource === 'local-kline' ? { datasetId: data.datasetPath, dataPath: data.datasetPath } : {}),
     },
-    capital: { initialBalance: data.initialCapital, quoteCurrency: 'USDT', maxTotalExposurePercent: 100 },
-    cost: { makerFeeRate: data.makerFee, takerFeeRate: data.takerFee, slippageModel: isL1 ? 'observed' : 'fixed', buySlippageRate: isL1 ? 0 : data.slippage, sellSlippageRate: isL1 ? 0 : data.slippage },
+    capital: { initialBalance: data.initialCapital, quoteCurrency: 'USDT', maxTotalExposurePercent: 1 },
+    cost: { makerFeeRate: data.makerFee, takerFeeRate: data.takerFee, slippageModel: isL1 ? 'observed' : 'percent', buySlippageRate: isL1 ? 0 : data.slippage, sellSlippageRate: isL1 ? 0 : data.slippage },
     execution: isL1
       ? { matchingMode: 'l1_observed', signalPriceModel: 'market_event_or_bar_close', fillPriceModel: 'observed_bbo_and_trade', executionDelayBars: 0, submitLatencyMs: data.submitLatencyMs, cancelLatencyMs: data.cancelLatencyMs, visibleQueueMultiplier: data.visibleQueueMultiplier, positionMode: 'one_way', allowPartialFill: true }
       : { matchingMode: 'bar', signalPriceModel: 'current_close', fillPriceModel: 'next_open', executionDelayBars: 1, orderType: 'market', allowPartialFill: false },
@@ -203,6 +206,7 @@ export function ExperimentPage() {
       startDate: params.get('startDate') || isoDate(-7),
       endDate: params.get('endDate') || isoDate(-1),
       dataSource: 'warehouse',
+      marketType: 'spot',
       datasetPath: requestedDatasetPath,
       l1DatasetPath: '',
       allowIncompleteData: false,
@@ -295,6 +299,7 @@ export function ExperimentPage() {
     const rawSymbols = Array.isArray(dataset.symbols) ? dataset.symbols.map(String) : []
     const primarySymbol = stringValue(dataset.symbol) || rawSymbols[0] || 'BTCUSDT'
     const rawDataSource = stringValue(dataset.dataSource)
+    const marketType: ExperimentValues['marketType'] = stringValue(dataset.marketType).toLowerCase() === 'futures' ? 'futures' : 'spot'
     const dataSource: ExperimentValues['dataSource'] = rawDataSource === 'l1-parquet' || rawDataSource.includes('l1-observed') ? 'l1-parquet' : rawDataSource === 'warehouse' ? 'warehouse' : rawDataSource === 'binance-download' ? 'binance-download' : 'mock'
     const rawInterval = stringValue(dataset.timeframe || dataset.interval)
     const interval = ['1m', '5m', '15m', '1h', '4h', '1d'].includes(rawInterval) ? rawInterval as ExperimentValues['interval'] : '1h'
@@ -315,6 +320,7 @@ export function ExperimentPage() {
       startDate: stringValue(dataset.startTime).slice(0, 10) || isoDate(-7),
       endDate: stringValue(dataset.endTime).slice(0, 10) || isoDate(-1),
       dataSource,
+      marketType,
       datasetPath: stringValue(dataset.dataPath || dataset.datasetId),
       l1DatasetPath: stringValue(dataset.dataPath || dataset.datasetId),
       allowIncompleteData: Boolean(dataset.allowIncompleteData),
@@ -532,6 +538,9 @@ export function ExperimentPage() {
                       <FormField label="时间周期">
                         <Select value={values.interval} onValueChange={(value) => form.setValue('interval', value as ExperimentValues['interval'])}><SelectTrigger className="sm:w-48"><SelectValue /></SelectTrigger><SelectContent>{['1m', '5m', '15m', '1h', '4h', '1d'].map((interval) => <SelectItem key={interval} value={interval}>{interval}</SelectItem>)}</SelectContent></Select>
                       </FormField>
+                      <FormField label="市场">
+                        <Select value={values.marketType} onValueChange={(value) => form.setValue('marketType', value as ExperimentValues['marketType'])}><SelectTrigger className="sm:w-48"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="spot">现货</SelectItem><SelectItem value="futures">合约</SelectItem></SelectContent></Select>
+                      </FormField>
                     </>
                   )}
 
@@ -547,13 +556,13 @@ export function ExperimentPage() {
                 <>
                   <div className="grid gap-4 sm:grid-cols-2">
                     <FormField label="初始资金" htmlFor="initialCapital" error={form.formState.errors.initialCapital?.message}><Input id="initialCapital" type="number" step="100" {...form.register('initialCapital')} /></FormField>
-                    <FormField label="策略杠杆" htmlFor="leverage"><Input id="leverage" type="number" min="1" max="125" {...form.register('leverage')} /></FormField>
+                    <FormField label="策略杠杆" htmlFor="leverage"><Input id="leverage" type="number" min="1" max="125" disabled={values.marketType !== 'futures' && !isL1} {...form.register('leverage')} /></FormField>
                   </div>
                   <Separator />
                   <div className="grid gap-4 sm:grid-cols-3">
                     <FormField label="Maker 费率" htmlFor="makerFee"><Input id="makerFee" type="number" step="0.0001" {...form.register('makerFee')} /></FormField>
                     <FormField label="Taker 费率" htmlFor="takerFee"><Input id="takerFee" type="number" step="0.0001" {...form.register('takerFee')} /></FormField>
-                    <FormField label="固定滑点" htmlFor="slippage"><Input id="slippage" type="number" step="0.0001" disabled={isL1} {...form.register('slippage')} /></FormField>
+                    <FormField label="滑点比例" htmlFor="slippage"><Input id="slippage" type="number" step="0.0001" disabled={isL1} {...form.register('slippage')} /></FormField>
                   </div>
 
                   {isL1 ? (

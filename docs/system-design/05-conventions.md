@@ -1,134 +1,96 @@
-# 05 · 约束、规范与工作流（Conventions）
+# 05 · 工程约束与约定
 
-> **每次动手前扫一遍。** 这里是不可协商的硬约束 + 编码/目录/测试规范。违反硬约束的改动一律不接受。
+最后核对：2026-07-12
 
----
+`AGENTS.md` 优先于本文。本文把当前仓库约定展开为实施检查项。
 
-## 1. 硬约束【约束 · 最高优先级】
+## 1. 交易与安全
 
-来源：`AGENTS.md`、`README.md` Safety Notes、`.gitignore`。
+- 所有交易所访问经过可替换 adapter；以 `venue + market + mode` 解析。
+- 支持 `backtest`、`demo`、`live`，默认 `demo`；上层不能硬编码 Demo 或 Binance。
+- Live 默认关闭。没有显式 mode、enable、正确确认短语、每次写确认、notional 和
+  leverage 上限时必须 fail closed。
+- 未经用户显式授权，不主动连接 live 主网、不读取真实凭证、不提交真实订单。
+- `backtest` mode 不得创建网络 exchange adapter。
+- 策略、API 或前端不能绕过 adapter、安全门、风险预检或订单状态对账。
+- 订单提交返回不是最终成交事实；Demo/Live 最终状态来自 venue 事件或对账。
 
-### 1.1 只连 Demo / 公共端点
-- **下单/账户只走 `https://demo-api.binance.com`**（`DEMO_REST_BASE_URL`，`cli.py:25`）。
-- **禁止**：实盘交易、主网下单、真实账户接入。除非用户**显式变更项目范围**（`AGENTS.md:8`）。
-- 公共行情走 `data-api.binance.vision`/`api.binance.com`；历史数据走 `data.binance.vision`。
-- 前端**绝不**直连 Binance，一切经本地 `/api`、`/ws`（`docs/binance_interface_coverage.md:67`）。
+## 2. 凭证和本地产物
 
-### 1.2 凭证
-- 只用 `BINANCE_DEMO_API_KEY` / `BINANCE_DEMO_API_SECRET`。
-- 老名字 `BINANCE_TESTNET_*` 已废弃、代码忽略（`README.md:53`）。
-- 来源：`.env`（git 忽略）或 Windows 用户级环境变量。已加载的 Windows 环境变量**优先**于 `.env` 同名项。
-- **绝不硬编码、绝不提交、绝不打印密钥**。`/api/health` 只回 bool，不回密钥（`api.py:193`）。
+允许提交 `.env.example` 的空占位符；禁止提交或打印：
 
-### 1.3 下单二次确认
-- `POST /api/orders/place` 与 `/cancel-all` 必须 `confirm=true`，否则 `400`（`api.py:804`,`:833`）。
-- 不得在前端绕过「Demo 确认」勾选（`App.vue:1436`）。
-
-### 1.4 永不入库
-`.gitignore` 已忽略，**不要强加**：
-`.venv/`、`__pycache__/`、`.env`、`.env.*`（除 `.env.example`）、`*.log`、
-`data/`、`reports/`、`frontend/node_modules/`、`frontend/dist/`、
-`cmd/workbench-manager/frontend/{node_modules,dist}/`、各类缓存。
-
----
-
-## 2. 环境与命令规范【约束】
-
-来源 `AGENTS.md`：
-- **永远用项目虚拟环境跑 Python**。Windows：`.\.venv\Scripts\python.exe`。
-- 装依赖：`.\.venv\Scripts\python.exe -m pip install -r requirements.txt`。
-- 依赖声明只放 `requirements.txt`（Python）/ `frontend/package.json`（前端）/ `go.mod`（Go）。
-- 归档的 HftBacktest 不在默认依赖中，不作为日常开发环境安装项。
-
-常用命令速查：
-```powershell
-# 后端
-.\.venv\Scripts\python.exe -m uvicorn liang.api:app --host 127.0.0.1 --port 8000
-# 前端
-cd frontend; npm install; npm run dev
-# CLI
-.\.venv\Scripts\python.exe -m liang ping|ticker|account|balances|open-orders|test-order|place-order|backtest ...
-# 测试
-.\.venv\Scripts\python.exe -m pytest
-# 构建管理器
-.\build_workbench_manager.ps1
+```text
+.env  API keys/secrets  account identifiers  *.log
+.venv/  __pycache__/  caches  node_modules/  dist/
+data/  reports/  local task/session artifacts
 ```
 
----
+Demo 与 live 凭证使用独立环境变量，不能自动回退、复用或迁移旧变量。
 
-## 3. 编码规范【现状 · 从代码归纳】
+## 3. Python
 
-### Python
-- 全量类型注解，`from __future__ import annotations` 风格；`dict[str, Any]` 等 PEP585 泛型。
-- Pydantic DTO 用 `alias` 做 camelCase↔snake_case；**前端一律 camelCase**。
-- 错误统一经 `_http_error()`→`HTTPException(detail=...)`；捕获具体异常类型，不裸 `except`。
-- Binance 公共 REST **只经** `BinancePublicRestGateway`；Demo 调用**只经** `build_client()`。
-- 响应**先规范化再返回**（`normalize_*`），不把 SDK 原始对象直接抛给前端。
+- Windows 一律使用 `.\.venv\Scripts\python.exe`。
+- 依赖声明保存在根 `requirements.txt`，安装命令为
+  `.\.venv\Scripts\python.exe -m pip install -r requirements.txt`。
+- 使用完整类型注解和 PEP 585 泛型；边界对象优先 dataclass/Pydantic/Protocol。
+- 捕获具体异常；API 错误走统一转换，不能用裸 `except` 吞掉问题。
+- JSON 必须拒绝 NaN/Infinity 和不可序列化对象；路径输入必须限定在允许根目录。
+- 新策略生命周期、订单、撮合、风险和执行功能只进入 `engine/runtime/`。
 
-### Vue / JS
-- Vue 3 `<script setup>`；状态用 `ref/reactive/computed`，**无 Pinia**。
-- HTTP **只经** `src/api.js` 的 `apiGet/apiPost/...`，不散落 `fetch`。
-- 金额/数量按交易规则取整：`roundDownStep`/`roundDownPrecision`（`App.vue:1146`）。
-- 文案中文；数值/时间用 `formatNumber/formatPrice/formatTime` 等统一格式化函数。
+## 4. API 与 adapter
 
-### Go
-- 每个 `ManagedService`/`service` 用 `sync.Mutex` 保护共享状态。
-- 子进程 Windows 下隐藏窗口（`hideCommandWindow`）；kill 用 `taskkill /T /F`。
-- 路径/命令解析支持 `{root}/{host}/{port}` 占位。
+- 前端 JSON 使用 camelCase，后端内部可以 snake_case；转换集中在 DTO/normalize 边界。
+- 不向浏览器暴露 Binance SDK 对象、原始异常、密钥值或本机绝对路径。
+- HTTP 路由、前端 endpoint、Zod schema、领域类型和测试必须同步修改。
+- Adapter 实现可以知道 Binance endpoint/字段；runtime、策略和产品 UI 不可以。
+- 公共行情读取与 signed account/order write 是不同权限边界，文档必须明确区分。
 
-### 通用注释规范
-- 默认**不写注释**；只在「为什么非显而易见」时写一行（隐藏约束、坑、变通）。
-- 不写解释「做什么」的注释（好命名自解释），不写引用当前任务/调用方的注释。
+## 5. React 前端
 
----
+- 活跃前端是 React 19 + TypeScript；旧 Vue 代码只在 `archive/`，不得继续开发。
+- API 路径集中在 `frontend/src/lib/api/`，schema 集中在 `frontend/src/schemas/`。
+- 远端状态使用 TanStack Query；表单使用 React Hook Form + Zod；不要散落裸 fetch。
+- 产品是研究控制台，不新增人工交易票、盘口盯盘、调杠杆或一键平仓入口。
+- 回测成交只读展示；任何自动执行能力仍由后端配置和安全门决定。
+- UI 修改至少运行 typecheck、lint、unit test 和 build；关键流程再跑 Playwright。
 
-## 4. 目录与命名约定【现状】
+## 6. Go 编排
 
-见 [00 目录速查](./00-overview.md#6-一眼看懂改一个东西要动哪些文件) 与 [02 回测目录](./02-backtest.md#7-目录与命名约定现状--约束)。要点：
-- 数据集：`data/binance/klines/<SYMBOL>/<INTERVAL>/`、`data/hft/<SYMBOL>-*.npz`、`data/csv/klines/`。
-- 报告：`reports/backtests/*.json`（规范化，UI 消费）、`reports/hft-raw/*`（原始）。
-- 报告文件名含策略与回放参数，避免互相覆盖。
-- 客户端路径经 `_path_for_client` 转相对路径，不泄漏绝对路径。
+- GUI/TUI 共用逻辑放在 `internal/manager/`，入口层只做展示和交互。
+- `config.toml` 是服务默认地址和命令的事实源。
+- 端口冲突默认不杀进程；终止 owner 必须由显式配置授权。
+- Windows 进程组、停止 timeout、端口释放、重启退避和 crash loop 必须有测试。
 
----
+## 7. 数据、报告与 runtime
 
-## 5. 测试【现状 · 约束】
+- `data/` 和 `reports/` 是本地产物；API 只能返回受控的客户端相对标识。
+- 报告契约是规范化 `BacktestAnalysisReport`，不是任一引擎的原始输出。
+- L1 结果只能声明 L1 可观察能力，不能暗示 L2 扫档、隐藏量或真实队列位置。
+- Runtime checkpoint 是严格 JSON 数据快照，不等于任务持久化或 Live 恢复已经完成。
+- 设计中、有限可用、兼容冻结和当前可用必须在代码注释/文档中明确区分。
 
-- 框架：`pytest==9.1.1`；配置 `pytest.ini`（`testpaths=tests`，`--basetemp=.tmp/pytest`，禁用 cacheprovider）。
-- 现有：`tests/test_api.py`（路由）、`tests/test_backtest_helpers.py`（回测辅助）。
-- **【约束】** 改后端**必须** `pytest` 全绿；新增路由/schema 字段应补测试。
-- 前端无自动化测试 → **UI 改动需手动在浏览器验证**金路径与边界（起 dev server 实际点一遍）。
+## 8. 测试基线
 
----
+```powershell
+# 根目录
+.\.venv\Scripts\python.exe -m pytest
+.\.venv\Scripts\python.exe scripts\check_docs.py
+go test ./...
 
-## 6. 契约同步纪律【约束】
+# frontend/
+npm run typecheck
+npm run lint
+npm run test
+npm run build
+```
 
-后端与前端共享隐式契约，改一侧必须核对另一侧：
+根据改动范围选择测试，但共享契约、runtime、live safety、文件安全和用户工作流需要扩大
+覆盖。不要用 mock 成功结果替代关键失败路径测试。
 
-| 改了什么 | 必须同步 |
-|---|---|
-| 新增/改 REST 路由或字段 | `frontend/src/api.js` 调用点 + 消费该字段的组件 |
-| 改 `normalize_*` 输出字段 | `App.vue` / 回测组件对应读取处 |
-| 改 `BacktestAnalysisReport` schema | 回测组件（KpiGrid/TradeTable/TimeSeriesChart 等） |
-| 新增前端端口 | `api.py` CORS 白名单 + config/app.go/workbenchctl（若走管理器） |
-| 改 DTO alias | 前端传参键名 |
+## 9. 文档
 
----
-
-## 7. 安全红线速查【约束】
-
-- [ ] 没有实盘/主网/真实账户代码
-- [ ] 没有硬编码或打印的密钥
-- [ ] `/place`、`/cancel-all` 保留 `confirm` 门槛
-- [ ] 没有把 `data/`、`reports/`、`.env`、日志、`node_modules`、`dist`、`.venv` 加入提交
-- [ ] 前端没有直连 Binance
-- [ ] 公共 REST 经 gateway，Demo 调用经 `build_client`
-
----
-
-## 8. 提交前自检【验收】
-1. `pytest` 全绿（若动了后端）。
-2. `npm run dev` 无报错、相关 UI 手测通过（若动了前端）。
-3. `go build ./cmd/...` 通过（若动了 Go）。
-4. `git status` 里没有被忽略目录的意外文件。
-5. 对照 §7 安全红线逐条打勾。
+- `docs/README.md` 是唯一入口；新增现行文档必须登记。
+- 同一事实只指定一个规范来源，其他页面链接过去。
+- 路线图不写成已实现；完成记录必须带日期和验证证据。
+- 历史方案保留但在顶部标“历史材料”和替代入口。
+- 避免依赖漂移的行号；优先引用模块、符号、路由和测试名。

@@ -159,11 +159,29 @@ ctx.state["entry_client_order_id"] = ticket.client_order_id
 
 恢复后再通过订单接口查询事实。
 
-## 6. 检查点设计
+## 6. 检查点
 
-**状态：规划中**
+**状态：Bar runtime 当前可用；任务持久化和 Demo/Live 恢复规划中**
 
-实时运行需要 checkpoint：
+`run_runtime_backtest(..., checkpoint_at=index)` 会在指定 bar 完整处理后返回严格
+JSON checkpoint；`resume_from=checkpoint` 从下一绝对 bar/clock 继续。当前快照包含：
+
+```text
+engine/version/mode/symbol
+data/config fingerprint
+cursor
+account ledger
+orders and identifiers
+dispatcher and scheduler cursors
+strategy state / façade state
+report prefixes and runtime audit events
+```
+
+恢复会拒绝 engine、mode、symbol、数据、配置或 scheduler registration 不一致的输入。
+回调本身不序列化，而是在新策略实例初始化时等价注册；任意策略实例属性也不会保存，
+持久状态必须放在 `ctx.state`（脚本中为 `g`）。
+
+以下是 Demo/Live 跨进程恢复仍需要的更大范围 checkpoint：
 
 ```text
 strategy_id
@@ -231,8 +249,8 @@ UTC，当前 façade 不接受其他时区。
 当前原生 API：
 
 ```python
-ctx.scheduler.run_daily(callback, time="00:00")
-ctx.scheduler.run_weekly(callback, weekday=1, time="00:00")
+ctx.scheduler.run_daily(callback, time="00:00", misfire="fire_once")
+ctx.scheduler.run_weekly(callback, weekday=1, time="00:00", misfire="skip")
 ctx.scheduler.run_monthly(callback, monthday=1, time="00:00")
 ```
 
@@ -246,9 +264,16 @@ ctx.scheduler.cancel(schedule_id)
 
 调度依据必须是事件时间，不是回测运行的墙上时钟。
 
-### 触发规则
+### 已实现的触发与恢复规则
 
-需要明确：
+- 未传 `misfire` 时保持兼容行为：补触发跨过的全部 occurrence；
+- `misfire="skip"` 丢弃数据缺口中错过的 occurrence；
+- `misfire="fire_once"` 把错过的 occurrence 合并为一次；
+- misfire 写入 `MISFIRE` runtime audit event；
+- checkpoint 保存 registration spec 与 `lastOccurrence`，恢复要求注册完全一致；
+- 相同时间多个 callback 按注册顺序执行。
+
+仍需在 live runtime 明确和持久化：
 
 - bar 跨过目标时刻但没有精确 bar 时如何触发；
 - 数据缺口后是否补触发；
@@ -258,7 +283,7 @@ ctx.scheduler.cancel(schedule_id)
 - 同一时间多个 callback 的稳定顺序；
 - 回调失败是否重试。
 
-建议默认规则：
+长期规则：
 
 1. 使用指定 timezone 计算日历边界；
 2. 在 `visible_ts` 第一次达到或越过目标时刻时触发；
@@ -267,15 +292,15 @@ ctx.scheduler.cancel(schedule_id)
 5. 恢复后不重复执行已提交过交易命令的 occurrence；
 6. 是否补触发由 `misfire_policy` 明确控制。
 
-可能的 misfire policy：
+当前接受的 misfire policy：
 
 ```text
 skip
 fire_once
-catch_up
 ```
 
-交易策略默认建议 `fire_once`，避免长时间断连后一次性执行大量过期调度。
+不传值时相当于兼容 catch-up，但 `catch_up` 不是可传入的字符串。交易策略通常应显式
+选择 `fire_once` 或 `skip`，避免长时间缺口后一次性执行大量过期调度。
 
 ## 9. 当前日志
 
@@ -381,8 +406,8 @@ def handle_data(context, data):
 ## 13. 后续实施顺序
 
 1. 把 `ctx.params` 收紧为只读 mapping。
-2. 为现有进程内 `ctx.state` 增加 schema version 和 checkpoint。
-3. EventLog 和 reconcile 稳定后再启用 checkpoint 恢复。
-4. 为 scheduler 增加 occurrence ID、live misfire policy 和持久化去重。
+2. 为 Bar checkpoint 增加显式 state schema/version 迁移策略。
+3. 在 EventLog、user stream 和 reconcile 稳定后实现 Demo/Live 持久恢复。
+4. 为 live scheduler 增加 durable occurrence watermark 和重启去重。
 5. 在统一 Clock 后支持时区、interval、once 和 cancel。
 6. 增加结构化 `ctx.log`。

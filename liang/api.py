@@ -5,6 +5,7 @@ import json
 import math
 import re
 import time
+import traceback
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
@@ -39,14 +40,14 @@ from .futures_gateway import (
     FUTURES_PUBLIC_WS_BASE_URLS,
 )
 from .futures_adapter import (
-    normalize_futures_account,
-    normalize_futures_funding_rate,
-    normalize_futures_income,
-    normalize_futures_leverage_bracket,
-    normalize_futures_mark_price,
-    normalize_futures_order,
-    normalize_futures_position,
-    normalize_futures_trade,
+    normalize_futures_account as normalize_futures_account,
+    normalize_futures_funding_rate as normalize_futures_funding_rate,
+    normalize_futures_income as normalize_futures_income,
+    normalize_futures_leverage_bracket as normalize_futures_leverage_bracket,
+    normalize_futures_mark_price as normalize_futures_mark_price,
+    normalize_futures_order as normalize_futures_order,
+    normalize_futures_position as normalize_futures_position,
+    normalize_futures_trade as normalize_futures_trade,
 )
 from .network import ensure_binance_no_proxy
 
@@ -87,6 +88,22 @@ BACKTEST_TASKS: dict[str, dict[str, Any]] = {}
 BACKTEST_TASK_TERMINAL_STATUSES = {"completed", "failed", "cancelled"}
 BACKTEST_TASK_TTL_SECONDS = 3600
 BACKTEST_TASK_MAX_COUNT = 200
+PLAYGROUND_DEFAULTS_PROFILE = "playground-v1"
+PLAYGROUND_DEFAULTS = {
+    "spot": {
+        "makerFeeRate": 0.001,
+        "takerFeeRate": 0.001,
+        "slippageRate": 0.0005,
+        "maxDrawdownStopPercent": 0.25,
+    },
+    "futures": {
+        "makerFeeRate": 0.0002,
+        "takerFeeRate": 0.0004,
+        "slippageRate": 0.0005,
+        "maxDrawdownStopPercent": 0.25,
+        "marginMode": "cross",
+    },
+}
 
 app = FastAPI(title="Liang Trading Workbench API", version="0.1.0")
 app.add_middleware(
@@ -271,6 +288,8 @@ class BacktestHftRunRequest(BaseModel):
 class BacktestCreateRequest(BaseModel):
     name: str = "专业回测任务"
     config_snapshot: dict[str, Any] = Field(default_factory=dict, alias="configSnapshot")
+    quick: bool = False
+    defaults_profile: str | None = Field(default=None, alias="defaultsProfile")
 
 
 class BarWarehouseSyncRequest(BaseModel):
@@ -1134,7 +1153,11 @@ def futures_positions(symbol: str | None = None) -> dict[str, Any]:
         return {
             "baseUrl": adapter.base_url,
             "mode": adapter.mode.value,
-            "positions": positions,
+            "positions": [
+                position
+                for position in positions
+                if float(position.get("positionAmt") or 0.0) != 0.0
+            ],
         }
     except (BinanceSDKError, RuntimeError, ValueError) as exc:
         raise _http_error(exc)
@@ -1665,7 +1688,9 @@ def run_tiny_maker(request: TinyMakerRequest) -> dict[str, Any]:
 
 @app.post("/api/backtests")
 async def create_backtest(request: BacktestCreateRequest) -> dict[str, Any]:
+    request = _apply_snapshot_strategy_params(request)
     request = _freeze_backtest_source(request)
+    request = _apply_playground_defaults(request)
     _validate_backtest_request(request)
     _evict_stale_backtest_tasks()
     task_id = f"bt_{uuid.uuid4().hex[:12]}"
@@ -1682,6 +1707,8 @@ async def create_backtest(request: BacktestCreateRequest) -> dict[str, Any]:
         "events": [],
         "queue": asyncio.Queue(),
     }
+    if request.quick or request.defaults_profile:
+        _persist_playground_attempt(task_id, request, status="queued")
     BACKTEST_TASKS[task_id] = task
     _emit_backtest_event(task, task_id, "progress", progress=0, processedBars=0, totalBars=0, message=task["message"])
     task["runner"] = asyncio.create_task(run_backtest_task(task_id=task_id, request=request))
@@ -1735,6 +1762,7 @@ async def create_bar_warehouse_sync(request: BarWarehouseSyncRequest) -> dict[st
 
 @app.post("/api/backtests/validate")
 async def create_backtest_validation(request: BacktestCreateRequest) -> dict[str, Any]:
+    request = _apply_snapshot_strategy_params(request)
     request = _freeze_backtest_source(request)
     _validate_backtest_request(request)
     dataset = (request.config_snapshot or {}).get("dataset") or {}
@@ -1867,7 +1895,10 @@ def delete_backtest(backtest_id: str) -> dict[str, Any]:
 
 
 @app.get("/api/backtests/analysis/runs")
-def analysis_runs() -> dict[str, Any]:
+def analysis_runs(
+    include_drafts: bool = Query(default=False, alias="includeDrafts"),
+    strategy_path: str | None = Query(default=None, alias="strategyPath"),
+) -> dict[str, Any]:
     from .backtest.analysis import ensure_mock_reports, list_analysis_reports
 
     ANALYSIS_REPORTS_ROOT.mkdir(parents=True, exist_ok=True)
@@ -1875,6 +1906,10 @@ def analysis_runs() -> dict[str, Any]:
         ensure_mock_reports(ANALYSIS_REPORTS_ROOT)
     items = []
     for item in list_analysis_reports(ANALYSIS_REPORTS_ROOT):
+        if item.get("draft") and not include_drafts:
+            continue
+        if strategy_path and item.get("sourcePath") != strategy_path:
+            continue
         path = Path(item["path"])
         item = {**item, "path": _path_for_client(path, ANALYSIS_REPORTS_ROOT)}
         items.append(item)
@@ -1897,6 +1932,7 @@ def delete_analysis_run(path: str = Query(...)) -> dict[str, Any]:
     target = _resolve_analysis_report_path(path)
     try:
         target.unlink()
+        (target.parent / "_report_index" / f"{target.name}.index.json").unlink(missing_ok=True)
     except OSError as exc:
         raise _http_error(exc)
     return {
@@ -1958,6 +1994,142 @@ def local_strategies() -> dict[str, Any]:
     from .local_strategies import list_local_strategies
 
     return {"strategies": list_local_strategies()}
+
+
+@app.get("/api/strategies/local/runs")
+def local_strategy_runs(source_path: str = Query(alias="sourcePath")) -> dict[str, Any]:
+    from .backtest.analysis import list_analysis_reports
+    from .local_strategies import LocalStrategyPathError, resolve_local_strategy_path
+
+    try:
+        resolved_source = resolve_local_strategy_path(source_path, require_exists=False)
+    except LocalStrategyPathError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    root = ANALYSIS_REPORTS_ROOT / "_quick_runs"
+    items: list[dict[str, Any]] = []
+    if root.exists():
+        for path in root.glob("*.json"):
+            try:
+                item = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if item.get("sourcePath") == resolved_source.name:
+                items.append(item)
+    report_paths = {str(item.get("reportPath") or "") for item in items}
+    for index in list_analysis_reports(ANALYSIS_REPORTS_ROOT):
+        if index.get("sourcePath") != resolved_source.name:
+            continue
+        path = Path(index["path"])
+        client_path = _path_for_client(path, ANALYSIS_REPORTS_ROOT)
+        if client_path in report_paths:
+            continue
+        created_at = index.get("createdAt") or index.get("modified")
+        if isinstance(created_at, (int, float)):
+            created_at = _iso_utc(int(created_at))
+        items.append({
+            "runId": index.get("id") or path.stem,
+            "taskId": "",
+            "status": "completed",
+            "createdAt": created_at,
+            "updatedAt": created_at,
+            "runKind": index.get("runKind") or "formal",
+            "draft": bool(index.get("draft", False)),
+            "sourcePath": resolved_source.name,
+            "sourceSha256": index.get("sourceSha256") or "",
+            "sourceMtime": index.get("sourceMtime"),
+            "scenarioKey": index.get("scenarioKey") or "",
+            "defaultsProfile": index.get("defaultsProfile"),
+            "marketType": index.get("marketType") or "spot",
+            "symbol": index.get("symbol"),
+            "interval": index.get("interval"),
+            "range": index.get("requestedRange") or index.get("timeRange"),
+            "initialCapital": index.get("initialCapital"),
+            "leverage": index.get("leverage"),
+            "dataOrigin": index.get("dataOrigin") or index.get("mode"),
+            "reportPath": client_path,
+            "summary": {
+                "initialCapital": index.get("initialCapital"),
+                "finalCapital": index.get("finalCapital"),
+                "totalReturn": index.get("totalReturn"),
+                "maxDrawdown": index.get("maxDrawdown"),
+                "tradeCount": index.get("tradeCount"),
+                "sharpeRatio": index.get("sharpeRatio"),
+            },
+            "error": None,
+        })
+    normalized = [_normalize_local_strategy_run(item, resolved_source.name) for item in items]
+    normalized.sort(key=lambda item: item["createdAt"], reverse=True)
+    return {"runs": normalized}
+
+
+def _normalize_local_strategy_run(item: dict[str, Any], source_path: str) -> dict[str, Any]:
+    def timestamp(value: Any) -> str:
+        if isinstance(value, (int, float)):
+            return _iso_utc(int(value))
+        return str(value or "")
+
+    def number(value: Any) -> float:
+        try:
+            parsed = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return 0.0
+        return parsed if math.isfinite(parsed) else 0.0
+
+    value = dict(item)
+    created_at = timestamp(value.get("createdAt"))
+    raw_range = value.get("range")
+    run_range = raw_range if isinstance(raw_range, dict) else {}
+    value.update({
+        "runId": str(value.get("runId") or value.get("taskId") or ""),
+        "taskId": str(value.get("taskId") or ""),
+        "status": str(value.get("status") or "completed"),
+        "createdAt": created_at,
+        "updatedAt": timestamp(value.get("updatedAt") or created_at),
+        "runKind": str(value.get("runKind") or "formal"),
+        "draft": bool(value.get("draft", False)),
+        "sourcePath": source_path,
+        "sourceSha256": str(value.get("sourceSha256") or ""),
+        "scenarioKey": str(value.get("scenarioKey") or ""),
+        "marketType": str(value.get("marketType") or "spot"),
+        "symbol": str(value.get("symbol") or ""),
+        "interval": str(value.get("interval") or ""),
+        "range": {
+            "start": str(run_range.get("start") or ""),
+            "end": str(run_range.get("end") or ""),
+        },
+        "initialCapital": number(value.get("initialCapital")),
+    })
+    return value
+
+
+@app.get("/api/backtests/playground/defaults")
+def playground_defaults(market: Literal["spot", "futures"] = "spot") -> dict[str, Any]:
+    defaults = PLAYGROUND_DEFAULTS[market]
+    return {
+        "profile": PLAYGROUND_DEFAULTS_PROFILE,
+        "market": market,
+        "intervals": ["1m", "5m", "15m", "1h", "4h", "1d"],
+        "execution": {
+            "matchingMode": "bar",
+            "signalPriceModel": "current_close",
+            "fillPriceModel": "next_open",
+            "executionDelayBars": 1,
+            "orderType": "market",
+        },
+        "cost": {
+            "makerFeeRate": defaults["makerFeeRate"],
+            "takerFeeRate": defaults["takerFeeRate"],
+            "buySlippageRate": defaults["slippageRate"],
+            "sellSlippageRate": defaults["slippageRate"],
+        },
+        "risk": {"maxDrawdownStopPercent": defaults["maxDrawdownStopPercent"]},
+        "futures": (
+            {"defaultLeverage": 1, "minLeverage": 1, "maxLeverage": 125,
+             "marginMode": defaults["marginMode"], "fundingModelled": True,
+             "liquidationModelled": True}
+            if market == "futures" else None
+        ),
+    }
 
 
 @app.get("/api/backtests/analysis/datasets")
@@ -2135,6 +2307,7 @@ async def run_backtest_task(*, task_id: str, request: BacktestCreateRequest) -> 
             "name": strategy_snapshot.get("strategyName") or "脚本策略",
             "sourceCode": script_source,
             "parameters": strategy_params,
+            "market": strategy_params.get("market") or strategy_snapshot.get("market") or "futures",
         }]
         strategies = None
     symbol = _market_symbol(str(dataset_snapshot.get("symbol") or "BTCUSDT"))
@@ -2220,6 +2393,19 @@ async def run_backtest_task(*, task_id: str, request: BacktestCreateRequest) -> 
                 if not data_path_value:
                     raise ValueError("Local K-line replay requires dataset.dataPath")
                 local_data_path = _resolve_data_path(data_path_value)
+            report_metadata = None
+            if request.quick or request.defaults_profile:
+                playground = snapshot.get("playground") or {}
+                report_metadata = {
+                    "draft": bool(request.quick),
+                    "runKind": playground.get("runKind") or ("quick-test" if request.quick else "formal"),
+                    "sourcePath": strategy_params.get("sourcePath"),
+                    "sourceSha256": strategy_params.get("sourceSha256"),
+                    "sourceMtime": strategy_params.get("sourceMtime"),
+                    "defaultsProfile": request.defaults_profile,
+                    "scenarioKey": playground.get("scenarioKey"),
+                    "playground": playground,
+                }
             result = await asyncio.to_thread(
                 generate_analysis_bundle,
                 symbol=symbol,
@@ -2236,6 +2422,9 @@ async def run_backtest_task(*, task_id: str, request: BacktestCreateRequest) -> 
                 custom_strategies=custom_strategies,
                 universe=requested_universe,
                 on_progress=on_progress,
+                strict_warehouse=bool(request.defaults_profile),
+                report_metadata=report_metadata,
+                strategy_overrides=strategy_params,
             )
         created = result["created"]
         if not created:
@@ -2286,12 +2475,13 @@ async def run_backtest_task(*, task_id: str, request: BacktestCreateRequest) -> 
             ),
         )
         for trade in report.get("trades") or []:
+            direction = str(trade.get("direction") or "LONG").upper()
             _emit_backtest_event(
                 task,
                 task_id,
                 "trade",
-                side="buy",
-                symbol=symbol,
+                side="sell" if direction == "SHORT" else "buy",
+                symbol=str(trade.get("symbol") or symbol).upper(),
                 quantity=trade.get("quantity", 0.0),
                 signalPrice=trade.get("entryPrice", 0.0),
                 fillPrice=trade.get("entryPrice", 0.0),
@@ -2320,6 +2510,11 @@ async def run_backtest_task(*, task_id: str, request: BacktestCreateRequest) -> 
             reportPath=report_path,
             reportFile=str(report_file),
         )
+        if request.quick or request.defaults_profile:
+            _safe_persist_playground_attempt(
+                task, task_id, request, status="completed", report=report,
+                report_path=report_path,
+            )
         _emit_backtest_event(
             task,
             task_id,
@@ -2340,12 +2535,17 @@ async def run_backtest_task(*, task_id: str, request: BacktestCreateRequest) -> 
         update_task(status="cancelled", message="cancelled: 回测任务已取消")
         _emit_backtest_event(task, task_id, "log", level="warning", message="Backtest cancelled")
         _emit_backtest_event(task, task_id, "error", message="Backtest cancelled")
+        if request.quick or request.defaults_profile:
+            _safe_persist_playground_attempt(task, task_id, request, status="cancelled")
         raise
     except Exception as exc:  # noqa: BLE001 - any failure must resolve the task, never hang it
-        message = f"{type(exc).__name__}: {exc}"
+        error = _playground_error_payload(exc)
+        message = f"{error['errorType']}: {error['message']}"
         update_task(status="failed", progress=0, message=message)
         _emit_backtest_event(task, task_id, "log", level="error", message=message)
-        _emit_backtest_event(task, task_id, "error", message=message)
+        _emit_backtest_event(task, task_id, "error", **error)
+        if request.quick or request.defaults_profile:
+            _safe_persist_playground_attempt(task, task_id, request, status="failed", error=error)
 
 
 async def run_bar_warehouse_sync_task(
@@ -2442,6 +2642,7 @@ async def run_validation_task(*, task_id: str, request: BacktestCreateRequest) -
             "name": strategy_snapshot.get("strategyName") or "脚本策略",
             "sourceCode": script_source,
             "parameters": strategy_params,
+            "market": strategy_params.get("market") or strategy_snapshot.get("market") or "futures",
         }]
         strategies = None
 
@@ -2509,6 +2710,7 @@ async def run_validation_task(*, task_id: str, request: BacktestCreateRequest) -
             universe=requested_universe,
             validation_config=validation_snapshot,
             on_progress=on_validation_progress,
+            strategy_overrides=strategy_params,
         )
         created = result["created"]
         if not created:
@@ -2587,6 +2789,237 @@ def _evict_stale_backtest_tasks() -> None:
         del BACKTEST_TASKS[task_id]
 
 
+def _apply_playground_defaults(request: BacktestCreateRequest) -> BacktestCreateRequest:
+    if not request.quick and request.defaults_profile is None:
+        return request.model_copy(deep=True)
+    if request.defaults_profile not in {None, PLAYGROUND_DEFAULTS_PROFILE}:
+        raise HTTPException(status_code=400, detail="Unknown Playground defaults profile.")
+
+    snapshot = deepcopy(request.config_snapshot or {})
+    strategy = dict(snapshot.get("strategy") or {})
+    params = dict(strategy.get("params") or {})
+    dataset = dict(snapshot.get("dataset") or {})
+    capital = dict(snapshot.get("capital") or {})
+    market = str(dataset.get("marketType") or "spot").strip().lower()
+    if market not in PLAYGROUND_DEFAULTS:
+        raise HTTPException(status_code=400, detail="dataset.marketType must be spot or futures.")
+    symbol = _market_symbol(str(dataset.get("symbol") or ""))
+    interval = _market_interval(str(dataset.get("timeframe") or dataset.get("interval") or ""))
+    start_date = _parse_playground_date(dataset.get("startTime"), "dataset.startTime")
+    end_date = _parse_playground_date(dataset.get("endTime"), "dataset.endTime")
+    if end_date < start_date:
+        raise HTTPException(status_code=400, detail="dataset.endTime must not be before dataset.startTime.")
+    yesterday = datetime.now(timezone.utc).date() - timedelta(days=1)
+    if end_date > yesterday:
+        raise HTTPException(status_code=400, detail="Playground end date must be a complete UTC day.")
+
+    try:
+        initial_balance = float(capital.get("initialBalance", 10_000))
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="capital.initialBalance must be a number.") from None
+    defaults = PLAYGROUND_DEFAULTS[market]
+    from .backtest.analysis import declared_script_config, declared_script_universe
+
+    source = str(params.get("sourceCode") or "")
+    if not source:
+        raise HTTPException(status_code=400, detail="Playground requires a local script strategy.")
+    try:
+        strategy_config = declared_script_config(source)
+    except (SyntaxError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid strategy config: {exc}") from None
+    defaults = PLAYGROUND_DEFAULTS[market]
+    leverage = 1.0
+    if market == "futures":
+        try:
+            leverage = float((snapshot.get("futures") or {}).get("leverage", 1))
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="futures.leverage must be a number.") from None
+        if not math.isfinite(leverage) or not 1 <= leverage <= 125:
+            raise HTTPException(status_code=400, detail="futures.leverage must be between 1 and 125.")
+
+    try:
+        declared = declared_script_universe(source)
+    except SyntaxError:
+        declared = []
+    if not declared:
+        raise HTTPException(status_code=400, detail="Quick Test requires set_universe with at least one symbol.")
+    if symbol not in declared:
+        raise HTTPException(status_code=400, detail=f"{symbol} is not declared by the strategy.")
+    run_symbols = [symbol] if request.quick else list(dict.fromkeys(declared))
+    primary_symbol = symbol if request.quick else run_symbols[0]
+
+    params.update({
+        "market": market,
+        "makerFee": defaults["makerFeeRate"],
+        "takerFee": defaults["takerFeeRate"],
+        "slippageModel": "percent",
+        "slippageRate": defaults["slippageRate"],
+        "leverage": leverage,
+        "marginMode": strategy_config.get("marginMode", defaults.get("marginMode", "cross")),
+        "fundingEnabled": market == "futures",
+        "maxDrawdownStop": defaults["maxDrawdownStopPercent"],
+    })
+    params.update(strategy_config)
+    workflow_overrides = {
+        "market": market,
+        "leverage": leverage,
+        "marginMode": strategy_config.get("marginMode", defaults.get("marginMode", "cross")),
+    }
+    params.update(workflow_overrides)
+    params.update({
+        "workflowOverrides": workflow_overrides,
+        "quickSingleSymbol": request.quick,
+        "quickSymbol": primary_symbol,
+    })
+    strategy.update({"interface": "script", "market": market, "params": params})
+    dataset.update({
+        "symbol": primary_symbol,
+        "symbols": run_symbols,
+        "timeframe": interval,
+        "startTime": start_date.isoformat(),
+        "endTime": end_date.isoformat(),
+        "dataSource": "warehouse",
+        "marketType": market,
+    })
+    capital.update({"initialBalance": initial_balance, "quoteCurrency": "USDT"})
+    scenario_body = {
+        "marketType": market,
+        "symbol": primary_symbol,
+        "symbols": run_symbols,
+        "timeframe": interval,
+        "startTime": start_date.isoformat(),
+        "endTime": end_date.isoformat(),
+        "initialBalance": initial_balance,
+        "leverage": leverage if market == "futures" else None,
+        "defaultsProfile": PLAYGROUND_DEFAULTS_PROFILE,
+    }
+    scenario_key = hashlib.sha256(
+        json.dumps(scenario_body, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    snapshot.update({
+        "strategy": strategy,
+        "dataset": dataset,
+        "capital": capital,
+        "cost": {
+            "makerFeeRate": defaults["makerFeeRate"],
+            "takerFeeRate": defaults["takerFeeRate"],
+            "slippageModel": "percent",
+            "buySlippageRate": defaults["slippageRate"],
+            "sellSlippageRate": defaults["slippageRate"],
+        },
+        "execution": {
+            "matchingMode": "bar", "signalPriceModel": "current_close",
+            "fillPriceModel": "next_open", "executionDelayBars": 1,
+            "orderType": "market", "allowPartialFill": False,
+        },
+        "risk": {"maxDrawdownStopPercent": defaults["maxDrawdownStopPercent"]},
+        "futures": ({"leverage": leverage, "marginMode": params["marginMode"]}
+                    if market == "futures" else {}),
+        "playground": {
+            "defaultsProfile": PLAYGROUND_DEFAULTS_PROFILE,
+            "scenarioKey": scenario_key,
+            "runKind": "quick-test" if request.quick else "formal",
+        },
+    })
+    return request.model_copy(
+        update={"config_snapshot": snapshot, "defaults_profile": PLAYGROUND_DEFAULTS_PROFILE},
+        deep=True,
+    )
+
+
+def _parse_playground_date(value: Any, field: str):
+    try:
+        return datetime.strptime(str(value or "")[:10], "%Y-%m-%d").date()
+    except ValueError:
+        raise HTTPException(status_code=400, detail=f"{field} must be YYYY-MM-DD.") from None
+
+
+def _playground_error_payload(exc: Exception) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "errorType": type(exc).__name__,
+        "message": str(exc),
+        "traceback": traceback.format_exc(),
+    }
+    if isinstance(exc, SyntaxError):
+        payload.update({"line": exc.lineno, "column": exc.offset})
+    missing_ranges = getattr(exc, "missing_ranges", None)
+    if missing_ranges:
+        payload["missingRanges"] = missing_ranges
+    return payload
+
+
+def _persist_playground_attempt(
+    task_id: str,
+    request: BacktestCreateRequest,
+    *,
+    status: str,
+    report: dict[str, Any] | None = None,
+    report_path: str = "",
+    error: dict[str, Any] | None = None,
+) -> None:
+    snapshot = request.config_snapshot or {}
+    strategy = snapshot.get("strategy") or {}
+    params = strategy.get("params") or {}
+    dataset = snapshot.get("dataset") or {}
+    capital = snapshot.get("capital") or {}
+    playground = snapshot.get("playground") or {}
+    root = ANALYSIS_REPORTS_ROOT / "_quick_runs"
+    root.mkdir(parents=True, exist_ok=True)
+    path = root / f"{task_id}.json"
+    existing: dict[str, Any] = {}
+    if path.exists():
+        try:
+            existing = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            existing = {}
+    now = _iso_utc(int(time.time()))
+    payload: dict[str, Any] = {
+        "runId": task_id,
+        "taskId": task_id,
+        "status": status,
+        "createdAt": existing.get("createdAt") or now,
+        "updatedAt": now,
+        "runKind": playground.get("runKind") or ("quick-test" if request.quick else "formal"),
+        "draft": bool(request.quick),
+        "sourcePath": params.get("sourcePath"),
+        "sourceSha256": params.get("sourceSha256"),
+        "sourceMtime": params.get("sourceMtime"),
+        "scenarioKey": playground.get("scenarioKey"),
+        "defaultsProfile": request.defaults_profile,
+        "marketType": dataset.get("marketType"),
+        "symbol": dataset.get("symbol"),
+        "interval": dataset.get("timeframe"),
+        "range": {"start": dataset.get("startTime"), "end": dataset.get("endTime")},
+        "initialCapital": capital.get("initialBalance"),
+        "leverage": (snapshot.get("futures") or {}).get("leverage"),
+        "dataOrigin": ((report or {}).get("source") or {}).get("mode"),
+        "reportPath": report_path,
+        "summary": (report or {}).get("summary"),
+        "error": error,
+    }
+    temp = path.with_suffix(f".{uuid.uuid4().hex}.tmp")
+    try:
+        temp.write_text(json.dumps(payload, indent=2, ensure_ascii=True), encoding="utf-8")
+        temp.replace(path)
+    finally:
+        try:
+            temp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _safe_persist_playground_attempt(
+    task: dict[str, Any],
+    task_id: str,
+    request: BacktestCreateRequest,
+    **values: Any,
+) -> None:
+    try:
+        _persist_playground_attempt(task_id, request, **values)
+    except (OSError, TypeError, ValueError) as exc:
+        task["persistenceError"] = f"{type(exc).__name__}: {exc}"
+
+
 def _validate_backtest_request(request: BacktestCreateRequest) -> None:
     from .backtest.analysis import STRATEGY_PRESETS
 
@@ -2595,6 +3028,13 @@ def _validate_backtest_request(request: BacktestCreateRequest) -> None:
     dataset_snapshot = snapshot.get("dataset") or {}
     execution_snapshot = snapshot.get("execution") or {}
     capital_snapshot = snapshot.get("capital") or {}
+
+    requested_market = str(dataset_snapshot.get("marketType") or "").strip().lower()
+    if requested_market and requested_market not in {"spot", "futures"}:
+        raise HTTPException(
+            status_code=400,
+            detail="dataset.marketType must be spot or futures.",
+        )
 
     # A script strategy is validated by the engine (compile/guard), not the
     # preset registry — skip the preset-id check when source is present.
@@ -2606,6 +3046,30 @@ def _validate_backtest_request(request: BacktestCreateRequest) -> None:
         valid_ids = {preset["id"] for preset in STRATEGY_PRESETS}
         if strategy_id not in valid_ids:
             raise HTTPException(status_code=400, detail=f"Unknown strategyId: {strategy_id!r}")
+        preset = next(item for item in STRATEGY_PRESETS if item["id"] == strategy_id)
+        preset_market = str(
+            preset.get("market") or preset.get("parameters", {}).get("market") or "spot"
+        ).lower()
+        if requested_market and requested_market != preset_market:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"dataset.marketType {requested_market!r} does not match "
+                    f"strategy market {preset_market!r}."
+                ),
+            )
+    if is_script:
+        script_market = str(
+            strategy_params.get("market") or strategy_snapshot.get("market") or ""
+        ).strip().lower()
+        if requested_market and script_market and requested_market != script_market:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"dataset.marketType {requested_market!r} does not match "
+                    f"strategy market {script_market!r}."
+                ),
+            )
 
     is_l1 = (
         dataset_snapshot.get("dataSource") == "l1-parquet"
@@ -2650,8 +3114,88 @@ def _validate_backtest_request(request: BacktestCreateRequest) -> None:
             raise HTTPException(status_code=400, detail="capital.initialBalance must be a positive number.")
 
 
+def _apply_snapshot_strategy_params(request: BacktestCreateRequest) -> BacktestCreateRequest:
+    """Make the locked UI snapshot authoritative for the engine inputs."""
+    snapshot = deepcopy(request.config_snapshot or {})
+    strategy = dict(snapshot.get("strategy") or {})
+    params = dict(strategy.get("params") or {})
+    cost = dict(snapshot.get("cost") or {})
+    risk = dict(snapshot.get("risk") or {})
+    execution = dict(snapshot.get("execution") or {})
+    capital = dict(snapshot.get("capital") or {})
+    futures = dict(snapshot.get("futures") or {})
+    dataset = dict(snapshot.get("dataset") or {})
+
+    dataset_market = str(dataset.get("marketType") or "").strip().lower()
+    if dataset_market and "market" not in params:
+        params["market"] = dataset_market
+        strategy.setdefault("market", dataset_market)
+
+    mappings = (
+        (cost, "makerFeeRate", "makerFee"),
+        (cost, "takerFeeRate", "takerFee"),
+        (cost, "slippageModel", "slippageModel"),
+        (cost, "buySlippageRate", "buySlippageRate"),
+        (cost, "sellSlippageRate", "sellSlippageRate"),
+        (risk, "maxDrawdownStopPercent", "maxDrawdownStop"),
+        (risk, "maxOpenOrders", "riskMaxOpenOrders"),
+        (risk, "maxOrderNotional", "riskMaxOrderNotional"),
+        (risk, "maxSymbolNotional", "riskMaxSymbolNotional"),
+        (risk, "maxTotalNotional", "riskMaxTotalNotional"),
+        (execution, "maxParticipation", "maxParticipation"),
+        (futures, "leverage", "leverage"),
+        (futures, "marginMode", "marginMode"),
+        (capital, "maxPositionPercent", "capitalFraction"),
+        (capital, "maxTotalExposurePercent", "maxTotalExposure"),
+    )
+    for source, source_key, target_key in mappings:
+        if source.get(source_key) is not None:
+            value = source[source_key]
+            if source is capital and source_key.endswith("Percent"):
+                try:
+                    numeric = float(value)
+                except (TypeError, ValueError):
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"capital.{source_key} must be a number.",
+                    ) from None
+                if not math.isfinite(numeric) or numeric < 0:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"capital.{source_key} must be a non-negative number.",
+                    )
+                value = numeric / 100.0 if numeric > 10.0 else numeric
+            params[target_key] = value
+
+    if execution.get("executionDelayBars") is not None:
+        try:
+            execution_delay = int(execution["executionDelayBars"])
+        except (TypeError, ValueError):
+            raise HTTPException(
+                status_code=400,
+                detail="execution.executionDelayBars must be an integer.",
+            ) from None
+        is_observed = execution.get("matchingMode") == "l1_observed"
+        minimum_delay = 0 if is_observed else 1
+        if execution_delay < minimum_delay:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "execution.executionDelayBars must be >= 0 for observed replay "
+                    "and >= 1 for bar execution."
+                ),
+            )
+        params["executionDelayBars"] = execution_delay
+        params["fillLatencyBars"] = execution_delay if is_observed else execution_delay - 1
+
+    strategy["params"] = params
+    snapshot["strategy"] = strategy
+    return request.model_copy(update={"config_snapshot": snapshot}, deep=True)
+
+
 def _freeze_backtest_source(request: BacktestCreateRequest) -> BacktestCreateRequest:
     """Resolve script source once, before a task can be queued."""
+    from .backtest.analysis import declared_script_config
     from .local_strategies import (
         LocalStrategyPathError,
         LocalStrategyReadError,
@@ -2685,7 +3229,7 @@ def _freeze_backtest_source(request: BacktestCreateRequest) -> BacktestCreateReq
         except (FileNotFoundError, LocalStrategyReadError, OSError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         params.update({
-            "sourcePath": str(source_path).strip(),
+            "sourcePath": frozen["path"].name,
             "sourceCode": frozen["sourceCode"],
             "sourceSha256": frozen["sourceSha256"],
             "sourceMtime": frozen["sourceMtime"],
@@ -2699,9 +3243,33 @@ def _freeze_backtest_source(request: BacktestCreateRequest) -> BacktestCreateReq
             "sourceKind": "inline",
         })
 
-    strategy = {**strategy, "interface": "script", "params": params}
+    source = str(params["sourceCode"])
+    try:
+        declared_config = declared_script_config(source)
+    except (SyntaxError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid strategy config: {exc}") from None
+    params.update(declared_config)
+    strategy = {
+        **strategy,
+        "interface": "script",
+        "market": declared_config.get("market", strategy.get("market", "futures")),
+        "params": params,
+    }
     strategy.pop("sourceCode", None)
     snapshot["strategy"] = strategy
+    if declared_config and not (request.quick or request.defaults_profile is not None):
+        market = str(declared_config.get("market", "futures"))
+        dataset = dict(snapshot.get("dataset") or {})
+        dataset["marketType"] = market
+        snapshot["dataset"] = dataset
+        snapshot["futures"] = (
+            {
+                "leverage": declared_config.get("leverage", 1.0),
+                "marginMode": declared_config.get("marginMode", "cross"),
+            }
+            if market == "futures"
+            else {}
+        )
     return request.model_copy(update={"config_snapshot": snapshot}, deep=True)
 
 

@@ -1,5 +1,9 @@
 # 币安现货交易页 — 前端设计完整逆向
 
+> **历史研究材料（2026-07-08）**：本文服务于已归档的 Vue 人工交易页，不是当前
+> React 产品规格。当前产品明确不提供人工现货交易终端，见
+> [03-frontend.md](./03-frontend.md)。
+
 > 页面：`https://demo.binance.com/zh-CN/trade/ETHUSDT?type=spot` | 分析时间：2026-07-08
 > 目的：完整复刻现货交易页面前端 UI
 

@@ -1,5 +1,9 @@
 # 币安合约交易页 — 合约专属前端设计深度逆向
 
+> **历史研究材料（2026-07-08）**：本文面向已归档的 Vue 人工交易终端，
+> 不属于当前 React Quant Console 的产品范围或实施规格。当前前端见
+> [03-frontend.md](./03-frontend.md)，归档代码位于 `archive/frontend-vue-legacy-20260712/`。
+
 > 续 `09-futures-frontend-design.md`，专注合约特有 UI 组件
 > 页面：`https://demo.binance.com/zh-CN/futures/ETHUSDT`
 

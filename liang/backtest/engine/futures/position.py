@@ -73,6 +73,7 @@ class FuturesAccount:
     max_position_fraction: float = 1.0     # cap on |target_fraction| per entry
     max_total_exposure: float = 1.0        # cap on notional / equity
     multi_symbol_mode: bool = False
+    market_type: str = "futures"
     wallet_balance: float = field(init=False)
     positions: dict[str, FuturesPosition] = field(default_factory=dict, init=False)
     trades: list[dict[str, Any]] = field(default_factory=list, init=False)
@@ -90,16 +91,28 @@ class FuturesAccount:
     maintenance_brackets_by_symbol: dict[str, list[dict[str, Any]]] = field(
         default_factory=dict
     )
+    leverage_by_symbol: dict[str, float] = field(default_factory=dict)
     max_leverage_used: float = field(default=0.0, init=False)
     _legacy_symbol: str = field(default="", init=False, repr=False)
 
     def __post_init__(self) -> None:
+        self.market_type = str(self.market_type).strip().lower()
+        if self.market_type not in {"spot", "futures"}:
+            raise ValueError("market_type must be spot or futures")
+        if self.market_type == "spot":
+            self.leverage = 1.0
+            self.margin_mode = "cash"
+            self.max_total_exposure = min(float(self.max_total_exposure), 1.0)
         self.margin_mode = str(self.margin_mode).lower()
-        if self.margin_mode != "cross":
+        if self.market_type == "futures" and self.margin_mode != "cross":
             raise ValueError(
                 "bar futures liquidation currently supports cross margin only"
             )
         self.wallet_balance = float(self.initial_capital)
+
+    @property
+    def is_spot(self) -> bool:
+        return self.market_type == "spot"
 
     # --- valuation -------------------------------------------------------
     @property
@@ -128,6 +141,35 @@ class FuturesAccount:
         if position is None and self._legacy_symbol == "__PRIMARY__" and len(self.positions) == 1:
             return self.position
         return position
+
+    def leverage_for(self, symbol: str | None = None) -> float:
+        key = self._position_key(symbol)
+        position = self.positions.get(key)
+        if position is not None:
+            return position.leverage
+        return self.leverage_by_symbol.get(key, self.leverage)
+
+    def set_leverage(
+        self,
+        leverage: float,
+        *,
+        symbol: str | None = None,
+        mark_price: float | None = None,
+    ) -> float:
+        """Set subsequent-entry leverage and re-margin an existing symbol lot."""
+        value = float(leverage)
+        if self.is_spot and value != 1.0:
+            raise ValueError("spot accounts only support 1x leverage")
+        if not 1.0 <= value <= 125.0:
+            raise ValueError("leverage must be between 1 and 125")
+        key = self._position_key(symbol, create=True)
+        self.leverage_by_symbol[key] = value
+        position = self.positions.get(key)
+        if position is not None:
+            position.leverage = value
+            margin_price = float(mark_price or position.entry_price)
+            position.initial_margin = position.notional(margin_price) / value
+        return value
 
     def _position_key(self, symbol: str | None, *, create: bool = False) -> str:
         if symbol is not None:
@@ -163,6 +205,12 @@ class FuturesAccount:
         return self.position.quantity if self.position else 0.0
 
     def equity(self, mark_price: float | Mapping[str, float]) -> float:
+        if self.is_spot:
+            market_value = sum(
+                pos.quantity * self._mark(mark_price, symbol)
+                for symbol, pos in self.positions.items()
+            )
+            return self.wallet_balance + market_value
         unrealized = sum(
             pos.unrealized_pnl(self._mark(mark_price, symbol))
             for symbol, pos in self.positions.items()
@@ -206,6 +254,8 @@ class FuturesAccount:
 
     def maint_margin(self, mark_price: float | Mapping[str, float],
                      symbol: str | None = None) -> float:
+        if self.is_spot:
+            return 0.0
         symbols = [self._position_key(symbol)] if symbol is not None else sorted(self.positions)
         total = 0.0
         for key in symbols:
@@ -297,6 +347,8 @@ class FuturesAccount:
         symbol: str | None = None,
         _absorb_wallet_deficit: bool = True,
     ) -> dict[str, Any] | None:
+        if self.is_spot:
+            return None
         key = self._position_key(symbol)
         pos = self.positions.get(key)
         if pos is None:
@@ -368,6 +420,8 @@ class FuturesAccount:
         wallet movement has the opposite sign, so positive-rate longs pay and
         positive-rate shorts receive.
         """
+        if self.is_spot:
+            return None
         key = self._position_key(symbol)
         pos = self.positions.get(key)
         if pos is None or pos.quantity == 0:
@@ -421,10 +475,14 @@ class FuturesAccount:
              trail: float | None, symbol: str | None = None) -> None:
         if fill.quantity <= 0 or side_sign == 0:
             return
+        if self.is_spot and side_sign < 0:
+            raise ValueError("spot accounts cannot open short positions")
+        if self.is_spot and fill.notional + fill.fee > self.wallet_balance + 1e-9:
+            raise ValueError("insufficient spot balance")
         key = self._position_key(symbol, create=True)
         if key in self.positions:
             raise RuntimeError("cannot open a new futures position before closing the existing position")
-        self.wallet_balance -= fill.fee
+        self.wallet_balance -= fill.notional + fill.fee if self.is_spot else fill.fee
         self.total_fees += fill.fee
         self.total_slippage += fill.slippage_cost
         self.total_precision_loss += fill.precision_loss
@@ -455,14 +513,18 @@ class FuturesAccount:
         pos = self.positions.get(key)
         if pos is None or fill.quantity <= 0:
             return None
-        self.wallet_balance -= fill.fee
+        if self.is_spot:
+            self.wallet_balance += fill.notional - fill.fee
+        else:
+            self.wallet_balance -= fill.fee
         self.total_fees += fill.fee
         self.total_slippage += fill.slippage_cost
         self.total_precision_loss += fill.precision_loss
 
         # Realized PnL uses signed qty; short (qty<0) profits when exit < entry.
         gross_pnl = (fill.fill_price - pos.entry_price) * pos.quantity
-        self.wallet_balance += gross_pnl
+        if not self.is_spot:
+            self.wallet_balance += gross_pnl
         total_fee = pos.entry_fee + fill.fee
         total_slip = pos.entry_slippage + fill.slippage_cost
         net_pnl = gross_pnl - total_fee + pos.funding_paid
@@ -487,11 +549,6 @@ class FuturesAccount:
         trade = {
             "tradeId": f"T{len(self.trades) + 1:03d}",
             "direction": side,
-            "positionSide": side,
-            "marginMode": self.margin_mode,
-            "leverage": round(pos.leverage, 4),
-            "fundingPaid": round(pos.funding_paid, 8),
-            "liquidation": liquidation,
             "entryTime": pos.entry_time,
             "exitTime": time,
             "entryIndex": pos.entry_index,
@@ -514,6 +571,14 @@ class FuturesAccount:
             "rMultiple": round(r_multiple, 4),
             "netCapitalAfterTrade": round(self.wallet_balance, 8),
         }
+        if not self.is_spot:
+            trade.update({
+                "positionSide": side,
+                "marginMode": self.margin_mode,
+                "leverage": round(pos.leverage, 4),
+                "fundingPaid": round(pos.funding_paid, 8),
+                "liquidation": liquidation,
+            })
         if key != "__PRIMARY__":
             trade["symbol"] = key
         self.trades.append(trade)
@@ -537,7 +602,11 @@ class FuturesAccount:
         pos = self.positions.get(key)
         if pos is None or fill.quantity <= 0 or side_sign != pos.sign:
             return
-        self.wallet_balance -= fill.fee
+        if self.is_spot and side_sign < 0:
+            raise ValueError("spot accounts cannot add to short positions")
+        if self.is_spot and fill.notional + fill.fee > self.wallet_balance + 1e-9:
+            raise ValueError("insufficient spot balance")
+        self.wallet_balance -= fill.notional + fill.fee if self.is_spot else fill.fee
         self.total_fees += fill.fee
         self.total_slippage += fill.slippage_cost
         self.total_precision_loss += fill.precision_loss
@@ -579,14 +648,18 @@ class FuturesAccount:
         frac = closed_abs / pos_abs
         closed_signed = pos.sign * closed_abs
 
-        self.wallet_balance -= fill.fee
+        if self.is_spot:
+            self.wallet_balance += fill.notional - fill.fee
+        else:
+            self.wallet_balance -= fill.fee
         self.total_fees += fill.fee
         self.total_slippage += fill.slippage_cost
         self.total_precision_loss += fill.precision_loss
 
         # Realized PnL on the closed slice; short (sign<0) profits when exit<entry.
         gross_pnl = (fill.fill_price - pos.entry_price) * closed_signed
-        self.wallet_balance += gross_pnl
+        if not self.is_spot:
+            self.wallet_balance += gross_pnl
         # Entry costs were debited in full at open; attribute a share to this slice
         # for the trade record only (do NOT re-debit — same convention as close).
         entry_fee_portion = pos.entry_fee * frac
@@ -615,11 +688,6 @@ class FuturesAccount:
         trade = {
             "tradeId": f"T{len(self.trades) + 1:03d}",
             "direction": side,
-            "positionSide": side,
-            "marginMode": self.margin_mode,
-            "leverage": round(pos.leverage, 4),
-            "fundingPaid": round(funding_portion, 8),
-            "liquidation": False,
             "partial": True,
             "entryTime": pos.entry_time,
             "exitTime": time,
@@ -643,6 +711,14 @@ class FuturesAccount:
             "rMultiple": round(r_multiple, 4),
             "netCapitalAfterTrade": round(self.wallet_balance, 8),
         }
+        if not self.is_spot:
+            trade.update({
+                "positionSide": side,
+                "marginMode": self.margin_mode,
+                "leverage": round(pos.leverage, 4),
+                "fundingPaid": round(funding_portion, 8),
+                "liquidation": False,
+            })
         if key != "__PRIMARY__":
             trade["symbol"] = key
         self.trades.append(trade)

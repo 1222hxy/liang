@@ -1,5 +1,10 @@
 # 09 · 策略引擎功能差距路线：从单标的 Runtime 到事件驱动组合内核
 
+> **历史路线图**：本文基于早期单标的 runtime，多个阶段已经由后续工程交付，
+> 不能用正文的“当前”判断 2026-07-12 的实现。当前能力以
+> [`runtime-boundaries.md`](../runtime-boundaries.md)、[`ctx/README.md`](../ctx/README.md)
+> 和 [`backend-capability-inventory.md`](../backend-capability-inventory.md) 为准。
+
 > **本篇是功能性路线图，不是风控优先级表。** 目标：把 `D:\Downloads\聚宽.md` 中的目标架构，落成 Liang 当前代码库可执行的阶段计划。
 >
 > 核心判断：项目当前已有 `ctx.*` 与单标的订单状态机雏形，但距离“聚宽式易写 + Binance 加密交易真实语义 + 回测/模拟盘共用”的目标，还缺一个**事件驱动组合策略内核**。

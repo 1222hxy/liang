@@ -47,6 +47,8 @@ class CostModel:
     # volume_based: base fraction scaled by order/bar-volume participation.
     slippage_rate: float = 0.0005
     volume_impact: float = 0.5
+    buy_slippage_rate: float | None = None
+    sell_slippage_rate: float | None = None
 
     def fee(self, price: float, quantity: float, *, is_maker: bool) -> float:
         rate = self.maker_fee if is_maker else self.taker_fee
@@ -60,22 +62,32 @@ class CostModel:
         bar_volume: float,
     ) -> float:
         """Return the effective fill price after adverse slippage."""
-        offset = self._slippage_offset(reference_price, quantity, bar_volume)
+        offset = self._slippage_offset(reference_price, side, quantity, bar_volume)
         # Slippage is always adverse: buys fill higher, sells fill lower.
         if side == "BUY":
             return reference_price + offset
         return max(reference_price - offset, 0.0)
 
-    def _slippage_offset(self, reference_price: float, quantity: float, bar_volume: float) -> float:
+    def _slippage_offset(
+        self,
+        reference_price: float,
+        side: Side,
+        quantity: float,
+        bar_volume: float,
+    ) -> float:
+        configured_rate = (
+            self.buy_slippage_rate if side == "BUY" else self.sell_slippage_rate
+        )
+        rate = self.slippage_rate if configured_rate is None else configured_rate
         if self.slippage_model == "fixed":
-            return self.slippage_rate
+            return rate
         if self.slippage_model == "volume_based":
             participation = 0.0
             if bar_volume > 0:
                 participation = min(quantity / bar_volume, 1.0)
-            return reference_price * self.slippage_rate * (1.0 + self.volume_impact * participation)
+            return reference_price * rate * (1.0 + self.volume_impact * participation)
         # default: percent
-        return reference_price * self.slippage_rate
+        return reference_price * rate
 
 
 @dataclass
@@ -171,6 +183,48 @@ class Broker:
             precision_loss=precision_loss,
             is_maker=is_maker,
         )
+
+    def build_affordable_buy(
+        self,
+        *,
+        reference_price: float,
+        requested_quantity: float,
+        bar_volume: float,
+        quote_budget: float,
+        is_maker: bool = False,
+        price_limit: float | None = None,
+        enforce_min_notional: bool = True,
+    ) -> Fill:
+        """Return the largest quantized BUY fill whose notional plus fee fits cash."""
+        requested = max(float(requested_quantity), 0.0)
+
+        def candidate(quantity: float) -> Fill:
+            return self.build_fill(
+                side="BUY",
+                reference_price=reference_price,
+                requested_quantity=quantity,
+                bar_volume=bar_volume,
+                is_maker=is_maker,
+                price_limit=price_limit,
+                enforce_min_notional=enforce_min_notional,
+            )
+
+        full = candidate(requested)
+        if full.rejected or full.notional + full.fee <= quote_budget + 1e-9:
+            return full
+
+        low = 0.0
+        high = requested
+        best: Fill | None = None
+        for _ in range(64):
+            middle = (low + high) / 2.0
+            fill = candidate(middle)
+            if not fill.rejected and fill.notional + fill.fee <= quote_budget + 1e-9:
+                best = fill
+                low = middle
+            else:
+                high = middle
+        return best if best is not None else candidate(0.0)
 
 
 def _floor_to_step(value: float, step: float) -> float:

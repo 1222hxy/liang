@@ -1,5 +1,10 @@
 # 10 · 合约前端整改计划（Futures Frontend Remediation）
 
+> **历史交付记录（旧 Vue 前端）**：本文开头的“待实施”及后续完成标记只描述
+> 归档前的人工合约交易页。该前端已被 React Quant Console 替代，当前产品不提供
+> 人工交易终端。见 [03-frontend.md](./03-frontend.md) 和
+> [12-quant-console-frontend.md](./12-quant-console-frontend.md)。
+
 > 状态：路线图 / 待实施。合约优先。
 > 前置：本文是对 `09-gap-analysis.md`、`09-futures-frontend-design.md`、`09-futures-contract-ui.md`、`09-futures-trading-page-analysis.md` 的**收敛与落地**——把"逆向出来的规格"翻译成"照着做的施工单"。
 > 编制日期：2026-07-09。

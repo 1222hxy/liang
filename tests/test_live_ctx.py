@@ -42,6 +42,7 @@ class FakeAdapter:
 
     def __init__(self, *, klines_rows, mark=61000.0, funding=0.0001,
                  mark_time=None, account=None, positions=None,
+                 dual_side_position=False,
                  open_orders=None, order_history=None, trades=None,
                  place_response=None, cancel_response=None,
                  cancel_all_response=_UNSET, place_error=None, cancel_error=None,
@@ -54,6 +55,7 @@ class FakeAdapter:
         self._mark_time = mark_time
         self._account = account or {}
         self._positions = positions or []
+        self._position_mode = {"dualSidePosition": dual_side_position}
         self._open_orders = open_orders or []
         self._order_history = order_history or []
         self._trades = trades or []
@@ -102,6 +104,9 @@ class FakeAdapter:
 
     def positions(self, *, symbol=None):
         return list(self._positions)
+
+    def position_mode(self):
+        return dict(self._position_mode)
 
     def open_orders(self, *, symbol):
         return list(self._open_orders)
@@ -638,8 +643,45 @@ def test_session_sync_populates_ctx():
     assert ctx.data.value("close") == 104.0
 
 
+def test_session_sync_restores_flat_position_leverage_and_margin_mode():
+    adapter = FakeAdapter(
+        klines_rows=_bars(5),
+        account={
+            "totalMarginBalance": "1000", "totalWalletBalance": "1000",
+            "availableBalance": "1000", "totalInitialMargin": "0",
+            "totalMaintMargin": "0", "totalUnrealizedProfit": "0", "assets": [],
+        },
+        positions=[{
+            "symbol": "BTCUSDT", "positionSide": "BOTH", "positionAmt": "0",
+            "entryPrice": "0", "markPrice": "61000", "notional": "0",
+            "unrealizedProfit": "0", "leverage": "20", "marginType": "isolated",
+            "initialMargin": "0", "maintMargin": "0", "updateTime": 123,
+        }],
+    )
+    session = LiveRuntimeSession("BTCUSDT", adapter=adapter)
+
+    asyncio.run(session.sync())
+
+    assert session.ctx.positions.get("BTCUSDT") is None
+    config = session.ctx.positions.config("BTCUSDT")
+    assert (config.leverage, config.margin_mode, config.updated_at) == (
+        20.0, "isolated", 123,
+    )
+    mismatch = session.order_gateway.place(
+        OrderIntent(
+            symbol="BTCUSDT", side="BUY", type="MARKET", quantity=0.01,
+            margin_mode="cross",
+        ),
+        now=124,
+        reference_price=61_000.0,
+    )
+    assert mismatch.accepted is False
+    assert mismatch.reject_reason == "margin-mode-mismatch"
+
+
 def test_order_enabled_session_sync_reconciles_orders_and_trades():
     adapter, session = _session(allow_orders=True)
+    asyncio.run(session.sync())
     ticket = session.order_gateway.place(
         OrderIntent(
             symbol="BTCUSDT",
@@ -678,6 +720,27 @@ def test_order_enabled_session_sync_reconciles_orders_and_trades():
     assert view.status is OrderStatus.PARTIALLY_FILLED
     assert view.executed_qty == 0.1
     assert len(session.order_gateway.fills(ticket.client_order_id)) == 1
+
+
+def test_order_enabled_session_requires_snapshot_and_enforces_total_exposure():
+    adapter, session = _session(allow_orders=True)
+    unavailable = session.order_gateway.place(
+        OrderIntent(symbol="BTCUSDT", side="BUY", type="LIMIT", quantity=0.1, price=100.0),
+        now=1,
+        reference_price=100.0,
+    )
+    assert unavailable.accepted is False
+    assert unavailable.reject_reason == "risk-snapshot-unavailable"
+
+    asyncio.run(session.sync())
+    too_large = session.order_gateway.place(
+        OrderIntent(symbol="BTCUSDT", side="BUY", type="MARKET", quantity=20.0),
+        now=2,
+        reference_price=100.0,
+    )
+    assert too_large.accepted is False
+    assert too_large.reject_reason == "max-position-fraction-exceeded"
+    assert adapter.placed == []
 
 
 def test_session_step_dispatches_strategy_and_places_dry_run():
@@ -900,6 +963,32 @@ def test_order_enabled_session_requires_reconcile_and_bulk_cancel_contract():
         LiveRuntimeSession("BTCUSDT", adapter=adapter, allow_orders=True)
 
 
+def test_order_enabled_session_requires_position_mode_contract():
+    adapter = FakeAdapter(klines_rows=_bars(3))
+    adapter.position_mode = None
+    with pytest.raises(TypeError, match="position_mode"):
+        LiveRuntimeSession("BTCUSDT", adapter=adapter, allow_orders=True)
+
+
+def test_order_enabled_session_rejects_hedge_position_mode_before_snapshot_apply():
+    adapter = FakeAdapter(
+        klines_rows=_bars(3),
+        dual_side_position=True,
+        account={
+            "totalMarginBalance": "1000",
+            "totalWalletBalance": "1000",
+            "availableBalance": "1000",
+        },
+    )
+    session = LiveRuntimeSession("BTCUSDT", adapter=adapter, allow_orders=True)
+
+    with pytest.raises(RuntimeError, match="one-way position mode"):
+        asyncio.run(session.sync())
+
+    assert session.ctx.account.equity == 0.0
+    assert adapter.placed == []
+
+
 def test_strategy_failure_bulk_cancels_orders_and_preserves_original_error():
     adapter, session = _session(allow_orders=True)
 
@@ -923,6 +1012,44 @@ def test_strategy_failure_bulk_cancels_orders_and_preserves_original_error():
     assert session.safety_events[-1]["canceled"] == 1
     assert session.safety_events[-1]["remainingActive"] == 0
     assert session.safety_events[-1]["cleanupError"] == ""
+
+
+def test_sync_failure_bulk_cancels_existing_orders():
+    adapter, session = _session(allow_orders=True)
+    asyncio.run(session.sync())
+    ticket = session.order_gateway.place(
+        OrderIntent(symbol="BTCUSDT", side="BUY", type="LIMIT", quantity=0.1, price=90.0),
+        now=1,
+        reference_price=100.0,
+    )
+    assert ticket.accepted is True
+    adapter._mark_error = RuntimeError("mark unavailable")
+
+    with pytest.raises(RuntimeError, match="mark unavailable"):
+        asyncio.run(session.step(object()))
+
+    assert adapter.cancel_all_calls == [{"symbol": "BTCUSDT"}]
+    assert session.safety_events[-1]["event"] == "session-sync-failure-order-cleanup"
+    assert session.order_gateway.open_order_count() == 0
+
+
+def test_normal_run_stop_bulk_cancels_existing_orders():
+    adapter, session = _session(allow_orders=True)
+
+    class Strat:
+        def on_bar(self, ctx):
+            ctx.orders.place(OrderIntent(
+                symbol=ctx.symbol,
+                side="BUY",
+                type="LIMIT",
+                quantity=0.1,
+                price=90.0,
+            ))
+
+    assert asyncio.run(session.run(Strat(), max_steps=1)) == 1
+    assert adapter.cancel_all_calls == [{"symbol": "BTCUSDT"}]
+    assert session.safety_events[-1]["event"] == "session-stop-order-cleanup"
+    assert session.order_gateway.open_order_count() == 0
 
 
 @pytest.mark.parametrize("cancel_all_response", [None, {}])

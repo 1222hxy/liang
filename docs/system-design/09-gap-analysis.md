@@ -1,5 +1,9 @@
 # 现有实现 vs 币安原版 — 差距分析
 
+> **历史归档（旧 Vue 前端）**：文中的 `App.vue`、完成百分比、交易页缺口和整改
+> 路线都不适用于当前 React Quant Console。当前前端见
+> [03-frontend.md](./03-frontend.md) 与 [12-quant-console-frontend.md](./12-quant-console-frontend.md)。
+
 > 对比时间：2026-07-08 | 现有代码已相当全面，主要是主题、布局精度、合约面板缺失
 
 ---

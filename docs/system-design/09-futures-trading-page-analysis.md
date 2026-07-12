@@ -1,5 +1,9 @@
 # Binance Demo 合约交易页逆向分析
 
+> **历史研究材料（2026-07-08）**：本文是外部页面/API 调研，不是 Liang 当前 API
+> 或前端契约。当前后端能力见
+> [`backend-capability-inventory.md`](../backend-capability-inventory.md)。
+
 > 分析时间：2026-07-08 | 页面：`https://demo.binance.com/zh-CN/futures/ETHUSDT`
 > 目的：为复刻 U 本位永续合约交易页面提供完整参考
 

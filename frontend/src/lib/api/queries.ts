@@ -15,6 +15,8 @@ export const queryKeys = {
   health: ['health'] as const,
   strategies: ['backtests', 'strategies'] as const,
   localStrategies: ['strategies', 'local'] as const,
+  playgroundDefaults: (market: string) => ['backtests', 'playground-defaults', market] as const,
+  strategyRuns: (sourcePath: string) => ['strategies', 'local', sourcePath, 'runs'] as const,
   backtests: ['backtests'] as const,
   backtestStatus: (id: string) => ['backtests', id, 'status'] as const,
   backtestResult: (id: string) => ['backtests', id, 'result'] as const,
@@ -42,6 +44,14 @@ export function useLocalStrategiesQuery() {
     refetchInterval: 10_000,
     refetchOnWindowFocus: true,
   })
+}
+
+export function usePlaygroundDefaultsQuery(market: 'spot' | 'futures') {
+  return useQuery({ queryKey: queryKeys.playgroundDefaults(market), queryFn: ({ signal }) => backtestsApi.playgroundDefaults(market, signal) })
+}
+
+export function useStrategyRunsQuery(sourcePath: string) {
+  return useQuery({ queryKey: queryKeys.strategyRuns(sourcePath), queryFn: ({ signal }) => backtestsApi.strategyRuns(sourcePath, signal), enabled: Boolean(sourcePath) })
 }
 
 export function useBacktestsQuery() {

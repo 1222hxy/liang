@@ -19,7 +19,9 @@ from dataclasses import replace
 from typing import Any
 
 from ..contracts import OrderGatewayLike
+from ..risk import LiveRiskEngine, RiskDecision
 from ..types import (
+    AccountView,
     FillView,
     OrderEstimate,
     OrderEvent,
@@ -28,6 +30,8 @@ from ..types import (
     OrderStatus,
     OrderTicket,
     OrderView,
+    PositionConfigView,
+    PositionView,
     normalize_order_intent,
     order_ticket_accepted,
     snapshot_order_view,
@@ -85,7 +89,8 @@ class LiveOrderGateway(OrderGatewayLike):
 
     def __init__(self, adapter: Any, symbol: str, *, dry_run: bool = True,
                  live_confirmation: str | None = None,
-                 fee_maker: float = 0.0002, fee_taker: float = 0.0004) -> None:
+                 fee_maker: float = 0.0002, fee_taker: float = 0.0004,
+                 risk: LiveRiskEngine | None = None) -> None:
         # A dry-run gateway has no write capability in its reachable object
         # graph. This matters for same-process script strategies: Python
         # reflection cannot be made into a security sandbox, so hiding a bound
@@ -96,6 +101,9 @@ class LiveOrderGateway(OrderGatewayLike):
         self._live_confirmation = live_confirmation
         self._fee_maker = fee_maker
         self._fee_taker = fee_taker
+        self._risk = risk if risk is not None else LiveRiskEngine()
+        self._risk_account: AccountView | None = None
+        self._risk_positions: list[PositionView] = []
         self._eids = OrderIdGenerator("eng")
         self._cids = OrderIdGenerator("rt")
         self._fids = OrderIdGenerator("fill-live")
@@ -109,6 +117,9 @@ class LiveOrderGateway(OrderGatewayLike):
         self._reported_anomalies: set[tuple[str, str]] = set()
         self.events: list[OrderEvent] = []
         self.submitted: list[dict[str, Any]] = []     # audit of real submissions
+        self._leverage_by_symbol: dict[str, float] = {}
+        self._margin_mode_by_symbol: dict[str, str] = {}
+        self._config_updated_at: dict[str, int] = {}
 
     @property
     def dry_run(self) -> bool:
@@ -116,6 +127,59 @@ class LiveOrderGateway(OrderGatewayLike):
 
     def next_client_order_id(self) -> str:
         return self._cids.next()
+
+    def update_risk_snapshot(
+        self,
+        account: AccountView,
+        positions: list[PositionView],
+        position_configs: list[PositionView] | None = None,
+    ) -> None:
+        """Install the latest atomic venue snapshot used by pre-trade risk."""
+        self._risk_account = account
+        self._risk_positions = list(positions)
+        for position in position_configs if position_configs is not None else positions:
+            if position.symbol == self._symbol and position.leverage > 0:
+                self._leverage_by_symbol[self._symbol] = float(position.leverage)
+                self._margin_mode_by_symbol[self._symbol] = str(position.margin_mode)
+                self._config_updated_at[self._symbol] = int(position.updated_at)
+
+    def position_config(self, symbol: str) -> PositionConfigView:
+        target = str(symbol).upper()
+        return PositionConfigView(
+            symbol=target,
+            leverage=self._leverage_by_symbol.get(target, 1.0),
+            margin_mode=self._margin_mode_by_symbol.get(target, "cross"),
+            updated_at=self._config_updated_at.get(target, 0),
+        )
+
+    def set_leverage(
+        self,
+        symbol: str,
+        leverage: float,
+        *,
+        now: int,
+    ) -> PositionConfigView:
+        target = str(symbol).strip().upper()
+        value = float(leverage)
+        if not value.is_integer() or not 1 <= value <= 125:
+            raise ValueError("leverage must be a whole number between 1 and 125")
+        if target != self._symbol:
+            raise ValueError(f"symbol is outside the live session universe: {target}")
+        if not self._dry_run:
+            changer = getattr(self._adapter, "change_leverage", None)
+            if not callable(changer):
+                raise NotImplementedError(
+                    "the configured exchange adapter cannot change leverage"
+                )
+            response = changer(
+                symbol=target,
+                leverage=int(value),
+                live_confirmation=self._live_confirmation,
+            )
+            value = _dict_float(_response_data(response), "leverage") or value
+        self._leverage_by_symbol[target] = value
+        self._config_updated_at[target] = int(now)
+        return self.position_config(target)
 
     def place(
         self,
@@ -146,6 +210,39 @@ class LiveOrderGateway(OrderGatewayLike):
         except ValueError as exc:
             view = self._record(cid, eid, intent, OrderStatus.REJECTED, now, reject_reason=str(exc))
             self._emit(view, "REJECTED", now, str(exc))
+            return self._ticket(view)
+
+        try:
+            position_config = self.position_config(self._symbol)
+            if (
+                intent.margin_mode is not None
+                and str(intent.margin_mode).lower() != position_config.margin_mode.lower()
+            ):
+                decision = RiskDecision(False, "margin-mode-mismatch")
+            else:
+                decision = self._risk.evaluate(
+                    intent,
+                    symbol=self._symbol,
+                    account=self._risk_account,
+                    positions=self._risk_positions,
+                    open_orders=self.open_orders(self._symbol),
+                    reference_price=reference_price,
+                    configured_leverage=position_config.leverage,
+                )
+        except Exception as exc:  # defensive boundary for custom policies
+            decision = RiskDecision(False, f"risk-engine-error:{type(exc).__name__}")
+        if not isinstance(decision, RiskDecision):
+            decision = RiskDecision(False, "risk-engine-invalid-decision")
+        if not decision.accepted:
+            view = self._record(
+                cid,
+                eid,
+                intent,
+                OrderStatus.REJECTED,
+                now,
+                reject_reason=decision.reason or "risk-rejected",
+            )
+            self._emit(view, "REJECTED", now, view.reject_reason)
             return self._ticket(view)
 
         if self._dry_run:
