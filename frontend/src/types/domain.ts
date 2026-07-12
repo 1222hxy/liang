@@ -213,13 +213,23 @@ export interface AnalysisReportSummary extends Record<string, unknown> {
   tradeCount: number
 }
 
+export interface AnalysisSeriesPoint extends Record<string, unknown> {
+  time: number
+  value: number
+}
+
+export type AnalysisCustomSeries = Record<string, AnalysisSeriesPoint[]>
+
+export interface AnalysisReportSeries extends Record<string, unknown> {
+  custom?: AnalysisCustomSeries
+}
 
 export interface AnalysisReport extends Record<string, unknown> {
   configSnapshot: BacktestConfigSnapshot
   createdAt?: string | number
   generatedAt?: string | number
   reportId: string
-  series?: Record<string, unknown>
+  series?: AnalysisReportSeries
   source: Record<string, unknown>
   strategy: Record<string, unknown>
   summary: AnalysisReportSummary

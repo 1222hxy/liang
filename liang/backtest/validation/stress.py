@@ -12,6 +12,13 @@ from __future__ import annotations
 from copy import deepcopy
 from typing import Any, Sequence
 
+from .data import (
+    BarsInput,
+    clock_length,
+    normalize_bars_input,
+    slice_on_clock,
+)
+
 DEFAULT_FEE_MULTIPLIERS: tuple[float, ...] = (1.0, 1.5, 2.0)
 DEFAULT_SLIPPAGE_MULTIPLIERS: tuple[float, ...] = (1.0, 2.0)
 
@@ -44,17 +51,23 @@ def _scaled_strategy(
     return scaled
 
 
-def _shift_bars(bars: list[dict[str, Any]], shift: int) -> list[dict[str, Any]]:
+def _shift_bars(bars: BarsInput, shift: int) -> BarsInput:
     """Drop ``shift`` bars from the front (positive) or back (negative)."""
+    bars = normalize_bars_input(bars)
     if shift == 0:
         return bars
-    trimmed = bars[shift:] if shift > 0 else bars[:shift]
-    if len(trimmed) < 2:
-        raise ValueError(f"start_shift_bars={shift} leaves too few bars ({len(trimmed)})")
-    return trimmed
+    length = clock_length(bars)
+    start = shift if shift > 0 else 0
+    end = length if shift > 0 else length + shift
+    remaining = max(0, end - start)
+    if remaining < 2:
+        raise ValueError(
+            f"start_shift_bars={shift} leaves too few bars ({remaining})"
+        )
+    return slice_on_clock(bars, start, end)
 
 
-def _run_cell(*, bars: list[dict[str, Any]], strategy: dict[str, Any],
+def _run_cell(*, bars: BarsInput, strategy: dict[str, Any],
               initial_capital: float) -> dict[str, Any]:
     from ..analysis import simulate_strategy  # local import: avoids a cycle with analysis.py
 
@@ -116,7 +129,7 @@ def _slippage_model_curve(bars, strategy, initial_capital, models: Sequence[str]
 
 def run_cost_sensitivity(
     *,
-    bars: list[dict[str, Any]],
+    bars: BarsInput,
     strategy: dict[str, Any],
     initial_capital: float,
     fee_multipliers: Sequence[float] = DEFAULT_FEE_MULTIPLIERS,
@@ -137,7 +150,8 @@ def run_cost_sensitivity(
     ``slippageModel`` curves are only added when the caller passes a
     non-empty sequence for the corresponding axis.
     """
-    if not bars:
+    bars = normalize_bars_input(bars)
+    if clock_length(bars) == 0:
         raise ValueError("bars must not be empty")
 
     curves = [

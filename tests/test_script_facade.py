@@ -197,6 +197,46 @@ def test_script_order_target_drives_resize_end_to_end():
     assert abs(res.equity_series[-1]["value"] - 100_000.0) < 1e-6
 
 
+def test_record_collects_deterministic_series_and_last_call_wins_per_bar():
+    source = """
+def initialize(context):
+    set_universe("BTCUSDT")
+    g.n = 0
+
+def handle_data(context, data):
+    g.n += 1
+    record(signal=g.n, threshold=0.5)
+    record(signal=g.n * 10)
+"""
+    bars = _bars([100.0] * 6)
+    strategy = load_script_strategy(source=source, filename="record.py")
+
+    runtime = run_runtime_backtest(bars, strategy, _cfg(), symbol="BTCUSDT")
+
+    assert runtime.custom_series == {
+        "signal": [
+            {"time": bar["time"], "value": float((index + 1) * 10)}
+            for index, bar in enumerate(bars[:-1])
+        ],
+        "threshold": [
+            {"time": bar["time"], "value": 0.5}
+            for bar in bars[:-1]
+        ],
+    }
+
+
+def test_record_enforces_series_limit_atomically():
+    runtime = FacadeRuntime()
+    runtime.bind(SimpleNamespace(symbol="BTCUSDT", now=123))
+    runtime.record(**{f"series_{index}": index for index in range(16)})
+
+    with pytest.raises(ValueError, match="at most 16"):
+        runtime.record(overflow=1)
+
+    assert len(runtime.custom_series) == 16
+    assert "overflow" not in runtime.custom_series
+
+
 def test_script_multi_symbol_universe_and_stock_apis_guarded():
     rt = FacadeRuntime()
     rt.set_universe(["btcusdt", "ETHUSDT"])
@@ -449,6 +489,31 @@ def test_script_forbids_importing_binance_sdk():
     src = "import binance\ndef initialize(context):\n    pass\ndef handle_data(c, d):\n    pass\n"
     with pytest.raises(ImportError):
         load_script_strategy(source=src, filename="evil.py", params={})
+
+
+def test_script_can_import_only_the_pure_research_modules():
+    source = """
+from liang.backtest.engine.indicators import obv
+from liang.backtest.engine.cross_section import rank
+
+def initialize(context):
+    pass
+
+def handle_data(context, data):
+    pass
+"""
+    strategy = load_script_strategy(source=source, filename="research.py")
+    assert strategy is not None
+
+    forbidden = """
+from liang.backtest.engine.runtime import run_runtime_backtest
+def initialize(context):
+    pass
+def handle_data(context, data):
+    pass
+"""
+    with pytest.raises(ImportError):
+        load_script_strategy(source=forbidden, filename="runtime-access.py")
 
 
 def test_script_requires_initialize_and_handle_data():

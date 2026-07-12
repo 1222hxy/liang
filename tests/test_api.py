@@ -334,6 +334,73 @@ def test_create_backtest_validation_task_status_stream_and_result(monkeypatch):
         assert "overfitting" in result["validation"]
 
 
+def test_create_multi_symbol_validation_task_streams_completed_report(monkeypatch):
+    root = Path(".tmp/test-api-multi-symbol-validation-task").resolve()
+    reports_root = root / "reports"
+    analysis_root = reports_root / "backtests"
+    data_root = root / "data"
+    analysis_root.mkdir(parents=True, exist_ok=True)
+    data_root.mkdir(parents=True, exist_ok=True)
+    BACKTEST_TASKS.clear()
+    monkeypatch.setattr("liang.api.REPORTS_ROOT", reports_root)
+    monkeypatch.setattr("liang.api.ANALYSIS_REPORTS_ROOT", analysis_root)
+    monkeypatch.setattr("liang.api.DATA_ROOT", data_root)
+    source = '''
+def initialize(context):
+    set_universe(["BTCUSDT", "ETHUSDT"])
+
+def handle_data(context, data):
+    pass
+'''
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/backtests/validate",
+            json={
+                "name": "multi-symbol validation smoke",
+                "configSnapshot": {
+                    "strategy": {
+                        "strategyId": "multi-symbol-validation",
+                        "strategyName": "Multi-symbol validation",
+                        "params": {"sourceCode": source, "alpha": 1.0},
+                    },
+                    "dataset": {
+                        "symbol": "BTCUSDT",
+                        "symbols": ["BTCUSDT", "ETHUSDT"],
+                        "timeframe": "1h",
+                        "startTime": "2026-06-20",
+                        "endTime": "2026-06-22",
+                        "dataSource": "mock",
+                    },
+                    "capital": {"initialBalance": 10_000},
+                    "validation": {
+                        "folds": 1,
+                        "paramAxes": {"alpha": [0.8, 1.2]},
+                        "monteCarloIterations": 2,
+                        "monteCarloMethods": ["blockBootstrap"],
+                        "pboBlocks": 2,
+                    },
+                },
+            },
+        )
+
+        assert response.status_code == 200
+        backtest_id = response.json()["backtestId"]
+        with client.stream(
+            "GET", f"/api/backtests/{backtest_id}/stream"
+        ) as stream_response:
+            body = "".join(stream_response.iter_text())
+        assert "event: completed" in body
+
+        result_response = client.get(f"/api/backtests/{backtest_id}/result")
+        assert result_response.status_code == 200
+        result = result_response.json()
+        assert result["source"]["symbols"] == ["BTCUSDT", "ETHUSDT"]
+        assert set(result["series"]["prices"]) == {"BTCUSDT", "ETHUSDT"}
+        assert result["validation"]["walkForward"]["folds"]
+        assert result["validation"]["overfitting"]["trials"] == 2
+
+
 def test_create_backtest_rejects_unknown_strategy_id():
     client = TestClient(app)
 

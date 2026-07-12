@@ -1,4 +1,4 @@
-import { CandlestickSeries, ColorType, createChart, createSeriesMarkers, type IChartApi, type UTCTimestamp } from 'lightweight-charts'
+import { CandlestickSeries, ColorType, createChart, createSeriesMarkers, LineSeries, type IChartApi, type UTCTimestamp } from 'lightweight-charts'
 import { useTheme } from 'next-themes'
 import { useEffect, useRef } from 'react'
 import { useThemePreferences } from '@/app/theme-preferences'
@@ -19,8 +19,26 @@ export interface ResearchMarker {
   side?: string
 }
 
+export interface ResearchCustomSeries {
+  name: string
+  points: Array<{ time: number; value: number }>
+}
 
-export function ResearchCandlestickChart({ candles, markers = [] }: { candles: ResearchCandle[]; markers?: ResearchMarker[] }) {
+const CUSTOM_SERIES_COLORS = [
+  { css: 'var(--chart-2)', token: '--chart-2', fallback: '#3b82f6' },
+  { css: 'var(--chart-3)', token: '--chart-3', fallback: '#8b5cf6' },
+  { css: 'var(--chart-4)', token: '--chart-4', fallback: '#d97706' },
+  { css: 'var(--chart-5)', token: '--chart-5', fallback: '#dc4c64' },
+  { css: 'var(--chart-1)', token: '--chart-1', fallback: '#15966a' },
+]
+
+interface ResearchCandlestickChartProps {
+  candles: ResearchCandle[]
+  markers?: ResearchMarker[]
+  customSeries?: ResearchCustomSeries[]
+}
+
+export function ResearchCandlestickChart({ candles, markers = [], customSeries = [] }: ResearchCandlestickChartProps) {
   const container = useRef<HTMLDivElement>(null)
   const chart = useRef<IChartApi | null>(null)
   const { resolvedTheme } = useTheme()
@@ -36,9 +54,10 @@ export function ResearchCandlestickChart({ candles, markers = [] }: { candles: R
     const success = color('--success', '#15966a')
     const destructive = color('--destructive', '#d45461')
     const warning = color('--warning', '#d97706')
+    const customHeight = customSeries.length ? 520 : 390
     const instance = createChart(container.current, {
       autoSize: true,
-      height: 390,
+      height: customHeight,
       layout: {
         attributionLogo: false,
         background: { type: ColorType.Solid, color: card },
@@ -68,14 +87,39 @@ export function ResearchCandlestickChart({ candles, markers = [] }: { candles: R
       shape: item.action === 'entry' ? 'arrowUp' : 'arrowDown',
       text: item.label || (item.action === 'entry' ? 'Entry' : 'Exit'),
     })))
+    for (const [index, item] of customSeries.entries()) {
+      const paletteColor = CUSTOM_SERIES_COLORS[index % CUSTOM_SERIES_COLORS.length]
+      const line = instance.addSeries(LineSeries, {
+        color: color(paletteColor.token, paletteColor.fallback),
+        lastValueVisible: true,
+        lineWidth: 2,
+        priceLineVisible: false,
+        title: item.name,
+      }, 1)
+      line.setData(item.points.map((point) => ({
+        time: point.time as UTCTimestamp,
+        value: point.value,
+      })))
+    }
+    if (customSeries.length) instance.panes()[1]?.setHeight(140)
     instance.timeScale().fitContent()
     chart.current = instance
     return () => { instance.remove(); chart.current = null }
-  }, [candles, markers, palette, resolvedTheme])
+  }, [candles, customSeries, markers, palette, resolvedTheme])
 
   return (
     <div>
-      <div ref={container} className="h-[390px] w-full overflow-hidden rounded-lg" />
+      <div ref={container} className={`${customSeries.length ? 'h-[520px]' : 'h-[390px]'} w-full overflow-hidden rounded-lg`} />
+      {customSeries.length ? (
+        <div aria-label="自定义研究序列" className="mt-3 flex flex-wrap gap-x-4 gap-y-2 text-xs text-muted-foreground">
+          {customSeries.map((item, index) => (
+            <span key={item.name} className="inline-flex items-center gap-1.5">
+              <span className="size-2 rounded-full" style={{ backgroundColor: CUSTOM_SERIES_COLORS[index % CUSTOM_SERIES_COLORS.length].css }} />
+              {item.name}
+            </span>
+          ))}
+        </div>
+      ) : null}
       <p className="mt-2 text-right text-[0.65rem] text-muted-foreground">
         Charts by <a href="https://www.tradingview.com/" target="_blank" rel="noreferrer" className="underline underline-offset-2">TradingView</a>
       </p>

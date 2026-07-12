@@ -215,7 +215,8 @@ reports/
 ### 10.1 模块
 | 文件 | 职责 |
 |---|---|
-| `engine/indicators.py` | 向量无关的指标库：SMA/EMA/RSI/ATR/MACD/Bollinger/Donchian/ADX。**因果**：输出 i 只用 bar 0..i，warmup 位为 `None` |
+| `engine/indicators.py` | 纯 stdlib 指标库：SMA/EMA/RSI/ATR/MACD/Bollinger/Donchian/ADX/VWAP/OBV/KDJ/Stochastic/CCI/StochRSI/Williams %R。**因果**：输出 i 只用 bar 0..i，warmup 位为 `None` |
+| `engine/cross_section.py` | 纯截面算子 `rank` / `zscore` / `rolling_corr`；缺失输入逐点传播 `None`，不读取策略运行时或交易状态 |
 | `engine/broker.py` | 执行模型：tick/lot 向下取整 + 最小名义额校验（记 `precisionLoss`）、maker/taker 费用、三种滑点模型（`percent`/`fixed`/`volume_based`，恒为逆向） |
 | `engine/portfolio.py` | 现金/持仓/权益核算、单笔仓位上限、总敞口上限、加仓（均价合并）、逐笔盈亏（含 MAE/MFE/R 倍数） |
 | `engine/strategy.py` | `Strategy` 基类 + `Decision` + 注册表（`register_strategy`/`create_strategy`） |
@@ -241,7 +242,17 @@ markers/trades` 等旧键，**并新增**：`exposureSeries`、`indicatorSeries`
 相对旧版新增：
 - `series.exposure` —— 逐 bar 仓位占比曲线
 - `series.indicators` —— 各策略的指标曲线（如 `emaFast/emaSlow/adx`、`rsi/bbMid/bbLower`、`channelHigh/channelLow/atr`、`macd/macdSignal/macdHist`），供前端叠加画图
+- `series.custom` —— 脚本策略通过 `record(**kwargs)` 记录的自定义研究序列；仅在
+  实际记录到数据时出现。每个 façade runtime 最多 16 条，同一 bar 的同名序列取末次值，
+  React 报告页在价格图下方的独立 pane 中绘制
 - `engineOrders` —— 引擎逐单日志（含 `expectedFillPrice/actualFillPrice/slippageCost/precisionLoss/rejected/reason`）
+- 多标的报告额外增加 `source.symbols`、`series.prices`、`perSymbol` 与
+  `portfolioMetrics`；原 `series.price` 始终保留为主标的序列，组合绩效以共享账户的
+  `series.equity` 为准
+- `validation` —— 仅 `build_validation_report` 添加的稳健性验证块；普通报告不出现。
+  支持 `dict[symbol, bars]`，walk-forward、参数/成本敏感性均按 `align_bars` 的统一时钟
+  同步切片，DSR/PBO 使用组合权益逐 bar 收益，block bootstrap 对所有标的复用同一份
+  块索引以保留跨标的相关性；单标的 dict 会折叠为 list，结果逐位一致
 - `summary` 新字段 —— `sortinoRatio/calmarRatio/exposure/turnover/expectancy/payoffRatio/avgRMultiple/maxDrawdownDurationBars/avgWin/avgLoss/maxConsecutiveWins/maxConsecutiveLosses/precisionLoss`
 - 每笔 `trades[]` 新增 —— `rMultiple/maePct/mfePct/barsHeld/entryReason`
 - `meta.engine = "liang-bar-engine-v2"`，`meta.engineFeatures` 列能力
@@ -253,3 +264,13 @@ markers/trades` 等旧键，**并新增**：`exposureSeries`、`indicatorSeries`
 - `pytest tests/test_engine.py` 全绿（16 项：因果、盘中止损/止盈、最小名义额拒单、lot 量化精度损失、滑点方向性、成交量滑点、总敞口上限、指标正确性）。
 - `pytest` 全量全绿（67 项）。
 - `cd frontend && npm run build` 成功。
+
+### 10.6 脚本研究函数边界【现状 · 约束】
+
+- 用户脚本只允许从 `liang.backtest.engine.indicators` 与
+  `liang.backtest.engine.cross_section` 使用 `from ... import ...`；运行时、网关、账户等
+  其他项目模块仍由脚本加载器拒绝，纯研究函数不会绕过交易边界。
+- 指标输入长度不一致、非法 period 会抛 `ValueError`；warm-up 输出 `None`。VWAP 的
+  零成交量窗口输出 `None`，常数序列的震荡类指标与截面 z-score 有稳定退化值。
+- `rank` 并列值取平均 percentile，单个可用标的为 `0.5`；`rolling_corr` 返回对称矩阵，
+  窗口内任一缺失点输出 `None`，零方差的跨标的相关系数退化为 `0.0`。

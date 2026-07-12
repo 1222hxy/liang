@@ -224,3 +224,188 @@ def adx(
         prev = (prev * (period - 1) + dx) / period
         out[idx] = prev
     return out
+
+
+def vwap(
+    highs: Sequence[float],
+    lows: Sequence[float],
+    closes: Sequence[float],
+    volumes: Sequence[float],
+    period: int = 14,
+) -> list[float | None]:
+    """Rolling typical-price volume-weighted average price."""
+    _require_same_length(highs, lows, closes, volumes)
+    _require_positive_period(period)
+    out: list[float | None] = [None] * len(closes)
+    weighted_sum = 0.0
+    volume_sum = 0.0
+    weighted = [
+        ((high + low + close) / 3.0) * volume
+        for high, low, close, volume in zip(highs, lows, closes, volumes)
+    ]
+    for index, (weighted_price, volume) in enumerate(zip(weighted, volumes)):
+        weighted_sum += weighted_price
+        volume_sum += volume
+        if index >= period:
+            weighted_sum -= weighted[index - period]
+            volume_sum -= volumes[index - period]
+        if index >= period - 1 and volume_sum != 0:
+            out[index] = weighted_sum / volume_sum
+    return out
+
+
+def obv(closes: Sequence[float], volumes: Sequence[float]) -> list[float]:
+    """On-balance volume seeded at zero on the first observation."""
+    _require_same_length(closes, volumes)
+    if not closes:
+        return []
+    out = [0.0] * len(closes)
+    for index in range(1, len(closes)):
+        if closes[index] > closes[index - 1]:
+            out[index] = out[index - 1] + volumes[index]
+        elif closes[index] < closes[index - 1]:
+            out[index] = out[index - 1] - volumes[index]
+        else:
+            out[index] = out[index - 1]
+    return out
+
+
+def kdj(
+    highs: Sequence[float],
+    lows: Sequence[float],
+    closes: Sequence[float],
+    period: int = 9,
+    k_smoothing: int = 3,
+    d_smoothing: int = 3,
+) -> tuple[list[float | None], list[float | None], list[float | None]]:
+    """Chinese-market KDJ stochastic oscillator, returning ``(K, D, J)``."""
+    _require_same_length(highs, lows, closes)
+    _require_positive_period(period, k_smoothing, d_smoothing)
+    k_values: list[float | None] = [None] * len(closes)
+    d_values: list[float | None] = [None] * len(closes)
+    j_values: list[float | None] = [None] * len(closes)
+    previous_k = 50.0
+    previous_d = 50.0
+    for index in range(period - 1, len(closes)):
+        highest = max(highs[index - period + 1 : index + 1])
+        lowest = min(lows[index - period + 1 : index + 1])
+        spread = highest - lowest
+        rsv = 50.0 if spread == 0 else 100.0 * (closes[index] - lowest) / spread
+        current_k = ((k_smoothing - 1) * previous_k + rsv) / k_smoothing
+        current_d = ((d_smoothing - 1) * previous_d + current_k) / d_smoothing
+        current_j = 3.0 * current_k - 2.0 * current_d
+        k_values[index] = current_k
+        d_values[index] = current_d
+        j_values[index] = current_j
+        previous_k = current_k
+        previous_d = current_d
+    return k_values, d_values, j_values
+
+
+def stochastic(
+    highs: Sequence[float],
+    lows: Sequence[float],
+    closes: Sequence[float],
+    period: int = 14,
+    smooth_k: int = 3,
+    smooth_d: int = 3,
+) -> tuple[list[float | None], list[float | None]]:
+    """Slow stochastic oscillator, returning smoothed ``(%K, %D)``."""
+    _require_same_length(highs, lows, closes)
+    _require_positive_period(period, smooth_k, smooth_d)
+    raw: list[float | None] = [None] * len(closes)
+    for index in range(period - 1, len(closes)):
+        highest = max(highs[index - period + 1 : index + 1])
+        lowest = min(lows[index - period + 1 : index + 1])
+        spread = highest - lowest
+        raw[index] = 0.0 if spread == 0 else 100.0 * (closes[index] - lowest) / spread
+    k_values = _sma_optional(raw, smooth_k)
+    return k_values, _sma_optional(k_values, smooth_d)
+
+
+def cci(
+    highs: Sequence[float],
+    lows: Sequence[float],
+    closes: Sequence[float],
+    period: int = 20,
+) -> list[float | None]:
+    """Commodity Channel Index using population mean deviation."""
+    _require_same_length(highs, lows, closes)
+    _require_positive_period(period)
+    typical = [
+        (high + low + close) / 3.0
+        for high, low, close in zip(highs, lows, closes)
+    ]
+    out: list[float | None] = [None] * len(closes)
+    for index in range(period - 1, len(closes)):
+        window = typical[index - period + 1 : index + 1]
+        mean = sum(window) / period
+        deviation = sum(abs(value - mean) for value in window) / period
+        out[index] = 0.0 if deviation == 0 else (typical[index] - mean) / (0.015 * deviation)
+    return out
+
+
+def stoch_rsi(
+    values: Sequence[float],
+    rsi_period: int = 14,
+    stoch_period: int = 14,
+    smooth_k: int = 3,
+    smooth_d: int = 3,
+) -> tuple[list[float | None], list[float | None]]:
+    """Stochastic RSI, returning smoothed ``(%K, %D)`` on a 0..100 scale."""
+    _require_positive_period(rsi_period, stoch_period, smooth_k, smooth_d)
+    rsi_values = rsi(values, rsi_period)
+    raw: list[float | None] = [None] * len(values)
+    for index in range(stoch_period - 1, len(values)):
+        window = rsi_values[index - stoch_period + 1 : index + 1]
+        if any(value is None for value in window):
+            continue
+        defined = [float(value) for value in window if value is not None]
+        lowest = min(defined)
+        highest = max(defined)
+        spread = highest - lowest
+        current = float(rsi_values[index])
+        raw[index] = 0.0 if spread == 0 else 100.0 * (current - lowest) / spread
+    k_values = _sma_optional(raw, smooth_k)
+    return k_values, _sma_optional(k_values, smooth_d)
+
+
+def williams_r(
+    highs: Sequence[float],
+    lows: Sequence[float],
+    closes: Sequence[float],
+    period: int = 14,
+) -> list[float | None]:
+    """Williams %R oscillator on the conventional -100..0 scale."""
+    _require_same_length(highs, lows, closes)
+    _require_positive_period(period)
+    out: list[float | None] = [None] * len(closes)
+    for index in range(period - 1, len(closes)):
+        highest = max(highs[index - period + 1 : index + 1])
+        lowest = min(lows[index - period + 1 : index + 1])
+        spread = highest - lowest
+        out[index] = 0.0 if spread == 0 else -100.0 * (highest - closes[index]) / spread
+    return out
+
+
+def _sma_optional(
+    values: Sequence[float | None],
+    period: int,
+) -> list[float | None]:
+    out: list[float | None] = [None] * len(values)
+    for index in range(period - 1, len(values)):
+        window = values[index - period + 1 : index + 1]
+        if any(value is None for value in window):
+            continue
+        out[index] = sum(float(value) for value in window if value is not None) / period
+    return out
+
+
+def _require_positive_period(*periods: int) -> None:
+    if any(period <= 0 for period in periods):
+        raise ValueError("period must be positive")
+
+
+def _require_same_length(*values: Sequence[float]) -> None:
+    if len({len(items) for items in values}) > 1:
+        raise ValueError("indicator inputs must have the same length")

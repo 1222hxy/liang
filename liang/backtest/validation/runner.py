@@ -11,6 +11,7 @@ from __future__ import annotations
 from itertools import product
 from typing import Any, Callable
 
+from .data import BarsInput, clock_length, normalize_bars_input
 from .montecarlo import run_monte_carlo
 from .overfitting import run_overfitting_analysis
 from .sensitivity import run_param_sensitivity
@@ -31,7 +32,7 @@ DEFAULT_VALIDATION_CONFIG: dict[str, Any] = {
 
 def run_validation(
     *,
-    bars: list[dict[str, Any]] | dict[str, list[dict[str, Any]]],
+    bars: BarsInput,
     strategy: dict[str, Any],
     initial_capital: float,
     trades: list[dict[str, Any]] | None = None,
@@ -39,9 +40,8 @@ def run_validation(
     on_phase: Callable[[str, int], None] | None = None,
 ) -> dict[str, Any]:
     """Build the report.validation block described in design doc 08."""
-    if isinstance(bars, dict):
-        raise ValueError("multi-symbol validation is not supported")
-    if len(bars) < 24:
+    bars = normalize_bars_input(bars)
+    if clock_length(bars) < 24:
         raise ValueError("Need at least 24 price bars to run validation.")
 
     cfg = {**DEFAULT_VALIDATION_CONFIG, **(config or {})}

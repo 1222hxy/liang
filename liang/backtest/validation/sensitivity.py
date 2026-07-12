@@ -20,6 +20,7 @@ from __future__ import annotations
 from itertools import product
 from typing import Any
 
+from .data import BarsInput
 from .walkforward import _generate_folds, _merge_params
 
 DEFAULT_METRIC = "sharpeRatio"
@@ -27,7 +28,7 @@ DEFAULT_METRIC = "sharpeRatio"
 
 def run_param_sensitivity(
     *,
-    bars: list[dict[str, Any]],
+    bars: BarsInput,
     strategy: dict[str, Any],
     axes: dict[str, list[Any]],
     initial_capital: float,

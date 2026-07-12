@@ -66,3 +66,6 @@ class ScriptStrategy(RuntimeStrategy):
 
     def indicator_series(self) -> dict[str, list[float | None]]:
         return {}
+
+    def custom_series(self) -> dict[str, list[dict[str, float | int]]]:
+        return self.runtime.custom_series

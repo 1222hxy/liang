@@ -36,6 +36,23 @@ export const analysisRunsResponseSchema = z
   .object({ runs: z.array(analysisRunSummarySchema) })
   .catchall(z.unknown())
 
+export const analysisCustomSeriesPointSchema = z
+  .object({
+    time: z.number(),
+    value: z.number(),
+  })
+  .catchall(z.unknown())
+
+export const analysisCustomSeriesSchema = z.record(
+  z.string(),
+  z.array(analysisCustomSeriesPointSchema),
+)
+
+const analysisSeriesSchema = z
+  .object({
+    custom: analysisCustomSeriesSchema.optional(),
+  })
+  .catchall(z.unknown())
 
 export const analysisReportSchema = z
   .object({
@@ -54,7 +71,7 @@ export const analysisReportSchema = z
         tradeCount: z.number(),
       })
       .catchall(z.unknown()),
-    series: z.record(z.string(), z.unknown()).optional().default({}),
+    series: analysisSeriesSchema.optional().default({}),
     trades: z.array(z.record(z.string(), z.unknown())).optional().default([]),
   })
   .catchall(z.unknown())

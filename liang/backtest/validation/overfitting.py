@@ -23,6 +23,7 @@ from itertools import combinations
 from typing import Any
 
 from ..engine.metrics import per_bar_returns
+from .data import BarsInput, normalize_bars_input
 from .walkforward import _merge_params
 
 EULER_MASCHERONI = 0.5772156649015329
@@ -189,7 +190,7 @@ def run_pbo_cscv(*, per_trial_returns: list[list[float]], blocks: int = DEFAULT_
 
 def run_overfitting_analysis(
     *,
-    bars: list[dict[str, Any]],
+    bars: BarsInput,
     strategy: dict[str, Any],
     param_grid: list[dict[str, Any]],
     initial_capital: float,
@@ -205,6 +206,7 @@ def run_overfitting_analysis(
     """
     if not param_grid:
         raise ValueError("param_grid must not be empty")
+    bars = normalize_bars_input(bars)
 
     from ..analysis import simulate_strategy  # local import: avoids a cycle with analysis.py
 

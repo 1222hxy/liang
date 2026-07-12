@@ -62,8 +62,45 @@ def test_build_report_runs_script_and_carries_fills():
     assert report["strategy"]["market"] == "futures"
     assert report["orderLifecycle"], "lifecycle events expected"
     assert report["orderFills"], "order fills expected in the report"
+    assert "custom" not in report["series"]
     for f in report["orderFills"]:
         assert f["engineOrderId"] and f["clientOrderId"]
+
+
+def test_record_series_are_reported_deterministically():
+    source = """
+def initialize(context):
+    set_universe("BTCUSDT")
+    g.n = 0
+
+def handle_data(context, data):
+    g.n += 1
+    record(signal=g.n, threshold=0.25)
+    record(signal=g.n * 10)
+"""
+    strategy = normalize_custom_strategy({
+        "id": "record-series", "sourceCode": source, "parameters": {},
+    })
+    reports = [
+        build_analysis_report(
+            bars=_bars(),
+            strategy=strategy,
+            symbol="BTCUSDT",
+            interval="1h",
+            initial_capital=10_000.0,
+            data_files=[],
+            source_mode="mock",
+        )
+        for _ in range(2)
+    ]
+
+    first = reports[0]["series"]["custom"]
+    second = reports[1]["series"]["custom"]
+    assert first == second
+    assert list(first) == ["signal", "threshold"]
+    assert len(first["signal"]) == len(reports[0]["series"]["price"]) - 1
+    assert [point["value"] for point in first["signal"][:3]] == [10.0, 20.0, 30.0]
+    assert all(point["value"] == 0.25 for point in first["threshold"])
 
 
 def test_bad_script_is_clean_value_error_not_500():

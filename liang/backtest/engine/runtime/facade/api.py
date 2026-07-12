@@ -14,6 +14,7 @@ The stock-market helpers (fundamentals, index/industry membership) raise
 from __future__ import annotations
 
 import datetime as _dt
+import math
 from typing import Any, Callable, Mapping, Sequence
 
 from ..context import StrategyState
@@ -23,6 +24,7 @@ from ..types import OrderIntent, OrderStatus
 
 _raw_get = object.__getattribute__
 _raw_set = object.__setattr__
+_MAX_CUSTOM_SERIES = 16
 
 
 class _OpaqueFacadeObject:
@@ -333,6 +335,7 @@ class FacadeRuntime:
         self._ctx: Any = None
         self._context = _Context(self)
         self._pending_schedules: list[tuple[str, Callable[[Any], None], int, str]] = []
+        self._custom_series: dict[str, dict[int, float]] = {}
 
     # --- runner glue -----------------------------------------------------
     def bind(self, ctx: Any) -> None:
@@ -380,6 +383,17 @@ class FacadeRuntime:
         return {
             symbol: _BarData(dict(self._data_for(symbol).current_bar()))
             for symbol in sorted(self.universe_symbols)
+        }
+
+    @property
+    def custom_series(self) -> dict[str, list[dict[str, float | int]]]:
+        return {
+            name: [
+                {"time": timestamp, "value": points[timestamp]}
+                for timestamp in sorted(points)
+            ]
+            for name, points in sorted(self._custom_series.items())
+            if points
         }
 
     # --- helpers ---------------------------------------------------------
@@ -510,6 +524,31 @@ class FacadeRuntime:
 
     def get_current_data(self) -> dict[str, _BarData]:
         return self.current_data()
+
+    def record(self, **values: Any) -> None:
+        if not values:
+            return
+        names = list(values)
+        if any(not name.strip() for name in names):
+            raise ValueError("record series names cannot be empty")
+        if len(set(self._custom_series) | set(names)) > _MAX_CUSTOM_SERIES:
+            raise ValueError(
+                f"record supports at most {_MAX_CUSTOM_SERIES} custom series"
+            )
+        normalized: dict[str, float] = {}
+        for name, value in values.items():
+            try:
+                number = float(value)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise TypeError(
+                    f"record value for {name!r} must be numeric"
+                ) from exc
+            if not math.isfinite(number):
+                raise ValueError(f"record value for {name!r} must be finite")
+            normalized[name] = number
+        timestamp = int(self.ctx.now)
+        for name, value in normalized.items():
+            self._custom_series.setdefault(name, {})[timestamp] = value
 
     # --- universe / scheduling ------------------------------------------
     def set_universe(self, security: str | Sequence[str]) -> None:
@@ -643,6 +682,7 @@ def build_namespace(runtime: FacadeRuntime) -> dict[str, Any]:
         "history": _FacadeCallable(runtime.history),
         "attribute_history": _FacadeCallable(runtime.attribute_history),
         "get_current_data": _FacadeCallable(runtime.get_current_data),
+        "record": _FacadeCallable(runtime.record),
         # universe / scheduling
         "set_universe": _FacadeCallable(runtime.set_universe),
         "set_benchmark": _FacadeCallable(runtime.set_benchmark),

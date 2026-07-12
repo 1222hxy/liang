@@ -19,13 +19,20 @@ from __future__ import annotations
 from copy import deepcopy
 from typing import Any, Literal
 
+from .data import (
+    BarsInput,
+    clock_timeline,
+    normalize_bars_input,
+    slice_on_clock,
+)
+
 DEFAULT_FOLDS = 5
 DEFAULT_IS_METRIC = "sharpeRatio"
 
 
 def _generate_folds(
     *,
-    bars: list[dict[str, Any]],
+    bars: BarsInput,
     folds: int,
     window: Literal["rolling", "anchored"] = "rolling",
     embargo_bars: int = 0,
@@ -43,7 +50,9 @@ def _generate_folds(
     if folds < 1:
         raise ValueError("folds must be >= 1")
 
-    n = len(bars)
+    bars = normalize_bars_input(bars)
+    timeline = clock_timeline(bars)
+    n = len(timeline)
     block = n // (folds + 1)
     if block < 2:
         raise ValueError("not enough bars to form the requested number of folds")
@@ -62,15 +71,19 @@ def _generate_folds(
         if oos_end_used <= oos_start:
             raise ValueError("embargo_bars leaves an empty OOS window")
 
-        is_bars = bars[is_start:is_end]
-        oos_bars = bars[oos_start:oos_end_used]
+        is_bars = slice_on_clock(
+            bars, is_start, is_end, timeline=timeline
+        )
+        oos_bars = slice_on_clock(
+            bars, oos_start, oos_end_used, timeline=timeline
+        )
         result.append(
             {
                 "foldIndex": i,
                 "isBars": is_bars,
                 "oosBars": oos_bars,
-                "isRange": (is_bars[0]["time"], is_bars[-1]["time"]),
-                "oosRange": (oos_bars[0]["time"], oos_bars[-1]["time"]),
+                "isRange": (timeline[is_start], timeline[is_end - 1]),
+                "oosRange": (timeline[oos_start], timeline[oos_end_used - 1]),
             }
         )
 
@@ -85,7 +98,7 @@ def _merge_params(strategy: dict[str, Any], overrides: dict[str, Any]) -> dict[s
 
 def _select_best_on_is(
     *,
-    is_bars: list[dict[str, Any]],
+    is_bars: BarsInput,
     strategy: dict[str, Any],
     param_grid: list[dict[str, Any]],
     initial_capital: float,
@@ -108,7 +121,7 @@ def _select_best_on_is(
 
 def run_walk_forward(
     *,
-    bars: list[dict[str, Any]],
+    bars: BarsInput,
     strategy: dict[str, Any],
     param_grid: list[dict[str, Any]],
     initial_capital: float,

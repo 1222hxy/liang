@@ -652,36 +652,81 @@ def generate_validation_bundle(
     use_binance_data: bool = True,
     strategies: list[str] | None = None,
     custom_strategies: list[dict[str, Any]] | None = None,
+    universe: str | Iterable[str] | None = None,
     validation_config: dict[str, Any] | None = None,
     on_progress: Callable[[str, int], None] | None = None,
 ) -> dict[str, Any]:
-    bars, data_files, mode, fallback_reason = load_price_bars(
-        symbol=symbol,
-        interval=interval,
-        start_date=start_date,
-        end_date=end_date,
-        data_root=data_root,
-        use_binance_data=use_binance_data,
-    )
-    reports_root.mkdir(parents=True, exist_ok=True)
     if custom_strategies:
         selected = [normalize_custom_strategy(raw) for raw in custom_strategies]
     else:
         selected = [preset for preset in STRATEGY_PRESETS
                     if strategies is None or preset["id"] in strategies]
+    symbols = _analysis_universe(symbol, universe, selected)
+    requires_futures_data = any(
+        str(
+            item.get("market")
+            or item.get("parameters", {}).get("market")
+            or ""
+        ).lower()
+        == "futures"
+        for item in selected
+    )
     funding_data = None
     risk_data = None
-    if mode == "binance-download" and any(
-        (item.get("market") or item.get("parameters", {}).get("market")) == "futures"
-        for item in selected
-    ):
+    if len(symbols) > 1 and use_binance_data:
+        loaded = load_multi_symbol_market_data(
+            symbols,
+            interval=interval,
+            start=start_date,
+            end=end_date,
+            output_dir=data_root,
+            include_funding=requires_futures_data,
+            include_mark_prices=requires_futures_data,
+            include_brackets=requires_futures_data,
+            include_rules=requires_futures_data,
+        )
+        bars, data_files, funding_data, risk_data = _multi_market_inputs(
+            loaded, symbol
+        )
+        if not requires_futures_data:
+            funding_data = None
+            risk_data = None
+        mode = "binance-download"
+        fallback_reason = None
+    elif len(symbols) > 1:
+        bars = {
+            item: build_mock_price_bars(
+                symbol=item,
+                interval=interval,
+                start_date=start_date,
+                end_date=end_date,
+            )
+            for item in symbols
+        }
+        data_files = []
+        mode = "mock"
+        fallback_reason = None
+    else:
+        bars, data_files, mode, fallback_reason = load_price_bars(
+            symbol=symbol,
+            interval=interval,
+            start_date=start_date,
+            end_date=end_date,
+            data_root=data_root,
+            use_binance_data=use_binance_data,
+        )
+    reports_root.mkdir(parents=True, exist_ok=True)
+    if funding_data is None and mode == "binance-download" and requires_futures_data:
+        primary_bars = _primary_bar_series(bars, symbol)
         funding_data = fetch_funding_rates(
             symbol,
-            int(bars[0]["time"]) - 8 * 3600,
-            int(bars[-1]["time"]),
+            int(primary_bars[0]["time"]) - 8 * 3600,
+            int(primary_bars[-1]["time"]),
             output_dir=data_root / "funding",
         )
-        risk_data = _load_futures_risk_data(symbol, interval, bars, data_root)
+        risk_data = _load_futures_risk_data(
+            symbol, interval, primary_bars, data_root
+        )
     created: list[dict[str, Any]] = []
     for preset in selected:
         report = build_validation_report(
@@ -1992,6 +2037,10 @@ def build_analysis_report(
         },
     }
 
+    custom_series = simulation.get("customSeries")
+    if custom_series:
+        report["series"]["custom"] = custom_series
+
     if len(bars_by_symbol) > 1:
         report["perSymbol"] = build_per_symbol_summary(
             symbols=bars_by_symbol,
@@ -2039,8 +2088,9 @@ def build_validation_report(
     on_validation_progress: Callable[[str, int], None] | None = None,
 ) -> dict[str, Any]:
     """Build a normal analysis report plus an additive validation block."""
-    if isinstance(bars, dict):
-        raise ValueError("multi-symbol validation is not supported")
+    from .validation.data import normalize_bars_input
+
+    bars = normalize_bars_input(bars)
     report = build_analysis_report(
         bars=bars,
         strategy=strategy,
@@ -3186,7 +3236,7 @@ def _simulate_script_strategy(
         raise ValueError(f"策略脚本运行出错：{exc}") from exc
     result = runtime.result
 
-    return {
+    simulation = {
         "finalCapital": result.final_capital,
         "equitySeries": result.equity_series,
         "drawdownSeries": result.drawdown_series,
@@ -3206,6 +3256,9 @@ def _simulate_script_strategy(
         "events": result.events,
         "_engineTag": "futures-runtime-engine",
     }
+    if runtime.custom_series:
+        simulation["customSeries"] = runtime.custom_series
+    return simulation
 
 
 def hft_fills_from_records(records: Any) -> list[dict[str, Any]]:

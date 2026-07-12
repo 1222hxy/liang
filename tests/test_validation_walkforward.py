@@ -78,6 +78,47 @@ def test_generate_folds_unknown_window_raises():
         _generate_folds(bars=_bars(), folds=3, window="bogus")
 
 
+def test_generate_folds_slices_sparse_symbols_on_one_union_clock():
+    def rows(symbol: str, times: list[int]) -> list[dict]:
+        return [
+            {
+                "symbol": symbol,
+                "interval": "1h",
+                "time": time,
+                "open": 100.0,
+                "high": 101.0,
+                "low": 99.0,
+                "close": 100.0,
+                "volume": 1_000.0,
+            }
+            for time in times
+        ]
+
+    btc_times = [index * 2 * 3600 for index in range(8)]
+    eth_times = [(index * 2 + 1) * 3600 for index in range(8)]
+    timeline = sorted([*btc_times, *eth_times])
+    fold = _generate_folds(
+        bars={
+            "BTCUSDT": rows("BTCUSDT", btc_times),
+            "ETHUSDT": rows("ETHUSDT", eth_times),
+        },
+        folds=1,
+    )[0]
+
+    assert fold["isRange"] == (timeline[0], timeline[7])
+    assert fold["oosRange"] == (timeline[8], timeline[-1])
+    assert sorted(
+        row["time"]
+        for symbol_rows in fold["isBars"].values()
+        for row in symbol_rows
+    ) == timeline[:8]
+    assert sorted(
+        row["time"]
+        for symbol_rows in fold["oosBars"].values()
+        for row in symbol_rows
+    ) == timeline[8:]
+
+
 # --- purge / embargo gap proof (leakage-catch acceptance criterion) --------------------
 
 def test_purge_bars_widens_the_is_oos_gap_by_exactly_purge_bars():

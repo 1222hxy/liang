@@ -11,7 +11,7 @@ machine. The declarative runner is left completely untouched (zero regression).
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from ..broker import Broker
@@ -39,6 +39,7 @@ class RuntimeEngineResult:
     result: FuturesEngineResult
     order_events: list[dict[str, Any]]
     order_fills: list[dict[str, Any]]
+    custom_series: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
 
 
 def run_runtime_backtest(bars: list[dict[str, Any]] | dict[str, list[dict[str, Any]]],
@@ -199,6 +200,7 @@ def run_runtime_backtest(bars: list[dict[str, Any]] | dict[str, list[dict[str, A
         result=result,
         order_events=[event.to_dict() for event in gateway.events],
         order_fills=[fill.to_dict() for fill in gateway.fill_records],
+        custom_series=_build_custom_series(strategy),
     )
 
 
@@ -457,6 +459,7 @@ def _run_multi_runtime_backtest(
         result=result,
         order_events=[event.to_dict() for event in gateway.events],
         order_fills=[fill.to_dict() for fill in gateway.fill_records],
+        custom_series=_build_custom_series(strategy),
     )
 
 
@@ -550,3 +553,14 @@ def _build_indicator_series(strategy: Any, bars: list[dict[str, Any]]) -> dict[s
         if points:
             accum[name] = points
     return accum
+
+
+def _build_custom_series(strategy: Any) -> dict[str, list[dict[str, Any]]]:
+    series = getattr(strategy, "custom_series", None)
+    if not callable(series):
+        return {}
+    return {
+        str(name): [dict(point) for point in points]
+        for name, points in sorted(series().items())
+        if points
+    }

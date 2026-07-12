@@ -25,6 +25,10 @@ _ALLOWED_IMPORTS = frozenset({
     "math", "statistics", "datetime", "random", "collections", "itertools",
     "functools", "operator", "decimal", "fractions", "numbers", "numpy",
 })
+_ALLOWED_PROJECT_IMPORTS = frozenset({
+    "liang.backtest.engine.cross_section",
+    "liang.backtest.engine.indicators",
+})
 
 _SAFE_BUILTINS = (
     "abs", "all", "any", "bool", "bytes", "callable", "chr", "classmethod",
@@ -44,6 +48,9 @@ _SAFE_BUILTINS = (
 def _guarded_import(name: str, *args: Any, **kwargs: Any) -> Any:
     root = name.split(".")[0]
     if root in _ALLOWED_IMPORTS:
+        return __import__(name, *args, **kwargs)
+    fromlist = args[2] if len(args) >= 3 else kwargs.get("fromlist", ())
+    if name in _ALLOWED_PROJECT_IMPORTS and fromlist:
         return __import__(name, *args, **kwargs)
     raise ImportError(f"importing {name!r} is not allowed in strategy files")
 

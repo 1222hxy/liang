@@ -3,7 +3,7 @@ import { lazy, Suspense } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { Area, AreaChart, Bar, BarChart, CartesianGrid, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
 import { toast } from 'sonner'
-import type { ResearchCandle, ResearchMarker } from '@/components/charts/research-candlestick-chart'
+import type { ResearchCandle, ResearchCustomSeries, ResearchMarker } from '@/components/charts/research-candlestick-chart'
 import { PageHeader } from '@/components/layout/page-header'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
@@ -35,6 +35,10 @@ export function ReportDetailPage() {
   const pnl = rows(series.pnlDistribution)
   const candles = rows(series.price).map((item) => ({ time: number(item.time), open: number(item.open), high: number(item.high), low: number(item.low), close: number(item.close) })).filter((item) => item.time && item.open) as ResearchCandle[]
   const markers = rows(series.markers).map((item) => ({ time: number(item.time), action: String(item.action || ''), label: String(item.label || ''), side: String(item.side || '') })).filter((item) => item.time) as ResearchMarker[]
+  const customSeries = Object.entries(series.custom ?? {}).map(([name, points]) => ({
+    name,
+    points: points.map((point) => ({ time: point.time, value: point.value })),
+  })) as ResearchCustomSeries[]
   const trades = data?.trades ?? []
   const strategyName = String(data?.strategy?.name || data?.strategy?.strategyName || '量化策略报告')
   const sourceSymbol = String(data?.source?.symbol || (Array.isArray(data?.source?.symbols) ? data.source.symbols.join(', ') : ''))
@@ -60,7 +64,7 @@ export function ReportDetailPage() {
           <ChartCard title="回撤曲线" description="相对于历史权益高点的下行幅度"><ResponsiveContainer width="100%" height={300}><AreaChart data={drawdown}><CartesianGrid strokeDasharray="3 3" vertical={false} stroke="var(--border)" /><XAxis dataKey="time" hide /><YAxis width={70} tick={{ fontSize: 11 }} /><Tooltip contentStyle={{ background: 'var(--popover)', borderColor: 'var(--border)', borderRadius: 10 }} /><Area type="monotone" dataKey="value" stroke="var(--chart-5)" fill="var(--chart-5)" fillOpacity={0.13} /></AreaChart></ResponsiveContainer></ChartCard>
           <ChartCard title="逐笔盈亏分布" description="策略成交结果的离散分布" wide><ResponsiveContainer width="100%" height={300}><BarChart data={pnl}><CartesianGrid strokeDasharray="3 3" vertical={false} stroke="var(--border)" /><XAxis dataKey="tradeId" tick={{ fontSize: 10 }} /><YAxis width={70} tick={{ fontSize: 11 }} /><Tooltip contentStyle={{ background: 'var(--popover)', borderColor: 'var(--border)', borderRadius: 10 }} /><Bar dataKey="pnl" fill="var(--chart-3)" radius={[4, 4, 0, 0]} /></BarChart></ResponsiveContainer></ChartCard>
         </TabsContent>
-        <TabsContent value="price"><Card className="shadow-none"><CardHeader><CardTitle className="text-base">回测价格与策略标记</CardTitle><CardDescription>仅用于研究报告回放，不是实时交易终端。</CardDescription></CardHeader><CardContent>{candles.length ? <Suspense fallback={<div className="h-[390px] animate-pulse rounded-xl bg-muted" />}><ResearchCandlestickChart candles={candles} markers={markers} /></Suspense> : <Empty text="当前报告没有价格序列。" />}</CardContent></Card></TabsContent>
+        <TabsContent value="price"><Card className="shadow-none"><CardHeader><CardTitle className="text-base">回测价格与策略标记</CardTitle><CardDescription>自定义研究序列显示在价格下方的独立面板；仅用于报告回放。</CardDescription></CardHeader><CardContent>{candles.length ? <Suspense fallback={<div className="h-[390px] animate-pulse rounded-xl bg-muted" />}><ResearchCandlestickChart candles={candles} markers={markers} customSeries={customSeries} /></Suspense> : <Empty text="当前报告没有价格序列。" />}</CardContent></Card></TabsContent>
         <TabsContent value="trades"><Card className="overflow-hidden shadow-none"><CardHeader><CardTitle className="text-base">成交审计</CardTitle><CardDescription>只读展示策略运行产生的成交、成本和退出原因。</CardDescription></CardHeader><CardContent className="p-0">{trades.length ? <Table><TableHeader><TableRow><TableHead>编号</TableHead><TableHead>方向</TableHead><TableHead>入场</TableHead><TableHead>退出</TableHead><TableHead className="text-right">数量</TableHead><TableHead className="text-right">PnL</TableHead><TableHead>退出原因</TableHead></TableRow></TableHeader><TableBody>{trades.slice(0, 200).map((trade, index) => <TableRow key={String(trade.tradeId || index)}><TableCell className="font-mono text-xs">{String(trade.tradeId || index + 1)}</TableCell><TableCell><Badge variant="outline">{String(trade.direction || '—')}</Badge></TableCell><TableCell className="numeric">{formatNumber(trade.entryPrice, 4)}</TableCell><TableCell className="numeric">{formatNumber(trade.exitPrice, 4)}</TableCell><TableCell className="numeric text-right">{formatNumber(trade.quantity, 6)}</TableCell><TableCell className={`numeric text-right ${number(trade.pnl) >= 0 ? 'text-success' : 'text-destructive'}`}>{formatNumber(trade.pnl, 2)}</TableCell><TableCell className="max-w-60 truncate text-xs text-muted-foreground">{String(trade.exitReason || '—')}</TableCell></TableRow>)}</TableBody></Table> : <Empty text="当前报告没有成交记录。" />}</CardContent></Card></TabsContent>
         <TabsContent value="validation"><ValidationPanel validation={data.validation} /></TabsContent>
         <TabsContent value="snapshot"><Card className="shadow-none"><CardHeader><CardTitle className="text-base">实验参数快照</CardTitle><CardDescription>用于复现本次研究，不包含浏览器凭据。</CardDescription></CardHeader><CardContent><pre className="max-h-[36rem] overflow-auto rounded-xl border bg-muted/35 p-5 font-mono text-xs leading-6">{JSON.stringify(data.configSnapshot, null, 2)}</pre></CardContent></Card></TabsContent>

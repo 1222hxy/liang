@@ -20,6 +20,8 @@ from copy import deepcopy
 from typing import Any, Sequence
 
 from ..engine.metrics import max_drawdown
+from ..engine.runtime.alignment import align_bars
+from .data import BarsBySymbol, BarsInput, normalize_bars_input
 
 DEFAULT_ITERATIONS = 200
 DEFAULT_BLOCK_SIZE = 5
@@ -127,12 +129,135 @@ def _block_bootstrap_returns(
     the source) to preserve local autocorrelation, then trim to length."""
     if not returns:
         return []
-    n = len(returns)
-    out: list[float] = []
+    indices = _block_bootstrap_indices(
+        len(returns),
+        block_size=block_size,
+        target_length=target_length,
+        rng=rng,
+    )
+    return [returns[index] for index in indices]
+
+
+def _block_bootstrap_indices(
+    source_length: int,
+    *,
+    block_size: int,
+    target_length: int,
+    rng: random.Random,
+) -> list[int]:
+    """Draw one circular block-index sequence.
+
+    Multi-symbol bootstrap calls this exactly once per iteration and applies
+    the returned indices to every symbol's aligned return vector.  This is the
+    load-bearing guarantee that cross-symbol dependence is not destroyed by
+    independently resampling each market.
+    """
+    if source_length < 0 or target_length < 0:
+        raise ValueError("bootstrap lengths must be non-negative")
+    if block_size < 1:
+        raise ValueError("block_size must be >= 1")
+    if target_length == 0:
+        return []
+    if source_length == 0:
+        raise ValueError("cannot bootstrap a non-empty sample from no returns")
+
+    out: list[int] = []
     while len(out) < target_length:
-        start = rng.randrange(n)
-        out.extend(returns[(start + k) % n] for k in range(block_size))
+        start = rng.randrange(source_length)
+        out.extend((start + offset) % source_length for offset in range(block_size))
     return out[:target_length]
+
+
+def _aligned_bar_returns(
+    bars: BarsBySymbol,
+) -> tuple[tuple[int, ...], dict[str, list[float]]]:
+    """Build per-symbol return vectors on the runtime's common clock.
+
+    A fresh bar contributes its return from that symbol's previous close.  A
+    stale clock point (or a symbol's first observation) contributes ``0.0``.
+    The resulting vectors all have ``len(timeline) - 1`` entries and therefore
+    accept one shared bootstrap-index sequence even when listings or gaps
+    differ between symbols.
+    """
+    alignment = align_bars(bars)
+    if len(alignment.timeline) < 2:
+        raise ValueError("bars must have at least 2 aligned clock points")
+
+    returns_by_symbol: dict[str, list[float]] = {}
+    for symbol in sorted(bars):
+        rows = bars[symbol]
+        if not rows:
+            raise ValueError(f"bars for {symbol} must not be empty")
+        previous_close: float | None = None
+        returns: list[float] = []
+        for clock_index in range(len(alignment.timeline)):
+            is_fresh = not alignment.stale[symbol][clock_index]
+            current_close: float | None = None
+            if is_fresh:
+                source_index = alignment.visible_indices[symbol][clock_index]
+                current_close = float(rows[source_index]["close"])
+            if clock_index > 0:
+                if current_close is None or previous_close is None:
+                    returns.append(0.0)
+                else:
+                    returns.append(
+                        current_close / previous_close - 1
+                        if previous_close
+                        else 0.0
+                    )
+            if current_close is not None:
+                previous_close = current_close
+        returns_by_symbol[symbol] = returns
+
+    return alignment.timeline, returns_by_symbol
+
+
+def _bars_from_aligned_bootstrap(
+    bars: BarsBySymbol,
+    *,
+    timeline: tuple[int, ...],
+    returns_by_symbol: dict[str, list[float]],
+    indices: list[int],
+) -> BarsBySymbol:
+    """Rebuild every symbol using the same sampled aligned-return indices.
+
+    Original timestamps and gaps are retained.  Prices may evolve through a
+    target-side gap, but the runtime still receives a bar only at the symbol's
+    original fresh clock points, so bootstrap does not fabricate liquidity or
+    strategy callbacks.
+    """
+    if len(indices) != len(timeline) - 1:
+        raise ValueError("bootstrap index count must equal timeline length - 1")
+    timeline_index = {time: index for index, time in enumerate(timeline)}
+    rebuilt: BarsBySymbol = {}
+
+    for symbol in sorted(bars):
+        original = bars[symbol]
+        synthetic = deepcopy(original)
+        sampled = [returns_by_symbol[symbol][index] for index in indices]
+        first_clock = timeline_index[int(original[0]["time"])]
+        running_close = float(original[0]["close"])
+
+        by_clock = {
+            timeline_index[int(row["time"])]: source_index
+            for source_index, row in enumerate(original)
+        }
+        for clock_index in range(first_clock + 1, len(timeline)):
+            running_close *= 1 + sampled[clock_index - 1]
+            source_index = by_clock.get(clock_index)
+            if source_index is None:
+                continue
+            source = original[source_index]
+            target = synthetic[source_index]
+            original_close = float(source["close"])
+            scale = running_close / original_close if original_close else 1.0
+            target["close"] = running_close
+            target["open"] = float(source["open"]) * scale
+            target["high"] = float(source["high"]) * scale
+            target["low"] = float(source["low"]) * scale
+        rebuilt[symbol] = synthetic
+
+    return rebuilt
 
 
 def _bars_from_bootstrapped_returns(
@@ -158,7 +283,7 @@ def _bars_from_bootstrapped_returns(
 
 def run_block_bootstrap(
     *,
-    bars: list[dict[str, Any]],
+    bars: BarsInput,
     strategy: dict[str, Any],
     initial_capital: float,
     rng: random.Random,
@@ -169,13 +294,31 @@ def run_block_bootstrap(
     performance distribution. The only method that re-executes the engine."""
     from ..analysis import simulate_strategy  # local import: avoids a cycle with analysis.py
 
-    returns = _bar_returns(bars)
+    bars = normalize_bars_input(bars)
+    if isinstance(bars, dict):
+        timeline, returns_by_symbol = _aligned_bar_returns(bars)
+        return_count = len(timeline) - 1
+    else:
+        returns = _bar_returns(bars)
+        return_count = len(returns)
     samples: dict[str, list[float]] = {"sharpeRatio": [], "totalReturn": [], "maxDrawdown": []}
     for _ in range(iterations):
-        bootstrapped = _block_bootstrap_returns(
-            returns, block_size=block_size, target_length=len(returns), rng=rng
+        indices = _block_bootstrap_indices(
+            return_count,
+            block_size=block_size,
+            target_length=return_count,
+            rng=rng,
         )
-        synthetic_bars = _bars_from_bootstrapped_returns(bars, bootstrapped)
+        if isinstance(bars, dict):
+            synthetic_bars: BarsInput = _bars_from_aligned_bootstrap(
+                bars,
+                timeline=timeline,
+                returns_by_symbol=returns_by_symbol,
+                indices=indices,
+            )
+        else:
+            bootstrapped = [returns[index] for index in indices]
+            synthetic_bars = _bars_from_bootstrapped_returns(bars, bootstrapped)
         result = simulate_strategy(bars=synthetic_bars, strategy=strategy, initial_capital=initial_capital)
         metrics = result.get("metrics") or {}
         samples["sharpeRatio"].append(metrics.get("sharpeRatio", 0.0))
@@ -215,7 +358,7 @@ def run_trade_resample(
 
 def run_monte_carlo(
     *,
-    bars: list[dict[str, Any]],
+    bars: BarsInput,
     strategy: dict[str, Any],
     initial_capital: float,
     trades: list[dict[str, Any]] | None = None,
@@ -234,6 +377,7 @@ def run_monte_carlo(
 
     Only the methods named in ``methods`` are run and included.
     """
+    bars = normalize_bars_input(bars)
     needs_trades = "tradeOrderShuffle" in methods or "tradeResample" in methods
     if needs_trades and trades is None:
         from ..analysis import simulate_strategy  # local import: avoids a cycle with analysis.py

@@ -4,6 +4,10 @@
 > **不碰引擎内核**（`run_backtest` / `run_futures_backtest` 一行不改），只在它们之上做多次运行、切片、扰动、聚合。
 > 标签沿用本目录约定：**【现状】** 已实现可依赖；**【目标】** 本套件要新建；**【约束】** 硬规则；**【验收】** 如何自证。
 > 依赖顺序：**建议在合约阶段 2/3（强平/funding，见 [07](./07-futures-strategy-framework.md) 进度表）收完后再做本篇**——那是*正确性*，本篇是*可信度*，正确性没到位时验证也没意义。但本篇与合约引擎解耦，可独立推进。
+>
+> **实施更新（2026-07-12）**：组合级多标的验证已经落地。验证入口接受
+> `dict[symbol, bars]`，时间折切和块采样复用 runtime 的统一时钟；统计以共享账户的组合
+> 权益曲线为准。单标的 list 契约保持不变。
 
 ---
 
@@ -79,6 +83,9 @@
 - **CPCV（组合式净化交叉验证）**：多折训练/测试组合，**purge**（剔除跨越训练/测试边界、指标有重叠的样本）+ **embargo**（测试段后再空一小段），杜绝信息泄漏。这是 López de Prado 对时间序列 CV 的标准修正。
 - **产出**：`walkForward.folds[]`（每折 IS/OOS 指标、参数）、`oosConsistency`（OOS 与 IS 绩效的衰减比、方向一致率）。
 - **【约束】** 折与折之间**不得泄漏**：OOS 段绝不参与该段参数选择；purge/embargo 必须实现，不能只是简单切片。
+- **多标的【现状】**：折边界按 `align_bars` 的 union timeline 计算，再把同一时钟区间
+  同步切到每个 symbol；IS 选参与 OOS 打分都把完整 bars dict 喂给多标的 runtime，指标来自
+  共享账户的组合 `equitySeries`。
 
 ### 3.2 参数稳健性热图【目标】
 
@@ -106,6 +113,9 @@
   3. **交易重采样**（有放回）→ 期望收益/ Sharpe 分布。
 - 产出 `monteCarlo.{metric}.{p05,p50,p95}` 置信区间 + 直方图数据。**把一条曲线变成一个分布**。
 - **【约束】** 需要确定性：随机种子入 `configSnapshot`，同种子同输出（可复现）。
+- **多标的【现状】**：成交顺序打乱和交易重采样直接使用带 symbol 的组合成交；bar
+  bootstrap 先把各标的收益投影到 union timeline（stale/首点为 0），每轮只抽一份 circular
+  block 索引并应用到所有标的。重建后保留每个 symbol 原有时间戳与缺口，不伪造流动性。
 
 ### 3.5 过拟合量化【目标 · 头等】
 
@@ -165,7 +175,7 @@
 - **阶段 D｜参数热图**（§3.2）：OOS 网格 + 高原评分。验收：宽高原策略 plateauScore 高、尖峰策略低。**✅ 完成**——新建 `liang/backtest/validation/sensitivity.py::run_param_sensitivity`，复用阶段 C 的 `_generate_folds`/`_merge_params`（不做二次实现），对 `axes: dict[str, list[Any]]`（1~2 个参数名→候选值列表）做笛卡尔积得到网格点，每点用 `_merge_params` 构造候选策略后**只对每折的 `oosBars`** 跑 `simulate_strategy`（完全不碰 `isBars`），取指标跨折均值作为该网格点分数——直接满足"热图用 OOS 而非 IS"的约束。`_plateau_score(values_by_coords, shape)` 收集网格里所有沿单轴相邻格子的 `|Δvalue|`，`plateauScore = 1/(1+meanGradient)`：全平坦（含单格无邻居的退化情形）恰好 1.0，邻格差异越大分数越低但恒在 `(0,1]`——不预设"多稳健算稳健"的绝对阈值，只保证相对关系正确（平坦网格分数严格高于同尺寸尖峰网格）。`tests/test_validation_sensitivity.py`（13 用例，一次全绿）：1/2 轴网格形状与坐标正确、白盒验证网格值与手动只用 `oosBars` 复算完全一致、`_plateau_score` 对手算小网格（1D 线性梯度、2D 单点尖峰）精确匹配公式、平坦 vs 尖峰同尺寸对比、端到端结构+幂等性、`axes` 为空/超过 2 轴/某轴空列表均报 `ValueError`。全量回归 139 passed（阶段 A 5 + B 13 + C 14 + D 13，另有独立的 `test_runtime_engine.py` 11），零破坏。同阶段 A/B/C，`validation` 顶层块/API/CLI/前端未接入——留给阶段 F。
 - **阶段 E｜过拟合量化**（§3.5，DSR + PBO/CSCV）：验收见 §7。**✅ 完成**——新建 `liang/backtest/validation/overfitting.py`：内部统计口径统一用"周期性"(非年化) Sharpe（`_periodic_sharpe`），不复用 `engine/metrics.py::sharpe_ratio` 的年化版本，因为 PSR/DSR 公式里的 SR̂/偏度/峰度/样本数必须同一口径；`_norm_cdf`/`_norm_ppf`（对 `_norm_cdf` 二分求逆，已验证与标准正态分位数表精确匹配）不引入 numpy/scipy。`probabilistic_sharpe_ratio` + `expected_max_sharpe`（N 次试验里纯运气也能跑出的最大 Sharpe 期望，用 N 个候选 Sharpe 的经验标准差）组成 `deflated_sharpe_ratio`。`run_pbo_cscv` 用 CSCV：先对每个候选只跑一次 `simulate_strategy(bars=完整bars,...)` 拿逐 bar 收益率（复用 `engine/metrics.py::per_bar_returns`，读取既有纯函数工具不算碰引擎内核），之后所有分块组合（`blocks` 份等长切块，`C(blocks,blocks/2)` 种切分）都是对预算好的收益率列表纯算术切片，零额外引擎调用；每种组合按 IS 块 argmax 选中候选、算它在 OOS 块里的名次 `ω=rank/(N+1)`、`λ=ln(ω/(1-ω))≤0` 计入 PBO。`run_overfitting_analysis` 是编排入口，对 `param_grid` 全部候选各跑一次引擎、选周期 Sharpe 最高的、组装 `{"trials","selectedParams","deflatedSharpe","pbo","minTRL"}`。§7 两条对照实验直接测统计模块本身（`random.Random(seed)` 构造无 edge / 真 edge 两组合成逐 bar 收益率矩阵喂给 `deflated_sharpe_ratio`/`run_pbo_cscv`），不新造随机策略接入引擎（会碰 `engine/strategy(_builtin)`，越界）。**关键校准发现**：无 edge 的 best-of-N DSR 理论上应贴近 **0.5**（不是文档措辞里字面的"≈0"）——因为 `SR0*` 正是标定在噪声最大值的期望上，best-of-N 选中的噪声在这个基准下天生是"五五开"；已用种子=7/N=8/T=500 的诊断脚本验证：无 edge → DSR≈0.568、PBO≈0.714（正确判定"不可信"）；真 edge → DSR≈0.951、PBO≈0.057（正确判定"可信"）。测试断言用相对/区间判定，不断言字面"≈0"。`tests/test_validation_overfitting.py`（22 用例，一次全绿——除一处：`run_overfitting_analysis` 首次实现里读错了字段名 `equity` 应为 `equitySeries`，被端到端测试当场抓到并修正）：norm_cdf/ppf 互逆+已知分位数精确匹配、`_skew_kurtosis` 对称分布/已知偏斜小样本手算精确匹配/std=0 退化、PSR 在 SR̂==benchmark 时精确 0.5+单调性、`expected_max_sharpe` 边界情形、`run_pbo_cscv` 参数校验+白盒手算 2 候选 2 分块精确匹配 pbo=1.0、两条对照实验相对/区间断言、`run_overfitting_analysis` 端到端结构+幂等+空 `param_grid` 报错。全量回归 161 passed（阶段 A 5 + B 13 + C 14 + D 13 + E 22 + `test_runtime_engine.py` 11 + 其余既有），零破坏。同阶段 A/B/C/D，`validation` 顶层块/API/CLI/前端未接入——留给阶段 F。
 - **阶段 F｜验证编排 + API + 前端视图**（§5）：评分卡 + 分布 + 热图。**✅ 完成**——新建 `liang/backtest/validation/runner.py::run_validation` 作为唯一编排入口：默认推导内置策略的 1~2 轴参数空间（例如 trend-follow 的 `emaFast × emaSlow`，共 9 trials），统一调用阶段 A~E 输出 `validation` 顶层块；`analysis.py::build_validation_report` 复用普通报告后只增 `validation`，并在报告层把 NaN/Infinity 清洗成 JSON-safe `null`（统计模块仍保留原始数值语义）。`liang/api.py` 新增 `POST /api/backtests/validate`，复用现有 `BACKTEST_TASKS`、SSE `/stream`、`/result`、`/cancel` 生命周期，按 cost/walkForward/paramSensitivity/monteCarlo/overfitting 阶段发进度和日志，不阻塞事件循环。前端 `BacktestWorkbench.vue` 在当前报告上提供"运行验证"按钮，完成后自动跳到新验证报告；`BacktestReportTabs.vue` 仅在报告存在 `validation` 时显示"验证"tab，展示 PBO/DSR/OOS 一致性/高原评分、walk-forward 折、参数热图、成本曲线、蒙卡 p05/p50/p95。新增 `tests/test_validation_runner.py` + API smoke，回归 `184 passed`；`npm run build` 通过。
-- （后置）CPCV purge/embargo 完整版、组合级多标的验证、White Reality Check / SPA 多策略校正。
+- （后置）CPCV purge/embargo 完整版、White Reality Check / SPA 多策略校正。
 
 ---
 
@@ -180,6 +190,11 @@
 - [x] 成本敏感性：费/滑点为 0 时退化回单次回测结果——阶段 A 完成，`tests/test_validation_stress.py::test_zero_fee_degrades_to_zero_cost_baseline`
 - [x] `validation` 块只增不改；单次报告零回归——阶段 F 完成，普通 `build_analysis_report` 不挂验证块；`build_validation_report` 才追加 `validation`
 - [x] 验证任务异步、可取消、有进度；不阻塞事件循环——阶段 F 完成，`POST /api/backtests/validate` 复用任务/SSE/cancel 生命周期，`tests/test_api.py::test_create_backtest_validation_task_status_stream_and_result`
+- [x] 多标的验证按统一时钟切片、block bootstrap 共用索引、统计读取组合权益；单标的
+  dict/list 逐位一致——`tests/test_validation_walkforward.py::test_generate_folds_slices_sparse_symbols_on_one_union_clock`、
+  `tests/test_validation_montecarlo.py::test_multi_symbol_bootstrap_applies_one_index_sequence_to_every_symbol`、
+  `tests/test_validation_runner.py::test_single_symbol_dict_validation_is_identical_to_list_input`，并由
+  `tests/test_api.py::test_create_multi_symbol_validation_task_streams_completed_report` 覆盖 API/SSE 全链路
 
 ---
 

@@ -2308,6 +2308,11 @@ async def run_validation_task(*, task_id: str, request: BacktestCreateRequest) -
     end_date = _date_only(dataset_snapshot.get("endTime") or dataset_snapshot.get("dataEndTime") or "2026-06-27")
     data_source = str(dataset_snapshot.get("dataSource") or "mock")
     initial_capital = float(capital_snapshot.get("initialBalance") or 10_000.0)
+    requested_universe = (
+        dataset_snapshot.get("symbols")
+        or dataset_snapshot.get("universe")
+        or strategy_params.get("universe")
+    )
 
     def update_task(**fields: Any) -> None:
         task.update(fields)
@@ -2350,6 +2355,7 @@ async def run_validation_task(*, task_id: str, request: BacktestCreateRequest) -
             use_binance_data=data_source == "binance-download",
             strategies=strategies,
             custom_strategies=custom_strategies,
+            universe=requested_universe,
             validation_config=validation_snapshot,
             on_progress=on_validation_progress,
         )

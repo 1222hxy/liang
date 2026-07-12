@@ -16,7 +16,9 @@ import pytest
 from liang.backtest.analysis import STRATEGY_PRESETS, build_mock_price_bars
 from liang.backtest.engine.metrics import max_drawdown
 from liang.backtest.validation.montecarlo import (
+    _aligned_bar_returns,
     _bar_returns,
+    _bars_from_aligned_bootstrap,
     _bars_from_bootstrapped_returns,
     _block_bootstrap_returns,
     _histogram,
@@ -136,6 +138,41 @@ def test_bars_from_bootstrapped_returns_preserves_ohlc_ordering():
     for original, rebuilt in zip(bars, synthetic):
         assert rebuilt["time"] == original["time"]
         assert rebuilt["volume"] == original["volume"]
+
+
+def test_multi_symbol_bootstrap_applies_one_index_sequence_to_every_symbol():
+    def rows(symbol: str, closes: list[float]) -> list[dict]:
+        return [
+            {
+                "symbol": symbol,
+                "interval": "1h",
+                "time": index * 3600,
+                "open": close,
+                "high": close,
+                "low": close,
+                "close": close,
+                "volume": 1_000.0,
+            }
+            for index, close in enumerate(closes)
+        ]
+
+    bars = {
+        "BTCUSDT": rows("BTCUSDT", [100.0, 110.0, 99.0, 118.8, 112.86]),
+        "ETHUSDT": rows("ETHUSDT", [50.0, 45.0, 54.0, 56.7, 51.03]),
+    }
+    timeline, returns_by_symbol = _aligned_bar_returns(bars)
+    shared_indices = [2, 0, 3, 1]
+
+    synthetic = _bars_from_aligned_bootstrap(
+        bars,
+        timeline=timeline,
+        returns_by_symbol=returns_by_symbol,
+        indices=shared_indices,
+    )
+
+    for symbol in bars:
+        expected = [returns_by_symbol[symbol][index] for index in shared_indices]
+        assert _bar_returns(synthetic[symbol]) == pytest.approx(expected)
 
 
 # --- run_monte_carlo orchestrator -----------------------------------------------------------
