@@ -1,5 +1,5 @@
 import { zodResolver } from '@hookform/resolvers/zod'
-import { ArrowLeft, ArrowRight, Braces, Check, Database, FlaskConical, Settings2 } from 'lucide-react'
+import { ArrowLeft, ArrowRight, Check, Database, FlaskConical, Settings2 } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import { type Resolver, useForm } from 'react-hook-form'
 import { useNavigate, useSearchParams } from 'react-router-dom'
@@ -15,13 +15,16 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Separator } from '@/components/ui/separator'
+import { Switch } from '@/components/ui/switch'
+import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Textarea } from '@/components/ui/textarea'
-import { useCreateBacktestMutation, useStrategiesQuery } from '@/lib/api'
-import type { BacktestConfigSnapshot } from '@/types'
+import { useCreateBacktestMutation, useCreateValidationMutation, useDatasetsQuery, useStrategiesQuery } from '@/lib/api'
 import { cn } from '@/lib/utils'
+import type { BacktestConfigSnapshot, BacktestStrategy, DatasetItem } from '@/types'
 
-const experimentSchema = z.object({
+export const experimentSchema = z.object({
   name: z.string().trim().min(2, '请输入实验名称。').max(80),
+  taskType: z.enum(['backtest', 'validation']),
   strategyMode: z.enum(['preset', 'script']),
   strategyId: z.string().trim().min(1, '请选择策略。'),
   scriptName: z.string(),
@@ -31,24 +34,38 @@ const experimentSchema = z.object({
   interval: z.enum(['1m', '5m', '15m', '1h', '4h', '1d']),
   startDate: z.string().min(1, '请选择开始日期。'),
   endDate: z.string().min(1, '请选择结束日期。'),
-  dataSource: z.enum(['mock', 'binance-download']),
+  dataSource: z.enum(['mock', 'binance-download', 'l1-parquet']),
+  l1DatasetPath: z.string(),
+  allowIncompleteData: z.boolean(),
   initialCapital: z.coerce.number().positive('初始资金必须大于 0。'),
   makerFee: z.coerce.number().min(0).max(0.1),
   takerFee: z.coerce.number().min(0).max(0.1),
   slippage: z.coerce.number().min(0).max(0.1),
   maxDrawdown: z.coerce.number().min(0).max(1),
   leverage: z.coerce.number().min(1).max(125),
+  submitLatencyMs: z.coerce.number().min(0).max(60_000),
+  cancelLatencyMs: z.coerce.number().min(0).max(60_000),
+  visibleQueueMultiplier: z.coerce.number().min(0.1).max(10),
+  validationFolds: z.coerce.number().int().min(1).max(10),
+  validationWindow: z.enum(['rolling', 'expanding']),
+  validationPurgeBars: z.coerce.number().int().min(0).max(1000),
+  validationEmbargoBars: z.coerce.number().int().min(0).max(1000),
+  monteCarloIterations: z.coerce.number().int().min(2).max(2000),
+  monteCarloSeed: z.coerce.number().int().min(0).max(2_147_483_647),
+  pboBlocks: z.coerce.number().int().min(2).max(32),
 }).superRefine((values, context) => {
   if (new Date(values.endDate) < new Date(values.startDate)) context.addIssue({ code: 'custom', path: ['endDate'], message: '结束日期不能早于开始日期。' })
   if (values.strategyMode === 'script' && !values.scriptSource.includes('handle_data')) context.addIssue({ code: 'custom', path: ['scriptSource'], message: '脚本需要定义 handle_data。' })
+  if (values.dataSource === 'l1-parquet' && !values.l1DatasetPath) context.addIssue({ code: 'custom', path: ['l1DatasetPath'], message: '请选择 L1 数据集。' })
+  if (values.dataSource === 'l1-parquet' && values.taskType === 'validation') context.addIssue({ code: 'custom', path: ['dataSource'], message: 'L1 观测回放暂不支持基于 K 线的稳健性验证。' })
 })
 
-type ExperimentValues = z.infer<typeof experimentSchema>
+export type ExperimentValues = z.infer<typeof experimentSchema>
 
 const steps = [
-  { title: '策略', description: '选择决策逻辑', icon: FlaskConical },
-  { title: '数据', description: '定义样本空间', icon: Database },
-  { title: '执行与风险', description: '设置成本和门控', icon: Settings2 },
+  { title: '策略', description: '任务与决策逻辑', icon: FlaskConical },
+  { title: '数据', description: '样本与数据边界', icon: Database },
+  { title: '执行与风险', description: '成本、撮合与验证', icon: Settings2 },
   { title: '确认', description: '检查实验快照', icon: Check },
 ]
 
@@ -66,6 +83,52 @@ def handle_data(context, data):
     pass
 `
 
+function experimentSymbols(primarySymbol: string, universe: string) {
+  const secondary = universe.split(/[,，\s]+/).map((item) => item.trim().toUpperCase()).filter(Boolean)
+  return [...new Set([primarySymbol.trim().toUpperCase(), ...secondary])].filter(Boolean)
+}
+
+export function buildExperimentSnapshot(data: ExperimentValues, selectedStrategy?: BacktestStrategy, selectedL1Dataset?: DatasetItem): BacktestConfigSnapshot {
+  const isL1 = data.dataSource === 'l1-parquet'
+  const primarySymbol = (selectedL1Dataset?.symbol || data.primarySymbol).toUpperCase()
+  const symbols = isL1 ? [primarySymbol] : experimentSymbols(primarySymbol, data.universe)
+  const strategyName = data.strategyMode === 'script' ? data.scriptName : selectedStrategy?.name || data.strategyId
+  const snapshot: BacktestConfigSnapshot = {
+    strategy: data.strategyMode === 'script'
+      ? { strategyId: 'script-strategy', strategyName, interface: 'script', params: { sourceCode: data.scriptSource, leverage: data.leverage, interface: 'script' } }
+      : { strategyId: data.strategyId, strategyName, strategyVersion: 'v1', params: {} },
+    dataset: {
+      symbol: primarySymbol,
+      symbols,
+      timeframe: isL1 ? 'tick' : data.interval,
+      startTime: data.startDate,
+      endTime: data.endDate,
+      dataSource: data.dataSource,
+      allowIncompleteData: isL1 ? data.allowIncompleteData : false,
+      ...(isL1 ? { datasetId: data.l1DatasetPath, dataPath: data.l1DatasetPath } : {}),
+    },
+    capital: { initialBalance: data.initialCapital, quoteCurrency: 'USDT', maxTotalExposurePercent: 100 },
+    cost: { makerFeeRate: data.makerFee, takerFeeRate: data.takerFee, slippageModel: isL1 ? 'observed' : 'fixed', buySlippageRate: isL1 ? 0 : data.slippage, sellSlippageRate: isL1 ? 0 : data.slippage },
+    execution: isL1
+      ? { matchingMode: 'l1_observed', signalPriceModel: 'market_event_or_bar_close', fillPriceModel: 'observed_bbo_and_trade', executionDelayBars: 0, submitLatencyMs: data.submitLatencyMs, cancelLatencyMs: data.cancelLatencyMs, visibleQueueMultiplier: data.visibleQueueMultiplier, positionMode: 'one_way', allowPartialFill: true }
+      : { matchingMode: 'bar', signalPriceModel: 'current_close', fillPriceModel: 'next_open', executionDelayBars: 1, orderType: 'market', allowPartialFill: false },
+    risk: { maxDrawdownStopPercent: data.maxDrawdown },
+    futures: { leverage: data.leverage },
+  }
+  if (data.taskType === 'validation') {
+    snapshot.validation = {
+      folds: data.validationFolds,
+      window: data.validationWindow,
+      purgeBars: data.validationPurgeBars,
+      embargoBars: data.validationEmbargoBars,
+      monteCarloIterations: data.monteCarloIterations,
+      monteCarloSeed: data.monteCarloSeed,
+      pboBlocks: data.pboBlocks,
+    }
+  }
+  return snapshot
+}
+
 function FieldError({ message }: { message?: string }) {
   return message ? <p className="text-xs text-destructive">{message}</p> : null
 }
@@ -73,13 +136,16 @@ function FieldError({ message }: { message?: string }) {
 export function ExperimentPage() {
   const navigate = useNavigate()
   const [params] = useSearchParams()
-  const strategies = useStrategiesQuery()
-  const createTask = useCreateBacktestMutation()
+  const strategiesQuery = useStrategiesQuery()
+  const datasetsQuery = useDatasetsQuery()
+  const createBacktest = useCreateBacktestMutation()
+  const createValidation = useCreateValidationMutation()
   const [step, setStep] = useState(0)
   const form = useForm<ExperimentValues>({
     resolver: zodResolver(experimentSchema) as Resolver<ExperimentValues>,
     defaultValues: {
       name: '策略研究实验',
+      taskType: params.get('mode') === 'validation' ? 'validation' : 'backtest',
       strategyMode: 'preset',
       strategyId: params.get('strategy') || '',
       scriptName: '脚本策略',
@@ -90,54 +156,73 @@ export function ExperimentPage() {
       startDate: isoDate(-7),
       endDate: isoDate(-1),
       dataSource: 'mock',
-      initialCapital: 10000,
+      l1DatasetPath: '',
+      allowIncompleteData: false,
+      initialCapital: 10_000,
       makerFee: 0.001,
       takerFee: 0.001,
       slippage: 0.0005,
       maxDrawdown: 0.2,
       leverage: 1,
+      submitLatencyMs: 0,
+      cancelLatencyMs: 0,
+      visibleQueueMultiplier: 1,
+      validationFolds: 3,
+      validationWindow: 'rolling',
+      validationPurgeBars: 1,
+      validationEmbargoBars: 0,
+      monteCarloIterations: 40,
+      monteCarloSeed: 17,
+      pboBlocks: 4,
     },
   })
   const values = form.watch()
-  const selectedStrategy = strategies.data?.strategies.find((item) => item.id === values.strategyId)
-  const symbols = useMemo(() => {
-    const secondary = values.universe.split(/[,，\s]+/).map((item) => item.trim().toUpperCase()).filter(Boolean)
-    return [...new Set([values.primarySymbol.trim().toUpperCase(), ...secondary])].filter(Boolean)
-  }, [values.primarySymbol, values.universe])
+  const strategies = useMemo(() => strategiesQuery.data?.strategies ?? [], [strategiesQuery.data?.strategies])
+  const l1Datasets = useMemo(() => datasetsQuery.data?.inventory.l1Datasets ?? [], [datasetsQuery.data?.inventory.l1Datasets])
+  const isL1 = values.dataSource === 'l1-parquet'
+  const isValidation = values.taskType === 'validation'
+  const selectableStrategies = isL1 ? strategies.filter((item) => item.interface === 'runtime') : strategies
+  const selectedStrategy = strategies.find((item) => item.id === values.strategyId)
+  const selectedL1Dataset = l1Datasets.find((item) => item.path === values.l1DatasetPath)
+  const symbols = useMemo(() => experimentSymbols(values.primarySymbol, values.universe), [values.primarySymbol, values.universe])
+  const creating = createBacktest.isPending || createValidation.isPending
+
+  function selectStrategyMode(mode: ExperimentValues['strategyMode']) {
+    form.setValue('strategyMode', mode, { shouldValidate: true })
+    if (mode === 'preset' && isL1 && selectedStrategy?.interface !== 'runtime') {
+      form.setValue('strategyId', strategies.find((item) => item.interface === 'runtime')?.id || '', { shouldValidate: true })
+    }
+  }
+
+  function selectDataSource(source: ExperimentValues['dataSource']) {
+    form.setValue('dataSource', source, { shouldValidate: true })
+    if (source !== 'l1-parquet') return
+    const firstDataset = l1Datasets[0]
+    if (!values.l1DatasetPath && firstDataset) {
+      form.setValue('l1DatasetPath', firstDataset.path, { shouldValidate: true })
+      if (firstDataset.symbol) form.setValue('primarySymbol', firstDataset.symbol)
+    }
+    if (values.strategyMode === 'preset' && selectedStrategy?.interface !== 'runtime') {
+      form.setValue('strategyId', strategies.find((item) => item.interface === 'runtime')?.id || '', { shouldValidate: true })
+    }
+  }
 
   async function next() {
     const groups: Array<Array<keyof ExperimentValues>> = [
-      values.strategyMode === 'script' ? ['name', 'strategyMode', 'scriptName', 'scriptSource'] : ['name', 'strategyMode', 'strategyId'],
-      ['primarySymbol', 'universe', 'interval', 'startDate', 'endDate', 'dataSource'],
-      ['initialCapital', 'makerFee', 'takerFee', 'slippage', 'maxDrawdown', 'leverage'],
+      values.strategyMode === 'script' ? ['name', 'taskType', 'strategyMode', 'scriptName', 'scriptSource'] : ['name', 'taskType', 'strategyMode', 'strategyId'],
+      ['primarySymbol', 'universe', 'interval', 'startDate', 'endDate', 'dataSource', 'l1DatasetPath', 'allowIncompleteData'],
+      ['initialCapital', 'makerFee', 'takerFee', 'slippage', 'maxDrawdown', 'leverage', 'submitLatencyMs', 'cancelLatencyMs', 'visibleQueueMultiplier', 'validationFolds', 'validationWindow', 'validationPurgeBars', 'validationEmbargoBars', 'monteCarloIterations', 'monteCarloSeed', 'pboBlocks'],
     ]
     if (step < 3 && await form.trigger(groups[step])) setStep(step + 1)
   }
 
   async function submit(data: ExperimentValues) {
-    const strategyName = data.strategyMode === 'script' ? data.scriptName : selectedStrategy?.name || data.strategyId
-    const configSnapshot: BacktestConfigSnapshot = {
-      strategy: data.strategyMode === 'script'
-        ? { strategyId: 'script-strategy', strategyName, interface: 'script', params: { sourceCode: data.scriptSource, leverage: data.leverage, interface: 'script' } }
-        : { strategyId: data.strategyId, strategyName, strategyVersion: 'v1', params: {} },
-      dataset: {
-        symbol: data.primarySymbol,
-        symbols,
-        timeframe: data.interval,
-        startTime: data.startDate,
-        endTime: data.endDate,
-        dataSource: data.dataSource,
-        allowIncompleteData: false,
-      },
-      capital: { initialBalance: data.initialCapital, quoteCurrency: 'USDT', maxTotalExposurePercent: 100 },
-      cost: { makerFeeRate: data.makerFee, takerFeeRate: data.takerFee, slippageModel: 'fixed', buySlippageRate: data.slippage, sellSlippageRate: data.slippage },
-      execution: { signalPriceModel: 'current_close', fillPriceModel: 'next_open', executionDelayBars: 1, orderType: 'market', allowPartialFill: false },
-      risk: { maxDrawdownStopPercent: data.maxDrawdown },
-      futures: { leverage: data.leverage },
-    }
+    const configSnapshot = buildExperimentSnapshot(data, selectedStrategy, selectedL1Dataset)
     try {
-      const task = await createTask.mutateAsync({ name: data.name, configSnapshot })
-      toast.success('实验任务已创建。')
+      const task = data.taskType === 'validation'
+        ? await createValidation.mutateAsync({ name: data.name, configSnapshot })
+        : await createBacktest.mutateAsync({ name: data.name, configSnapshot })
+      toast.success(data.taskType === 'validation' ? '稳健性验证任务已创建。' : '回测任务已创建。')
       navigate(`/experiments/${encodeURIComponent(task.backtestId)}`)
     } catch (error) {
       toast.error(error instanceof Error ? error.message : '实验创建失败。')
@@ -148,42 +233,167 @@ export function ExperimentPage() {
     <WorkspacePage>
       <PageHeader title="新建回测实验" />
 
-      <div className="grid gap-6 xl:grid-cols-[17rem_minmax(0,1fr)]">
-        <aside className="space-y-2">
-          {steps.map((item, index) => { const Icon = item.icon; return <button key={item.title} type="button" onClick={() => index <= step && setStep(index)} className={cn('flex w-full items-center gap-3 rounded-xl px-3 py-3 text-left transition-colors', index === step ? 'bg-accent text-accent-foreground' : index < step ? 'text-foreground hover:bg-muted' : 'cursor-default text-muted-foreground')}><span className={cn('grid size-8 place-items-center rounded-lg border', index <= step && 'border-primary/20 bg-primary/10 text-primary')}><Icon className="size-4" /></span><span><strong className="block text-sm font-medium">{item.title}</strong><small className="text-xs text-muted-foreground">{item.description}</small></span></button> })}
-          <Alert className="mt-5"><Braces className="size-4" /><AlertTitle>自动执行边界</AlertTitle><AlertDescription>前端只提交实验快照，不产生人工交易指令。</AlertDescription></Alert>
+      <div className="grid gap-[var(--page-gap)] xl:grid-cols-[13rem_minmax(0,1fr)]">
+        <aside className="space-y-1" aria-label="实验步骤">
+          {steps.map((item, index) => {
+            const Icon = item.icon
+            const available = index <= step
+            return (
+              <button
+                key={item.title}
+                type="button"
+                onClick={() => { if (available) setStep(index) }}
+                aria-current={index === step ? 'step' : undefined}
+                className={cn('flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors', index === step ? 'bg-accent text-accent-foreground' : available ? 'text-foreground hover:bg-muted' : 'cursor-default text-muted-foreground')}
+              >
+                <span className={cn('grid size-7 place-items-center rounded-md border', available && 'border-primary/20 bg-primary/10 text-primary')}><Icon className="size-3.5" /></span>
+                <span><strong className="block text-xs font-medium">{item.title}</strong><small className="text-[0.68rem] text-muted-foreground">{item.description}</small></span>
+              </button>
+            )
+          })}
+          <p className="px-2.5 pt-3 text-[0.68rem] leading-5 text-muted-foreground">浏览器只提交不可变研究快照；运行和风控由后端执行。</p>
         </aside>
 
-        <form onSubmit={form.handleSubmit(submit)}>
+        <form onSubmit={form.handleSubmit(submit)} className={cn('w-full', step === 0 && values.strategyMode === 'script' ? 'max-w-4xl' : 'max-w-[var(--form-max-width)]')}>
           <Card className="shadow-none">
-            <CardHeader><CardTitle>{steps[step].title}</CardTitle><CardDescription>{steps[step].description}</CardDescription></CardHeader>
-            <CardContent className="space-y-6">
-              {step === 0 ? <>
-                <div className="grid gap-2"><Label htmlFor="name">实验名称</Label><Input id="name" {...form.register('name')} /><FieldError message={form.formState.errors.name?.message} /></div>
-                <div className="grid grid-cols-2 gap-2 rounded-xl bg-muted p-1"><Button type="button" variant={values.strategyMode === 'preset' ? 'default' : 'ghost'} onClick={() => form.setValue('strategyMode', 'preset')}>策略目录</Button><Button type="button" variant={values.strategyMode === 'script' ? 'default' : 'ghost'} onClick={() => form.setValue('strategyMode', 'script')}>脚本策略</Button></div>
-                {values.strategyMode === 'preset' ? <div className="grid gap-2"><Label>策略</Label><Select value={values.strategyId} onValueChange={(value) => form.setValue('strategyId', value, { shouldValidate: true })}><SelectTrigger><SelectValue placeholder={strategies.isLoading ? '正在加载策略…' : '选择策略'} /></SelectTrigger><SelectContent>{strategies.data?.strategies.map((strategy) => <SelectItem key={strategy.id} value={strategy.id}>{strategy.name}</SelectItem>)}</SelectContent></Select><FieldError message={form.formState.errors.strategyId?.message} />{selectedStrategy ? <div className="rounded-xl border bg-muted/20 p-4"><div className="flex flex-wrap gap-2"><Badge variant="outline">{selectedStrategy.market || '通用'}</Badge><Badge variant="secondary">{selectedStrategy.interface || '标准接口'}</Badge></div><p className="mt-3 text-sm leading-6 text-muted-foreground">{selectedStrategy.description}</p></div> : null}</div> : <><div className="grid gap-2"><Label htmlFor="scriptName">策略名称</Label><Input id="scriptName" {...form.register('scriptName')} /></div><div className="grid gap-2"><Label htmlFor="scriptSource">策略源码</Label><Textarea id="scriptSource" className="min-h-72 font-mono text-xs leading-5" spellCheck={false} {...form.register('scriptSource')} /><FieldError message={form.formState.errors.scriptSource?.message} /></div></>}
-              </> : null}
+            <CardHeader className="border-b"><CardTitle className="text-base">{steps[step].title}</CardTitle><CardDescription>{steps[step].description}</CardDescription></CardHeader>
+            <CardContent className="space-y-5">
+              {step === 0 ? (
+                <>
+                  <FormField label="实验名称" htmlFor="name" error={form.formState.errors.name?.message}><Input id="name" {...form.register('name')} /></FormField>
+                  <TabField label="任务类型" value={values.taskType} onChange={(value) => form.setValue('taskType', value as ExperimentValues['taskType'], { shouldValidate: true })} options={[['backtest', '标准回测'], ['validation', '稳健性验证']]} />
+                  <TabField label="策略来源" value={values.strategyMode} onChange={(value) => selectStrategyMode(value as ExperimentValues['strategyMode'])} options={[['preset', '策略目录'], ['script', '脚本策略']]} />
 
-              {step === 1 ? <>
-                <div className="grid gap-5 sm:grid-cols-2"><div className="grid gap-2"><Label htmlFor="primarySymbol">主标的</Label><Input id="primarySymbol" className="font-mono uppercase" {...form.register('primarySymbol')} /><FieldError message={form.formState.errors.primarySymbol?.message} /></div><div className="grid gap-2"><Label htmlFor="universe">附加标的</Label><Input id="universe" className="font-mono uppercase" placeholder="ETHUSDT, SOLUSDT" {...form.register('universe')} /><p className="text-xs text-muted-foreground">逗号分隔；会作为多标的数据宇宙提交。</p></div></div>
-                <div className="grid gap-5 sm:grid-cols-2"><div className="grid gap-2"><Label>时间周期</Label><Select value={values.interval} onValueChange={(value) => form.setValue('interval', value as ExperimentValues['interval'])}><SelectTrigger><SelectValue /></SelectTrigger><SelectContent>{['1m','5m','15m','1h','4h','1d'].map((interval) => <SelectItem key={interval} value={interval}>{interval}</SelectItem>)}</SelectContent></Select></div><div className="grid gap-2"><Label>数据来源</Label><Select value={values.dataSource} onValueChange={(value) => form.setValue('dataSource', value as ExperimentValues['dataSource'])}><SelectTrigger><SelectValue /></SelectTrigger><SelectContent><SelectItem value="mock">本地模拟数据</SelectItem><SelectItem value="binance-download">交换所适配器下载</SelectItem></SelectContent></Select></div></div>
-                <div className="grid gap-5 sm:grid-cols-2"><div className="grid gap-2"><Label htmlFor="startDate">开始日期</Label><Input id="startDate" type="date" {...form.register('startDate')} /></div><div className="grid gap-2"><Label htmlFor="endDate">结束日期</Label><Input id="endDate" type="date" {...form.register('endDate')} /><FieldError message={form.formState.errors.endDate?.message} /></div></div>
-                <div className="rounded-xl border bg-muted/20 p-4"><p className="text-xs font-medium text-muted-foreground">数据宇宙</p><div className="mt-3 flex flex-wrap gap-2">{symbols.map((symbol) => <Badge key={symbol} variant="secondary" className="font-mono">{symbol}</Badge>)}</div></div>
-              </> : null}
+                  {values.strategyMode === 'preset' ? (
+                    <FormField label="策略" error={form.formState.errors.strategyId?.message}>
+                      <Select value={values.strategyId} onValueChange={(value) => form.setValue('strategyId', value, { shouldValidate: true })}>
+                        <SelectTrigger><SelectValue placeholder={strategiesQuery.isLoading ? '正在加载策略…' : '选择策略'} /></SelectTrigger>
+                        <SelectContent>{selectableStrategies.map((strategy) => <SelectItem key={strategy.id} value={strategy.id}>{strategy.name}</SelectItem>)}</SelectContent>
+                      </Select>
+                      {selectedStrategy ? <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground"><Badge variant="outline">{selectedStrategy.market || '通用'}</Badge><Badge variant="secondary">{selectedStrategy.interface || '标准接口'}</Badge><span className="min-w-0 flex-1 truncate">{selectedStrategy.description}</span></div> : null}
+                    </FormField>
+                  ) : (
+                    <>
+                      <FormField label="策略名称" htmlFor="scriptName"><Input id="scriptName" {...form.register('scriptName')} /></FormField>
+                      <FormField label="策略源码" htmlFor="scriptSource" error={form.formState.errors.scriptSource?.message}><Textarea id="scriptSource" className="min-h-64 font-mono text-xs leading-5" spellCheck={false} {...form.register('scriptSource')} /></FormField>
+                    </>
+                  )}
+                </>
+              ) : null}
 
-              {step === 2 ? <>
-                <div className="grid gap-5 sm:grid-cols-2"><div className="grid gap-2"><Label htmlFor="initialCapital">初始资金</Label><Input id="initialCapital" type="number" step="100" {...form.register('initialCapital')} /><FieldError message={form.formState.errors.initialCapital?.message} /></div><div className="grid gap-2"><Label htmlFor="leverage">策略杠杆</Label><Input id="leverage" type="number" min="1" max="125" {...form.register('leverage')} /></div></div>
-                <Separator />
-                <div className="grid gap-5 sm:grid-cols-3"><div className="grid gap-2"><Label htmlFor="makerFee">Maker 费率</Label><Input id="makerFee" type="number" step="0.0001" {...form.register('makerFee')} /></div><div className="grid gap-2"><Label htmlFor="takerFee">Taker 费率</Label><Input id="takerFee" type="number" step="0.0001" {...form.register('takerFee')} /></div><div className="grid gap-2"><Label htmlFor="slippage">固定滑点</Label><Input id="slippage" type="number" step="0.0001" {...form.register('slippage')} /></div></div>
-                <div className="grid gap-2"><Label htmlFor="maxDrawdown">最大回撤停止比例</Label><Input id="maxDrawdown" type="number" min="0" max="1" step="0.01" {...form.register('maxDrawdown')} /><p className="text-xs text-muted-foreground">风控由运行时执行；前端无法覆盖服务端安全上限。</p></div>
-              </> : null}
+              {step === 1 ? (
+                <>
+                  <FormField label="数据来源" error={form.formState.errors.dataSource?.message}>
+                    <Select value={values.dataSource} onValueChange={(value) => selectDataSource(value as ExperimentValues['dataSource'])}>
+                      <SelectTrigger><SelectValue /></SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="mock">本地确定性模拟数据</SelectItem>
+                        <SelectItem value="binance-download">交易所适配器 K 线</SelectItem>
+                        <SelectItem value="l1-parquet" disabled={!l1Datasets.length}>本地 L1 观测数据（{l1Datasets.length}）</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </FormField>
 
-              {step === 3 ? <div className="space-y-5">
-                <div className="grid gap-4 sm:grid-cols-2"><Review label="策略" value={values.strategyMode === 'script' ? values.scriptName : selectedStrategy?.name || values.strategyId || '未选择'} /><Review label="数据宇宙" value={symbols.join(' · ')} /><Review label="周期与区间" value={`${values.interval} · ${values.startDate} → ${values.endDate}`} /><Review label="初始资金" value={`${values.initialCapital.toLocaleString('zh-CN')} USDT`} /><Review label="手续费" value={`Maker ${values.makerFee} · Taker ${values.takerFee}`} /><Review label="风控" value={`最大回撤 ${values.maxDrawdown} · 杠杆 ${values.leverage}x`} /></div>
-                <Alert><Check className="size-4" /><AlertTitle>提交后生成不可变实验快照</AlertTitle><AlertDescription>任务运行、报告和重新运行都引用同一组参数，便于审计和复现。</AlertDescription></Alert>
-              </div> : null}
+                  {isL1 ? (
+                    <>
+                      {datasetsQuery.error ? <Alert variant="destructive"><AlertTitle>L1 清单不可用</AlertTitle><AlertDescription>{datasetsQuery.error.message}</AlertDescription></Alert> : null}
+                      <FormField label="L1 数据集" error={form.formState.errors.l1DatasetPath?.message}>
+                        <Select value={values.l1DatasetPath} onValueChange={(value) => { const dataset = l1Datasets.find((item) => item.path === value); form.setValue('l1DatasetPath', value, { shouldValidate: true }); if (dataset?.symbol) form.setValue('primarySymbol', dataset.symbol) }}>
+                          <SelectTrigger><SelectValue placeholder="选择观测数据集" /></SelectTrigger>
+                          <SelectContent>{l1Datasets.map((dataset) => <SelectItem key={dataset.path} value={dataset.path}>{dataset.symbol || '未知标的'} · {dataset.name}</SelectItem>)}</SelectContent>
+                        </Select>
+                        {selectedL1Dataset ? <p className="truncate font-mono text-[0.68rem] text-muted-foreground" title={selectedL1Dataset.path}>{selectedL1Dataset.path}</p> : null}
+                      </FormField>
+                      <div className="flex items-center justify-between gap-4 rounded-lg border p-3">
+                        <div><Label htmlFor="allow-incomplete">允许存在采集断档</Label><p className="mt-1 text-xs text-muted-foreground">默认关闭；只有明确研究不完整数据时才启用。</p></div>
+                        <Switch id="allow-incomplete" checked={values.allowIncompleteData} onCheckedChange={(checked) => form.setValue('allowIncompleteData', checked)} />
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <div className="grid gap-4 sm:grid-cols-2">
+                        <FormField label="主标的" htmlFor="primarySymbol" error={form.formState.errors.primarySymbol?.message}><Input id="primarySymbol" className="font-mono uppercase" {...form.register('primarySymbol')} /></FormField>
+                        <FormField label="附加标的" htmlFor="universe"><Input id="universe" className="font-mono uppercase" placeholder="ETHUSDT, SOLUSDT" {...form.register('universe')} /></FormField>
+                      </div>
+                      <FormField label="时间周期">
+                        <Select value={values.interval} onValueChange={(value) => form.setValue('interval', value as ExperimentValues['interval'])}><SelectTrigger className="sm:w-48"><SelectValue /></SelectTrigger><SelectContent>{['1m', '5m', '15m', '1h', '4h', '1d'].map((interval) => <SelectItem key={interval} value={interval}>{interval}</SelectItem>)}</SelectContent></Select>
+                      </FormField>
+                    </>
+                  )}
+
+                  <div className="grid gap-4 sm:grid-cols-2">
+                    <FormField label="开始日期" htmlFor="startDate"><Input id="startDate" type="date" {...form.register('startDate')} /></FormField>
+                    <FormField label="结束日期" htmlFor="endDate" error={form.formState.errors.endDate?.message}><Input id="endDate" type="date" {...form.register('endDate')} /></FormField>
+                  </div>
+                  <p className="text-xs text-muted-foreground">{isL1 ? `事件数据 · ${selectedL1Dataset?.symbol || values.primarySymbol}` : `数据宇宙 · ${symbols.join(' · ')}`}</p>
+                </>
+              ) : null}
+
+              {step === 2 ? (
+                <>
+                  <div className="grid gap-4 sm:grid-cols-2">
+                    <FormField label="初始资金" htmlFor="initialCapital" error={form.formState.errors.initialCapital?.message}><Input id="initialCapital" type="number" step="100" {...form.register('initialCapital')} /></FormField>
+                    <FormField label="策略杠杆" htmlFor="leverage"><Input id="leverage" type="number" min="1" max="125" {...form.register('leverage')} /></FormField>
+                  </div>
+                  <Separator />
+                  <div className="grid gap-4 sm:grid-cols-3">
+                    <FormField label="Maker 费率" htmlFor="makerFee"><Input id="makerFee" type="number" step="0.0001" {...form.register('makerFee')} /></FormField>
+                    <FormField label="Taker 费率" htmlFor="takerFee"><Input id="takerFee" type="number" step="0.0001" {...form.register('takerFee')} /></FormField>
+                    <FormField label="固定滑点" htmlFor="slippage"><Input id="slippage" type="number" step="0.0001" disabled={isL1} {...form.register('slippage')} /></FormField>
+                  </div>
+
+                  {isL1 ? (
+                    <>
+                      <Separator />
+                      <div><h3 className="text-sm font-medium">L1 撮合参数</h3><p className="mt-1 text-xs text-muted-foreground">使用观测 BBO/成交和可见队列，不施加人工滑点。</p></div>
+                      <div className="grid gap-4 sm:grid-cols-3">
+                        <FormField label="提交延迟（ms）" htmlFor="submitLatencyMs"><Input id="submitLatencyMs" type="number" min="0" {...form.register('submitLatencyMs')} /></FormField>
+                        <FormField label="撤单延迟（ms）" htmlFor="cancelLatencyMs"><Input id="cancelLatencyMs" type="number" min="0" {...form.register('cancelLatencyMs')} /></FormField>
+                        <FormField label="可见队列倍数" htmlFor="visibleQueueMultiplier"><Input id="visibleQueueMultiplier" type="number" min="0.1" step="0.1" {...form.register('visibleQueueMultiplier')} /></FormField>
+                      </div>
+                    </>
+                  ) : null}
+
+                  {isValidation ? (
+                    <>
+                      <Separator />
+                      <div><h3 className="text-sm font-medium">稳健性验证配置</h3><p className="mt-1 text-xs text-muted-foreground">Walk-forward、参数敏感性、成本压力、Monte Carlo 与过拟合诊断共用此快照。</p></div>
+                      <div className="grid gap-4 sm:grid-cols-3">
+                        <FormField label="折数" htmlFor="validationFolds"><Input id="validationFolds" type="number" min="1" max="10" {...form.register('validationFolds')} /></FormField>
+                        <FormField label="窗口模式"><Select value={values.validationWindow} onValueChange={(value) => form.setValue('validationWindow', value as ExperimentValues['validationWindow'])}><SelectTrigger><SelectValue /></SelectTrigger><SelectContent><SelectItem value="rolling">滚动窗口</SelectItem><SelectItem value="expanding">扩展窗口</SelectItem></SelectContent></Select></FormField>
+                        <FormField label="PBO 分块" htmlFor="pboBlocks"><Input id="pboBlocks" type="number" min="2" max="32" {...form.register('pboBlocks')} /></FormField>
+                        <FormField label="Purge bars" htmlFor="validationPurgeBars"><Input id="validationPurgeBars" type="number" min="0" {...form.register('validationPurgeBars')} /></FormField>
+                        <FormField label="Embargo bars" htmlFor="validationEmbargoBars"><Input id="validationEmbargoBars" type="number" min="0" {...form.register('validationEmbargoBars')} /></FormField>
+                        <FormField label="Monte Carlo 次数" htmlFor="monteCarloIterations"><Input id="monteCarloIterations" type="number" min="2" max="2000" {...form.register('monteCarloIterations')} /></FormField>
+                      </div>
+                      <FormField label="随机种子" htmlFor="monteCarloSeed"><Input id="monteCarloSeed" className="sm:w-48" type="number" min="0" {...form.register('monteCarloSeed')} /></FormField>
+                    </>
+                  ) : null}
+
+                  <FormField label="最大回撤停止比例" htmlFor="maxDrawdown"><Input id="maxDrawdown" className="sm:w-48" type="number" min="0" max="1" step="0.01" {...form.register('maxDrawdown')} /><p className="text-xs text-muted-foreground">服务端风险上限仍是最终权威。</p></FormField>
+                </>
+              ) : null}
+
+              {step === 3 ? (
+                <div className="space-y-4">
+                  <dl className="divide-y rounded-lg border">
+                    <Review label="任务类型" value={isValidation ? '稳健性验证' : '标准回测'} />
+                    <Review label="策略" value={values.strategyMode === 'script' ? values.scriptName : selectedStrategy?.name || values.strategyId || '未选择'} />
+                    <Review label="数据" value={isL1 ? `L1 观测 · ${selectedL1Dataset?.name || values.l1DatasetPath}` : `${values.dataSource === 'mock' ? '本地模拟' : '适配器 K 线'} · ${symbols.join(' / ')}`} />
+                    <Review label="周期与区间" value={`${isL1 ? 'tick' : values.interval} · ${values.startDate} → ${values.endDate}`} />
+                    <Review label="执行模型" value={isL1 ? `观测撮合 · 提交 ${values.submitLatencyMs}ms · 撤单 ${values.cancelLatencyMs}ms` : '当前收盘信号 · 下一开盘成交 · 延迟 1 bar'} />
+                    <Review label="资本与成本" value={`${values.initialCapital.toLocaleString('zh-CN')} USDT · Maker ${values.makerFee} · Taker ${values.takerFee}`} />
+                    {isValidation ? <Review label="验证" value={`${values.validationFolds} 折 ${values.validationWindow} · MC ${values.monteCarloIterations} 次 · seed ${values.monteCarloSeed}`} /> : null}
+                    <Review label="风控" value={`最大回撤 ${values.maxDrawdown} · 杠杆 ${values.leverage}x`} />
+                  </dl>
+                  <Alert><Check className="size-4" /><AlertTitle>提交后锁定实验快照</AlertTitle><AlertDescription>任务、报告和复现都引用同一组真实参数。</AlertDescription></Alert>
+                </div>
+              ) : null}
             </CardContent>
-            <div className="flex items-center justify-between border-t px-6 py-4"><Button type="button" variant="ghost" disabled={step === 0} onClick={() => setStep(step - 1)}><ArrowLeft className="size-4" />上一步</Button>{step < 3 ? <Button type="button" onClick={next}>下一步<ArrowRight className="size-4" /></Button> : <Button type="submit" disabled={createTask.isPending}>{createTask.isPending ? '创建中…' : '创建自动任务'}<FlaskConical className="size-4" /></Button>}</div>
+            <div className="flex items-center justify-between border-t px-[var(--card-padding)] pt-[var(--card-padding)]">
+              <Button type="button" variant="ghost" disabled={step === 0} onClick={() => setStep(step - 1)}><ArrowLeft className="size-4" />上一步</Button>
+              {step < 3 ? <Button type="button" onClick={next}>下一步<ArrowRight className="size-4" /></Button> : <Button type="submit" disabled={creating}>{creating ? '创建中…' : isValidation ? '创建验证任务' : '创建回测任务'}<FlaskConical className="size-4" /></Button>}
+            </div>
           </Card>
         </form>
       </div>
@@ -191,6 +401,14 @@ export function ExperimentPage() {
   )
 }
 
+function FormField({ children, error, htmlFor, label }: { children: React.ReactNode; error?: string; htmlFor?: string; label: string }) {
+  return <div className="grid gap-2"><Label htmlFor={htmlFor}>{label}</Label>{children}<FieldError message={error} /></div>
+}
+
+function TabField({ label, onChange, options, value }: { label: string; onChange: (value: string) => void; options: Array<[string, string]>; value: string }) {
+  return <div className="grid gap-2"><Label>{label}</Label><Tabs value={value} onValueChange={onChange}><TabsList variant="line">{options.map(([option, text]) => <TabsTrigger key={option} value={option}>{text}</TabsTrigger>)}</TabsList></Tabs></div>
+}
+
 function Review({ label, value }: { label: string; value: string }) {
-  return <div className="rounded-xl border bg-muted/20 p-4"><p className="text-xs text-muted-foreground">{label}</p><p className="mt-2 text-sm font-medium">{value}</p></div>
+  return <div className="grid gap-1 px-3 py-2.5 sm:grid-cols-[8rem_minmax(0,1fr)] sm:gap-4"><dt className="text-xs text-muted-foreground">{label}</dt><dd className="min-w-0 break-words text-xs font-medium sm:text-right">{value}</dd></div>
 }

@@ -1,0 +1,142 @@
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { render, screen } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import { MemoryRouter, Route, Routes } from 'react-router-dom'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import type { BacktestStrategy, DatasetItem } from '@/types'
+import { buildExperimentSnapshot, ExperimentPage, experimentSchema, type ExperimentValues } from './experiment-page'
+
+afterEach(() => vi.unstubAllGlobals())
+
+const strategy: BacktestStrategy = {
+  description: 'runtime strategy',
+  id: 'runtime-ema-cross',
+  interface: 'runtime',
+  market: 'futures',
+  name: 'Runtime EMA Cross',
+  parameterLabel: 'Balanced',
+  parameterSetId: 'balanced',
+}
+
+function values(overrides: Partial<ExperimentValues> = {}): ExperimentValues {
+  return {
+    allowIncompleteData: false,
+    cancelLatencyMs: 0,
+    dataSource: 'mock',
+    endDate: '2026-07-10',
+    initialCapital: 10_000,
+    interval: '1h',
+    l1DatasetPath: '',
+    leverage: 2,
+    makerFee: 0.001,
+    maxDrawdown: 0.2,
+    monteCarloIterations: 40,
+    monteCarloSeed: 17,
+    name: 'research task',
+    pboBlocks: 4,
+    primarySymbol: 'BTCUSDT',
+    scriptName: 'Script Alpha',
+    scriptSource: 'def handle_data(context, data):\n    pass\n',
+    slippage: 0.0005,
+    startDate: '2026-07-01',
+    strategyId: strategy.id,
+    strategyMode: 'preset',
+    submitLatencyMs: 0,
+    takerFee: 0.001,
+    taskType: 'backtest',
+    universe: 'ETHUSDT',
+    validationEmbargoBars: 0,
+    validationFolds: 3,
+    validationPurgeBars: 1,
+    validationWindow: 'rolling',
+    visibleQueueMultiplier: 1,
+    ...overrides,
+  }
+}
+
+describe('experiment request builder', () => {
+  it('builds a bar-based validation snapshot from real validation fields', () => {
+    const snapshot = buildExperimentSnapshot(values({ taskType: 'validation' }), strategy)
+
+    expect(snapshot.dataset).toMatchObject({ dataSource: 'mock', symbol: 'BTCUSDT', symbols: ['BTCUSDT', 'ETHUSDT'], timeframe: '1h' })
+    expect(snapshot.execution).toMatchObject({ matchingMode: 'bar', fillPriceModel: 'next_open', executionDelayBars: 1 })
+    expect(snapshot.validation).toEqual({
+      embargoBars: 0,
+      folds: 3,
+      monteCarloIterations: 40,
+      monteCarloSeed: 17,
+      pboBlocks: 4,
+      purgeBars: 1,
+      window: 'rolling',
+    })
+  })
+
+  it('builds an observed L1 replay snapshot only from an actual dataset path', () => {
+    const l1Dataset: DatasetItem = { name: 'BTCUSDT', path: 'data/l1/symbol=BTCUSDT', symbol: 'BTCUSDT' }
+    const snapshot = buildExperimentSnapshot(values({
+      allowIncompleteData: true,
+      cancelLatencyMs: 8,
+      dataSource: 'l1-parquet',
+      l1DatasetPath: l1Dataset.path,
+      submitLatencyMs: 12,
+      universe: '',
+      visibleQueueMultiplier: 1.5,
+    }), strategy, l1Dataset)
+
+    expect(snapshot.dataset).toMatchObject({ allowIncompleteData: true, dataPath: l1Dataset.path, datasetId: l1Dataset.path, dataSource: 'l1-parquet', symbols: ['BTCUSDT'], timeframe: 'tick' })
+    expect(snapshot.execution).toMatchObject({ cancelLatencyMs: 8, matchingMode: 'l1_observed', submitLatencyMs: 12, visibleQueueMultiplier: 1.5 })
+    expect(snapshot.cost).toMatchObject({ buySlippageRate: 0, sellSlippageRate: 0, slippageModel: 'observed' })
+    expect(snapshot.validation).toBeUndefined()
+  })
+
+  it('supports script snapshots and rejects the unsupported L1 validation combination', () => {
+    const script = buildExperimentSnapshot(values({ strategyMode: 'script', strategyId: '', universe: '' }))
+    expect(script.strategy).toMatchObject({ interface: 'script', params: { sourceCode: expect.stringContaining('handle_data') } })
+
+    const parsed = experimentSchema.safeParse(values({ dataSource: 'l1-parquet', l1DatasetPath: 'data/l1', taskType: 'validation' }))
+    expect(parsed.success).toBe(false)
+    if (!parsed.success) expect(parsed.error.issues).toContainEqual(expect.objectContaining({ path: ['dataSource'], message: expect.stringContaining('暂不支持') }))
+  })
+
+  it('submits the validation task type through the real centralized endpoint hook', async () => {
+    const user = userEvent.setup()
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = new URL(String(input), window.location.origin).pathname
+      if (path === '/api/backtests/strategies') return jsonResponse({ strategies: [strategy] })
+      if (path === '/api/backtests/analysis/datasets') return jsonResponse({ datasets: [], inventory: { binanceKlines: [], csvKlines: [], hftDatasets: [], l1Datasets: [], rawFeeds: [] } })
+      if (path === '/api/backtests/validate' && init?.method === 'POST') return jsonResponse({ backtestId: 'btv_created', configSnapshotId: '', progress: 0, reportPath: '', status: 'queued' })
+      return jsonResponse({ detail: 'not found' }, 404)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } })
+    render(
+      <QueryClientProvider client={client}>
+        <MemoryRouter initialEntries={['/experiments/new?strategy=runtime-ema-cross']}>
+          <Routes>
+            <Route path="/experiments/new" element={<ExperimentPage />} />
+            <Route path="/experiments/:taskId" element={<p>task created</p>} />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+
+    expect(await screen.findAllByText('Runtime EMA Cross')).not.toHaveLength(0)
+    await user.click(screen.getByRole('tab', { name: '稳健性验证' }))
+    await user.click(screen.getByRole('button', { name: '下一步' }))
+    expect(await screen.findByLabelText('主标的')).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: '下一步' }))
+    expect(await screen.findByLabelText('初始资金')).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: '下一步' }))
+    await user.click(await screen.findByRole('button', { name: '创建验证任务' }))
+    expect(await screen.findByText('task created')).toBeInTheDocument()
+
+    const call = fetchMock.mock.calls.find(([input]) => new URL(String(input), window.location.origin).pathname === '/api/backtests/validate')
+    expect(call?.[1]?.method).toBe('POST')
+    const payload = JSON.parse(String(call?.[1]?.body)) as { configSnapshot: Record<string, unknown> }
+    expect(payload.configSnapshot).toHaveProperty('validation')
+  })
+})
+
+function jsonResponse(payload: unknown, status = 200) {
+  return new Response(JSON.stringify(payload), { status, headers: { 'Content-Type': 'application/json' } })
+}

@@ -23,6 +23,8 @@ export const queryKeys = {
   l1Collector: ['l1', 'collector'] as const,
 }
 
+const terminalBacktestStatuses = new Set(['completed', 'failed', 'cancelled'])
+
 export function useHealthQuery() {
   return useQuery({ queryKey: queryKeys.health, queryFn: ({ signal }) => healthApi.get(signal), refetchInterval: 30_000 })
 }
@@ -36,7 +38,12 @@ export function useBacktestsQuery() {
 }
 
 export function useBacktestStatusQuery(id: string, enabled = true) {
-  return useQuery({ queryKey: queryKeys.backtestStatus(id), queryFn: ({ signal }) => backtestsApi.status(id, signal), enabled: enabled && Boolean(id), refetchInterval: 2_000 })
+  return useQuery({
+    queryKey: queryKeys.backtestStatus(id),
+    queryFn: ({ signal }) => backtestsApi.status(id, signal),
+    enabled: enabled && Boolean(id),
+    refetchInterval: (query) => terminalBacktestStatuses.has(query.state.data?.status || '') ? false : 2_000,
+  })
 }
 
 export function useBacktestResultQuery(id: string, enabled = true) {
