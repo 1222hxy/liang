@@ -16,16 +16,82 @@ export const strategiesResponseSchema = z
   .object({ strategies: z.array(strategySchema) })
   .catchall(z.unknown())
 
+const parameterText = {
+  description: z.string().optional(),
+  title: z.string().min(1),
+}
+
+const bundleParameterSpecSchema = z.discriminatedUnion('type', [
+  z.object({
+    ...parameterText,
+    default: z.number().int(),
+    maximum: z.number().int().optional(),
+    minimum: z.number().int().optional(),
+    step: z.number().int().positive().optional(),
+    type: z.literal('integer'),
+  }).strict(),
+  z.object({
+    ...parameterText,
+    default: z.number().finite(),
+    maximum: z.number().finite().optional(),
+    minimum: z.number().finite().optional(),
+    step: z.number().positive().finite().optional(),
+    type: z.literal('number'),
+  }).strict(),
+  z.object({
+    ...parameterText,
+    default: z.boolean(),
+    type: z.literal('boolean'),
+  }).strict(),
+  z.object({
+    ...parameterText,
+    default: z.string(),
+    maxLength: z.number().int().nonnegative().optional(),
+    minLength: z.number().int().nonnegative().optional(),
+    type: z.literal('string'),
+  }).strict(),
+  z.object({
+    ...parameterText,
+    choices: z.array(z.string()).min(1),
+    default: z.string(),
+    type: z.literal('enum'),
+  }).strict(),
+])
+
+const bundleManifestSchema = z.object({
+  description: z.string(),
+  id: z.string(),
+  interface: z.literal('ctx-v1'),
+  market: z.object({ default: z.enum(['spot', 'futures']), supported: z.array(z.enum(['spot', 'futures'])).min(1) }).strict(),
+  name: z.string(),
+  parameters: z.record(z.string(), bundleParameterSpecSchema),
+  risk: z.object({
+    clipPolicy: z.enum(['auto', 'all_or_none']),
+    enforcementStatus: z.enum(['declared-only', 'enforced']),
+    mode: z.enum(['dynamic', 'guardrail_only']),
+  }).strict(),
+  schema: z.literal('liang.strategy-bundle'),
+  schemaVersion: z.literal(1),
+  timeframes: z.object({ default: z.string(), supported: z.array(z.string()).min(1) }).strict(),
+  universe: z.object({ configurable: z.boolean(), default: z.array(z.string()).min(1), maxSize: z.number().int().positive(), minSize: z.number().int().positive() }).strict(),
+}).strict()
+
 export const localStrategySchema = z
   .object({
+    bundlePath: z.string().optional(),
+    bundleSha256: z.string().optional(),
     declaredUniverse: z.array(z.string()),
     docstring: z.string(),
     id: z.string(),
+    interface: z.string().optional(),
+    manifest: bundleManifestSchema.nullable().optional(),
     modifiedAt: z.string().nullable(),
     name: z.string(),
     path: z.string(),
     sizeBytes: z.number(),
     sourceSha256: z.string(),
+    sourceKind: z.enum(['bundle', 'legacy-file']).optional(),
+    strategyId: z.string().optional(),
     strategyConfig: z.record(
       z.string(),
       z.union([z.string(), z.number(), z.boolean(), z.null()]),
@@ -38,12 +104,14 @@ export const localStrategySchema = z
       })
       .nullable(),
     syntaxOk: z.boolean(),
+    ready: z.boolean().optional(),
+    diagnostics: z.array(z.record(z.string(), z.unknown())).optional(),
   })
   .catchall(z.unknown())
 
 export const localStrategiesResponseSchema = z
-  .object({ strategies: z.array(localStrategySchema) })
-  .catchall(z.unknown())
+  .object({ schemaVersion: z.literal(2), strategies: z.array(localStrategySchema) })
+  .strict()
 
 export const playgroundDefaultsSchema = z.object({
   cost: z.record(z.string(), z.number()),
@@ -68,6 +136,9 @@ export const strategyRunsResponseSchema = z.object({
     scenarioKey: z.string(),
     sourcePath: z.string(),
     sourceSha256: z.string(),
+    strategyId: z.string().optional(),
+    bundlePath: z.string().optional(),
+    bundleSha256: z.string().optional(),
     status: z.string(),
     symbol: z.string(),
     taskId: z.string(),

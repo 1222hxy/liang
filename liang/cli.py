@@ -516,6 +516,27 @@ def set_handler(
     parser.set_defaults(handler=handler)
 
 
+def cmd_strategies_migrate(args: argparse.Namespace) -> None:
+    from .strategy_bundles import migrate_legacy_strategy
+
+    result = migrate_legacy_strategy(args.source, output=args.output)
+    print_json(result.to_dict())
+
+
+def cmd_strategies_validate(args: argparse.Namespace) -> None:
+    from .strategy_bundles import freeze_strategy_bundle
+
+    frozen = freeze_strategy_bundle(Path(args.bundle).resolve())
+    print_json({
+        "schemaVersion": 1,
+        "strategyId": frozen.manifest.id,
+        "bundleSha256": frozen.snapshot.bundle_sha256,
+        "runtimeFileCount": len(frozen.snapshot.files),
+        "sizeBytes": sum(item.size_bytes for item in frozen.snapshot.files),
+        "ready": True,
+    })
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m liang",
@@ -694,6 +715,25 @@ def build_parser() -> argparse.ArgumentParser:
     bars_backfill.add_argument("--data-dir", default="data/bars")
     bars_backfill.add_argument("--download-dir", default="data/binance/klines")
     set_handler(bars_backfill, cmd_bars_backfill)
+
+    strategies = subparsers.add_parser("strategies", help="Validate and migrate strategy files")
+    strategies_subparsers = strategies.add_subparsers(
+        dest="strategies_command",
+        required=True,
+    )
+    strategies_validate = strategies_subparsers.add_parser(
+        "validate",
+        help="Validate and hash a ctx-v1 Strategy Bundle",
+    )
+    strategies_validate.add_argument("bundle", help="Path to a Strategy Bundle directory")
+    set_handler(strategies_validate, cmd_strategies_validate)
+    strategies_migrate = strategies_subparsers.add_parser(
+        "migrate",
+        help="Create a non-destructive ctx-v1 migration scaffold",
+    )
+    strategies_migrate.add_argument("source", help="Top-level legacy strategy file")
+    strategies_migrate.add_argument("--output", help="Target Bundle directory name")
+    set_handler(strategies_migrate, cmd_strategies_migrate)
 
     return parser
 

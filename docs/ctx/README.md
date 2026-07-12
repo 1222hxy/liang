@@ -48,14 +48,14 @@
 | [11-delivery-plan-funding-to-contract-closure.md](./11-delivery-plan-funding-to-contract-closure.md) | 已完成的 funding、state/scheduler、回调、强平、多周期和文档收口计划 |
 | [12-delivery-plan-research-workbench-completion.md](./12-delivery-plan-research-workbench-completion.md) | 已完成的研究函数、验证、动态 universe、checkpoint 与 misfire 交付记录 |
 | [13-quant-console-workbench-remediation-plan.md](./13-quant-console-workbench-remediation-plan.md) | 已完成的 React Quant Console UI-A–UI-L 交付记录 |
-| [14-local-strategy-workflow-delivery-plan.md](./14-local-strategy-workflow-delivery-plan.md) | 本地 `strategies/*.py` 发现、运行与追溯工作流 |
+| [14-local-strategy-workflow-delivery-plan.md](./14-local-strategy-workflow-delivery-plan.md) | 本地策略工作流交付记录；顶层 `*.py` 现为兼容入口 |
 | [15-bar-warehouse-and-collector.md](./15-bar-warehouse-and-collector.md) | 1m Bar 仓库、采集、重采样与数据源迁移 |
 | [16-quick-test-playground-and-progress.md](./16-quick-test-playground-and-progress.md) | Quick Test Playground 与策略进步查看器的当前规格/交付记录 |
 | [17-risk-system-convergence-roadmap.md](./17-risk-system-convergence-roadmap.md) | 从临时 RiskEngine 收敛到完整风险系统的持续交付路线图 |
 | [18-risk-contract-r0.md](./18-risk-contract-r0.md) | 已冻结的风险领域对象、单位、版本规则、能力矩阵和 R0 验收证据 |
 | [19-risk-kernel-r1.md](./19-risk-kernel-r1.md) | 已完成的纯风险规则、聚合、状态迁移、确定性和 R1 验收证据 |
 | [20-risk-ledger-r2.md](./20-risk-ledger-r2.md) | 已完成的四层预算、原子预占、UNKNOWN 对账、持仓释放和 checkpoint 证据 |
-| [21-strategy-bundle-contract-and-roadmap.md](./21-strategy-bundle-contract-and-roadmap.md) | 每策略一个文件包、`ctx-v1`、冻结快照、迁移与 Agent Skill 的目标契约和 A-I 路线图 |
+| [21-strategy-bundle-contract-and-roadmap.md](./21-strategy-bundle-contract-and-roadmap.md) | 当前 Bundle-first 契约、`ctx-v1`、冻结快照、迁移与 Agent Skill 路线图 |
 
 ## 当前顶层对象
 

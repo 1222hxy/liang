@@ -2,8 +2,13 @@
 
 > 状态：A、B、D1、正式回测预填、E、F 已完成；Quick Test 方案暂停
 > 更新日期：2026-07-12
-> 目标工作流：VS Code 编写 `strategies/*.py`，网页发现、快测、回测和追溯
+> 当前入口：VS Code 编写 `strategies/<bundle-dir>/`，网页按稳定 `strategyId` 发现、
+> 快测、回测和追溯；顶层 `strategies/*.py` 只保留只读兼容与迁移
 > 产品边界：`strategies/` 是策略唯一真源，网页不编辑、不保存、不删除策略文件
+
+本文主体是原单文件工作流的交付记录。新建策略必须遵循
+[Strategy Bundle 契约](./21-strategy-bundle-contract-and-roadmap.md)；涉及 `sourcePath`、
+facade 或顶层 `.py` 的条目只描述 legacy compatibility，不再是新策略设计依据。
 
 ## 1. 目标
 

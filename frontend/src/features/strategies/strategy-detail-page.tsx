@@ -11,11 +11,12 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Input } from '@/components/ui/input'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Skeleton } from '@/components/ui/skeleton'
+import { Switch } from '@/components/ui/switch'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { formatDateTime, formatNumber, formatPercent } from '@/lib/format'
 import { backtestsApi, useCancelBacktestMutation, useCreateBacktestMutation, useLocalStrategiesQuery, usePlaygroundDefaultsQuery, useStrategyRunsQuery, watchBacktestEvents } from '@/lib/api'
-import type { AnalysisReport, BacktestConfigSnapshot, BacktestErrorEvent, KlineInterval, LocalStrategy, StrategyRunAttempt } from '@/types'
+import type { AnalysisReport, BacktestConfigSnapshot, BacktestErrorEvent, JsonValue, KlineInterval, LocalStrategy, StrategyRunAttempt } from '@/types'
 
 type Market = 'spot' | 'futures'
 
@@ -25,6 +26,7 @@ interface PlaygroundValues {
   interval: KlineInterval
   leverage: number
   market: Market
+  params?: Record<string, JsonValue>
   startDate: string
   symbol: string
 }
@@ -33,11 +35,16 @@ export function StrategyDetailPage() {
   const { strategyId = '' } = useParams()
   const navigate = useNavigate()
   const strategiesQuery = useLocalStrategiesQuery()
-  const strategy = strategiesQuery.data?.strategies.find((item) => item.id === strategyId)
+  const strategy = strategiesQuery.data?.strategies.find(
+    (item) => item.id === strategyId || item.strategyId === strategyId,
+  )
   const [values, setValues] = useState<PlaygroundValues>(() => defaultValues())
   const strategyConfig = normalizedStrategyConfig(strategy)
   const defaultsQuery = usePlaygroundDefaultsQuery(values.market)
-  const runsQuery = useStrategyRunsQuery(strategy?.path || '')
+  const runsQuery = useStrategyRunsQuery(
+    strategy?.sourceKind === 'bundle' ? strategy.strategyId || strategy.id : strategy?.path || '',
+    strategy?.sourceKind === 'bundle',
+  )
   const refetchRuns = runsQuery.refetch
   const createBacktest = useCreateBacktestMutation()
   const cancelBacktest = useCancelBacktestMutation()
@@ -52,13 +59,18 @@ export function StrategyDetailPage() {
   const initializedStrategy = useRef('')
 
   useEffect(() => {
-    if (!strategy || initializedStrategy.current === strategy.path) return
+    const identity = strategy?.strategyId || strategy?.path
+    if (!strategy || initializedStrategy.current === identity) return
     const config = normalizedStrategyConfig(strategy)
-    initializedStrategy.current = strategy.path
+    initializedStrategy.current = identity || strategy.path
     setValues((current) => ({
       ...current,
+      interval: (strategy.manifest?.timeframes.default as KlineInterval | undefined) || current.interval,
       leverage: config.leverage,
-      market: config.market,
+      market: strategy.manifest?.market.default || config.market,
+      params: Object.fromEntries(
+        Object.entries(strategy.manifest?.parameters || {}).map(([name, spec]) => [name, spec.default]),
+      ),
       symbol: strategy.declaredUniverse[0] || '',
     }))
   }, [strategy])
@@ -144,7 +156,17 @@ export function StrategyDetailPage() {
   if (strategiesQuery.isLoading) return <div className="space-y-4"><Skeleton className="h-9 w-64" /><Skeleton className="h-96 w-full" /></div>
   if (!strategy) return <div className="space-y-4"><PageHeader title="策略不存在" /><p className="text-sm text-muted-foreground">本地策略可能已被重命名或删除。</p><Button variant="outline" asChild><Link to="/strategies"><ArrowLeft />返回策略中心</Link></Button></div>
 
+  const isBundle = strategy.sourceKind === 'bundle'
+  const supportedMarkets = strategy.manifest?.market.supported || ['spot', 'futures']
+  const supportedIntervals = (defaultsQuery.data?.intervals || ['1m', '5m', '15m', '1h', '4h', '1d'])
+    .filter((interval) => !strategy.manifest || strategy.manifest.timeframes.supported.includes(interval))
+  const bundleParamsValid = !strategy.manifest || Object.entries(strategy.manifest.parameters).every(
+    ([name, spec]) => bundleParameterValueIsValid(spec, (values.params || {})[name]),
+  )
+  const errors = (strategy.diagnostics || []).filter((item) => item.severity === 'error')
   const canRun = strategy.syntaxOk
+    && strategy.ready !== false
+    && errors.length === 0
     && strategy.declaredUniverse.length > 0
     && Boolean(values.symbol)
     && Boolean(defaultsQuery.data)
@@ -153,20 +175,31 @@ export function StrategyDetailPage() {
     && values.endDate <= utcDate(-1)
     && Number.isFinite(values.capital)
     && values.capital > 0
+    && supportedMarkets.includes(values.market)
+    && supportedIntervals.includes(values.interval)
+    && bundleParamsValid
     && (values.market === 'spot' || (Number.isFinite(values.leverage) && values.leverage >= 1 && values.leverage <= 125))
   return (
     <div className="space-y-[var(--page-gap)]">
       <PageHeader
         title={strategy.name}
-        meta={strategy.docstring || strategy.path}
+        meta={strategy.docstring || strategy.manifest?.description || strategy.path}
         actions={<Button variant="outline" size="sm" asChild><Link to="/strategies"><ArrowLeft />策略中心</Link></Button>}
       />
       <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-        <Badge variant={strategy.syntaxOk ? 'outline' : 'destructive'}>{strategy.syntaxOk ? '语法通过' : `第 ${strategy.syntaxError?.line || '?'} 行错误`}</Badge>
+        <Badge variant={strategy.syntaxOk && strategy.ready !== false ? 'outline' : 'destructive'}>{strategy.syntaxOk && strategy.ready !== false ? '校验通过' : `第 ${strategy.syntaxError?.line || '?'} 行错误`}</Badge>
+        <Badge variant="outline">{isBundle ? 'Bundle · ctx-v1' : 'Legacy · facade'}</Badge>
+        {isBundle ? <Badge variant="outline" className={strategy.manifest?.risk.enforcementStatus === 'enforced' ? 'text-success' : 'text-amber-600 dark:text-amber-400'}>{strategy.manifest?.risk.enforcementStatus === 'enforced' ? '风险已执行' : '风险仅声明'}</Badge> : null}
         {strategy.declaredUniverse.map((symbol) => <Badge key={symbol} variant="outline" className="font-mono">{symbol}</Badge>)}
-        <span className="font-mono">{strategy.sourceSha256.slice(0, 12)}</span>
+        {isBundle ? <span className="font-mono">ID {strategy.strategyId}</span> : null}
+        <span className="font-mono">{(strategy.bundleSha256 || strategy.sourceSha256).slice(0, 12)}</span>
         <span>{formatDateTime(strategy.modifiedAt)}</span>
       </div>
+      {errors.length ? (
+        <div className="border-y border-destructive/30 py-3 text-sm text-destructive" role="alert">
+          {errors.map((item, index) => <p key={`${String(item.code || 'error')}-${index}`}>{String(item.code || 'BUNDLE_INVALID')}: {String(item.message || 'Bundle 未通过校验')}</p>)}
+        </div>
+      ) : null}
 
       <Tabs defaultValue="playground">
         <TabsList><TabsTrigger value="playground">Playground</TabsTrigger><TabsTrigger value="progress">策略进步</TabsTrigger></TabsList>
@@ -177,20 +210,34 @@ export function StrategyDetailPage() {
               <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-6">
                 <Field label="开始日期"><Input type="date" value={values.startDate} max={values.endDate} onChange={(event) => setValues({ ...values, startDate: event.target.value })} /></Field>
                 <Field label="结束日期"><Input type="date" value={values.endDate} min={values.startDate} max={utcDate(-1)} onChange={(event) => setValues({ ...values, endDate: event.target.value })} /></Field>
-                <Field label="Bar 周期"><Select value={values.interval} onValueChange={(interval) => setValues({ ...values, interval: interval as KlineInterval })}><SelectTrigger className="w-full"><SelectValue /></SelectTrigger><SelectContent>{(defaultsQuery.data?.intervals || ['1m', '5m', '15m', '1h', '4h', '1d']).map((interval) => <SelectItem key={interval} value={interval}>{interval}</SelectItem>)}</SelectContent></Select></Field>
+                <Field label="Bar 周期"><Select value={values.interval} onValueChange={(interval) => setValues({ ...values, interval: interval as KlineInterval })}><SelectTrigger className="w-full"><SelectValue /></SelectTrigger><SelectContent>{supportedIntervals.map((interval) => <SelectItem key={interval} value={interval}>{interval}</SelectItem>)}</SelectContent></Select></Field>
                 <Field label="初始资金"><Input type="number" min="1" value={values.capital} onChange={(event) => setValues({ ...values, capital: Number(event.target.value) })} /></Field>
                 <Field label="Quick Test 标的"><Select value={values.symbol} onValueChange={(symbol) => setValues({ ...values, symbol })}><SelectTrigger className="w-full font-mono"><SelectValue /></SelectTrigger><SelectContent>{strategy.declaredUniverse.map((symbol) => <SelectItem key={symbol} value={symbol}>{symbol}</SelectItem>)}</SelectContent></Select></Field>
-                <Field label="市场"><div className="grid h-[var(--control-height)] grid-cols-2 rounded-lg border p-0.5"><Button type="button" size="sm" variant={values.market === 'spot' ? 'secondary' : 'ghost'} onClick={() => setValues({ ...values, market: 'spot', leverage: 1 })}>现货</Button><Button type="button" size="sm" variant={values.market === 'futures' ? 'secondary' : 'ghost'} onClick={() => setValues({ ...values, market: 'futures', leverage: Math.max(1, strategyConfig.leverage) })}>合约</Button></div></Field>
+                <Field label="市场"><div className="grid h-[var(--control-height)] grid-cols-2 rounded-lg border p-0.5"><Button type="button" size="sm" disabled={!supportedMarkets.includes('spot')} variant={values.market === 'spot' ? 'secondary' : 'ghost'} onClick={() => setValues({ ...values, market: 'spot', leverage: 1 })}>现货</Button><Button type="button" size="sm" disabled={!supportedMarkets.includes('futures')} variant={values.market === 'futures' ? 'secondary' : 'ghost'} onClick={() => setValues({ ...values, market: 'futures', leverage: Math.max(1, strategyConfig.leverage) })}>合约</Button></div></Field>
               </div>
               {values.market === 'futures' ? <div className="max-w-56"><Field label="合约杠杆"><Input type="number" min="1" max="125" value={values.leverage} onChange={(event) => setValues({ ...values, leverage: Number(event.target.value) })} /></Field></div> : null}
+              {strategy.manifest && Object.keys(strategy.manifest.parameters).length ? (
+                <div className="grid gap-3 border-t pt-4 sm:grid-cols-2 xl:grid-cols-3">
+                  {Object.entries(strategy.manifest.parameters).map(([name, spec]) => (
+                    <BundleParameterField
+                      key={name}
+                      name={name}
+                      spec={spec}
+                      value={(values.params || {})[name]}
+                      onChange={(value) => setValues({ ...values, params: { ...values.params, [name]: value } })}
+                    />
+                  ))}
+                </div>
+              ) : null}
               <div className="flex flex-wrap gap-x-5 gap-y-2 border-y py-3 text-xs">
-                <span><span className="text-muted-foreground">脚本默认</span> {strategyConfig.market === 'futures' ? `合约 ${strategyConfig.leverage}x` : '现货'}</span>
+                <span><span className="text-muted-foreground">策略默认</span> {strategyConfig.market === 'futures' ? `合约 ${strategyConfig.leverage}x` : '现货'}</span>
                 <span><span className="text-muted-foreground">单标的上限</span> {formatPercent(strategyConfig.maxPositionFraction)}</span>
                 <span><span className="text-muted-foreground">总敞口上限</span> {formatPercent(strategyConfig.maxTotalExposure)}</span>
                 <span><span className="text-muted-foreground">正式组合</span> {strategy.declaredUniverse.join(' / ')}</span>
               </div>
               {!strategy.syntaxOk ? <p className="text-sm text-destructive">{strategy.syntaxError?.message || '策略语法错误，无法运行。'}</p> : null}
-              {!strategy.declaredUniverse.length ? <p className="text-sm text-destructive">策略必须通过 set_universe 声明至少一个标的。</p> : null}
+              {!strategy.declaredUniverse.length ? <p className="text-sm text-destructive">策略必须在 manifest 中声明至少一个标的。</p> : null}
+              {!bundleParamsValid ? <p className="text-sm text-destructive">Bundle 参数超出 manifest 声明的类型或边界。</p> : null}
               <div className="flex flex-wrap items-center gap-2">
                 {running && taskId ? <Button variant="destructive" disabled={cancelBacktest.isPending} onClick={() => void cancelBacktest.mutateAsync(taskId).catch((error) => toast.error(error instanceof Error ? error.message : '取消失败。'))}><Square />取消</Button> : <Button disabled={!canRun || createBacktest.isPending} onClick={() => void startRun(true)}><Play />运行 Quick Test</Button>}
                 <Button variant="outline" disabled={!canRun || running || createBacktest.isPending} onClick={() => setConfirmOpen(true)}><FileChartColumn />运行正式回测</Button>
@@ -224,10 +271,14 @@ export function StrategyDetailPage() {
 
 export function buildPlaygroundSnapshot(strategy: LocalStrategy, values: PlaygroundValues, quick = true): BacktestConfigSnapshot {
   const config = normalizedStrategyConfig(strategy)
-  const symbols = quick ? [values.symbol] : strategy.declaredUniverse
+  const symbols = strategy.manifest && !strategy.manifest.universe.configurable
+    ? strategy.declaredUniverse
+    : quick ? [values.symbol] : strategy.declaredUniverse
   const primarySymbol = quick ? values.symbol : strategy.declaredUniverse[0] || values.symbol
   return {
-    strategy: { strategyId: `local-${strategy.id}`, strategyName: strategy.name, interface: 'script', market: values.market, params: { sourcePath: strategy.path, interface: 'script', ...strategy.strategyConfig } },
+    strategy: strategy.sourceKind === 'bundle'
+      ? { strategyId: strategy.strategyId || strategy.id, strategyName: strategy.name, interface: 'ctx-v1', expectedBundleSha256: strategy.bundleSha256 || strategy.sourceSha256, market: values.market, params: values.params || {} }
+      : { strategyId: `local-${strategy.id}`, strategyName: strategy.name, interface: 'script', market: values.market, params: { sourcePath: strategy.path, interface: 'script', ...strategy.strategyConfig } },
     dataset: { dataSource: 'warehouse', marketType: values.market, symbol: primarySymbol, symbols, timeframe: values.interval, startTime: values.startDate, endTime: values.endDate },
     capital: { initialBalance: values.capital, quoteCurrency: 'USDT' },
     futures: values.market === 'futures' ? { leverage: values.leverage, marginMode: config.marginMode } : {},
@@ -278,6 +329,19 @@ export function ProgressViewer({ runs, loading }: { runs: StrategyRunAttempt[]; 
 
 function MiniChart({ title, data, kind }: { title: string; data: Record<string, unknown>[]; kind: 'line' | 'area' }) { return <Card className="shadow-none"><CardHeader><CardTitle className="text-sm">{title}</CardTitle></CardHeader><CardContent>{data.length ? <ResponsiveContainer width="100%" height={230}>{kind === 'line' ? <LineChart data={data}><CartesianGrid stroke="var(--border)" strokeDasharray="3 3" vertical={false} /><XAxis dataKey="time" hide /><YAxis domain={['auto', 'auto']} width={64} /><Tooltip /><Line dataKey="value" stroke="var(--success)" dot={false} isAnimationActive={false} /></LineChart> : <AreaChart data={data}><CartesianGrid stroke="var(--border)" strokeDasharray="3 3" vertical={false} /><XAxis dataKey="time" hide /><YAxis domain={['dataMin', 0]} width={64} /><Tooltip /><Area dataKey="value" stroke="var(--destructive)" fill="var(--destructive)" fillOpacity={0.12} isAnimationActive={false} /></AreaChart>}</ResponsiveContainer> : <div className="grid h-56 place-items-center text-xs text-muted-foreground">暂无序列</div>}</CardContent></Card> }
 function Field({ label, children }: { label: string; children: React.ReactNode }) { return <label className="space-y-1.5"><span className="text-xs font-medium">{label}</span>{children}</label> }
+function BundleParameterField({ name, onChange, spec, value }: { name: string; onChange: (value: JsonValue) => void; spec: NonNullable<LocalStrategy['manifest']>['parameters'][string]; value: JsonValue | undefined }) {
+  if (spec.type === 'boolean') return <Field label={spec.title}><div className="flex h-[var(--control-height)] items-center gap-2"><Switch checked={Boolean(value)} onCheckedChange={onChange} /><span className="font-mono text-xs text-muted-foreground">{name}</span></div></Field>
+  if (spec.type === 'enum') return <Field label={spec.title}><Select value={String(value ?? '')} onValueChange={onChange}><SelectTrigger><SelectValue /></SelectTrigger><SelectContent>{(spec.choices || []).map((choice) => <SelectItem key={choice} value={choice}>{choice}</SelectItem>)}</SelectContent></Select></Field>
+  return <Field label={spec.title}><Input type={spec.type === 'integer' || spec.type === 'number' ? 'number' : 'text'} min={spec.minimum} max={spec.maximum} step={spec.step} minLength={spec.minLength} maxLength={spec.maxLength} value={String(value ?? '')} onChange={(event) => onChange(spec.type === 'integer' || spec.type === 'number' ? Number(event.target.value) : event.target.value)} title={spec.description} /></Field>
+}
+function bundleParameterValueIsValid(spec: NonNullable<LocalStrategy['manifest']>['parameters'][string], value: JsonValue | undefined) {
+  if (spec.type === 'boolean') return typeof value === 'boolean'
+  if (spec.type === 'enum') return typeof value === 'string' && Boolean(spec.choices?.includes(value))
+  if (spec.type === 'string') return typeof value === 'string' && (spec.minLength === undefined || value.length >= spec.minLength) && (spec.maxLength === undefined || value.length <= spec.maxLength)
+  if (typeof value !== 'number' || !Number.isFinite(value)) return false
+  if (spec.type === 'integer' && !Number.isInteger(value)) return false
+  return (spec.minimum === undefined || value >= spec.minimum) && (spec.maximum === undefined || value <= spec.maximum)
+}
 function Summary({ label, value }: { label: string; value: string }) { return <div className="rounded-md border p-3"><p className="text-xs text-muted-foreground">{label}</p><p className="mt-1">{value}</p></div> }
 function Kpi({ label, value }: { label: string; value: string }) { return <Card className="shadow-none"><CardContent><p className="text-xs text-muted-foreground">{label}</p><p className="mt-1 font-mono text-xl font-semibold">{value}</p></CardContent></Card> }
 function arrayRows(value: unknown) { return Array.isArray(value) ? value.filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === 'object') : [] }
@@ -303,7 +367,7 @@ function originLabel(origin: string) { return origin === 'warehouse-fetched' ? '
 function utcDate(offsetDays: number) { const value = new Date(); value.setUTCHours(0, 0, 0, 0); value.setUTCDate(value.getUTCDate() + offsetDays); return value.toISOString().slice(0, 10) }
 function normalizedStrategyConfig(strategy?: LocalStrategy) {
   const raw = strategy?.strategyConfig || {}
-  const market = raw.market === 'futures' ? 'futures' : 'spot'
+  const market = strategy?.manifest?.market.default || (raw.market === 'futures' ? 'futures' : 'spot')
   const leverage = market === 'spot' ? 1 : Number(raw.leverage || 1)
   return {
     market: market as Market,
@@ -313,4 +377,4 @@ function normalizedStrategyConfig(strategy?: LocalStrategy) {
     maxTotalExposure: Number(raw.maxTotalExposure || leverage),
   }
 }
-function defaultValues(): PlaygroundValues { return { capital: 10_000, endDate: utcDate(-1), interval: '1h', leverage: 1, market: 'spot', startDate: utcDate(-30), symbol: '' } }
+function defaultValues(): PlaygroundValues { return { capital: 10_000, endDate: utcDate(-1), interval: '1h', leverage: 1, market: 'spot', params: {}, startDate: utcDate(-30), symbol: '' } }

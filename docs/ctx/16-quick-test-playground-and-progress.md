@@ -20,7 +20,7 @@
 | 报告 | draft，全留、隐藏于报告中心、归策略名下 | 正式报告，进报告中心 |
 | 手感 | 秒回，迭代 | 一次性正式跑 |
 
-**工作流**：本地建好 `strategies/*.py` → 网站策略列表看见 → 点进策略详情页 →
+**工作流**：本地建好 `strategies/<bundle-dir>/` → 网站按 `strategyId` 看见 → 点进策略详情页 →
 Playground 改参数点播放、看结果、再改再播 → 满意后"一键完整回测"出正式报告 →
 历次运行在"策略进步查看器"里看指标随源码版本的演化。
 
@@ -138,7 +138,8 @@ draft；按策略取回该策略全部历次运行。`pytest tests/test_api.py -
 
 **目标**：把一个策略的历次运行汇总，看指标随每次修改的演化——"策略进步情况"。
 
-1. 后端：`GET /api/strategies/local/runs?sourcePath=` 返回该策略全部成功、失败、
+1. 后端：`GET /api/strategies/local/runs?strategyId=` 返回该 Bundle 全部成功、失败；
+   `sourcePath` query 只用于读取 legacy 历史。响应包含该策略全部
    取消快测及 Playground 正式运行的
    `{createdAt, sourceSha256, symbol, interval, range, return, maxDrawdown,
    trades, sharpe, reportPath, runKind}`。
@@ -173,7 +174,7 @@ draft；按策略取回该策略全部历次运行。`pytest tests/test_api.py -
 
 - Python：`.\.venv\Scripts\python.exe -m pytest -q`；draft 索引与正式报告契约只增不改。
 - 前端：`npm run test`、`npm run typecheck`、`npm run build`。
-- 端到端：本地改 `strategies/demo.py` → 详情页改参数点播放 → 秒出 KPI+图表或
+- 端到端：本地改 `strategies/<bundle-dir>/` → 详情页改参数点播放 → 秒出 KPI+图表或
   报错；连续多播原地更新；一键完整回测入报告中心；进步视图汇总历次运行。
 
 ## 6. 边界（不做）

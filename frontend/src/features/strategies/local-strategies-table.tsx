@@ -8,7 +8,7 @@ import {
   getSortedRowModel,
   useReactTable,
 } from '@tanstack/react-table'
-import { ArrowRight, CheckCircle2, FileCode2, Search, XCircle } from 'lucide-react'
+import { ArrowRight, CheckCircle2, FileCode2, Search, ShieldAlert, XCircle } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { SectionToolbar } from '@/components/layout/section-toolbar'
@@ -31,7 +31,16 @@ const localStrategyFilter: FilterFn<LocalStrategy> = (row, _columnId, filterValu
   const keyword = String(filterValue ?? '').trim().toLocaleLowerCase()
   if (!keyword) return true
   const strategy = row.original
-  return [strategy.name, strategy.docstring, strategy.path, ...strategy.declaredUniverse]
+  return [
+    strategy.name,
+    strategy.docstring,
+    strategy.path,
+    strategy.strategyId,
+    strategy.bundlePath,
+    strategy.sourceKind,
+    ...strategy.declaredUniverse,
+    ...(strategy.diagnostics || []).map((item) => String(item.message || item.code || '')),
+  ]
     .join(' ')
     .toLocaleLowerCase()
     .includes(keyword)
@@ -45,14 +54,25 @@ export function LocalStrategiesTable({ isLoading, strategies }: LocalStrategiesT
       id: 'strategy',
       accessorFn: (strategy) => strategy.name.toLocaleLowerCase(),
       header: ({ column }) => <SortableTableHeader column={column} label="策略" />,
-      cell: ({ row }) => (
-        <div className="max-w-96">
-          <Link to={`/strategies/${encodeURIComponent(row.original.id)}`} className="truncate text-sm font-medium hover:text-primary">{row.original.name}</Link>
-          <p className="mt-0.5 truncate text-xs text-muted-foreground" title={row.original.docstring || row.original.path}>
-            {row.original.docstring || row.original.path}
-          </p>
-        </div>
-      ),
+      cell: ({ row }) => {
+        const strategy = row.original
+        const isBundle = strategy.sourceKind === 'bundle'
+        const routeId = isBundle ? strategy.strategyId || strategy.id : strategy.id
+        return (
+          <div className="max-w-96 space-y-1">
+            <div className="flex min-w-0 items-center gap-2">
+              <Link to={`/strategies/${encodeURIComponent(routeId)}`} className="truncate text-sm font-medium hover:text-primary">{strategy.name}</Link>
+              <Badge variant="outline" className="shrink-0 text-[0.65rem]">{isBundle ? 'Bundle' : 'Legacy'}</Badge>
+            </div>
+            <p className="truncate text-xs text-muted-foreground" title={strategy.docstring || strategy.path}>
+              {strategy.docstring || strategy.path}
+            </p>
+            <p className="truncate font-mono text-[0.65rem] text-muted-foreground" title={strategy.strategyId || strategy.path}>
+              {isBundle ? `${strategy.strategyId} · ${strategy.bundlePath}` : `legacy · ${strategy.path}`}
+            </p>
+          </div>
+        )
+      },
     },
     {
       id: 'universe',
@@ -71,28 +91,42 @@ export function LocalStrategiesTable({ isLoading, strategies }: LocalStrategiesT
       cell: ({ row }) => (
         <div>
           <p className="whitespace-nowrap text-xs">{formatDateTime(row.original.modifiedAt)}</p>
-          <p className="mt-0.5 font-mono text-[0.65rem] text-muted-foreground">{formatBytes(row.original.sizeBytes)} · {row.original.sourceSha256.slice(0, 8)}</p>
+          <p className="mt-0.5 font-mono text-[0.65rem] text-muted-foreground">{formatBytes(row.original.sizeBytes)} · {(row.original.bundleSha256 || row.original.sourceSha256).slice(0, 8)}</p>
         </div>
       ),
     },
     {
       id: 'syntax',
-      accessorFn: (strategy) => strategy.syntaxOk ? 1 : 0,
-      header: ({ column }) => <SortableTableHeader column={column} label="语法" />,
-      cell: ({ row }) => row.original.syntaxOk ? (
-        <span className="inline-flex items-center gap-1.5 text-xs text-success"><CheckCircle2 className="size-3.5" />通过</span>
-      ) : (
-        <span className="inline-flex max-w-64 items-center gap-1.5 text-xs text-destructive" title={row.original.syntaxError?.message}>
-          <XCircle className="size-3.5 shrink-0" />
-          <span className="truncate">{row.original.syntaxError?.line ? `第 ${row.original.syntaxError.line} 行` : '读取失败'} · {row.original.syntaxError?.message}</span>
-        </span>
-      ),
+      accessorFn: (strategy) => strategy.syntaxOk && strategy.ready !== false ? 1 : 0,
+      header: ({ column }) => <SortableTableHeader column={column} label="状态" />,
+      cell: ({ row }) => {
+        const strategy = row.original
+        const firstError = strategy.diagnostics?.find((item) => item.severity === 'error')
+        if (!strategy.syntaxOk || strategy.ready === false) {
+          const message = String(firstError?.message || strategy.syntaxError?.message || 'Bundle 未通过校验')
+          return (
+            <span className="inline-flex max-w-64 items-center gap-1.5 text-xs text-destructive" title={message}>
+              <XCircle className="size-3.5 shrink-0" />
+              <span className="truncate">{message}</span>
+            </span>
+          )
+        }
+        const enforcement = strategy.manifest?.risk.enforcementStatus
+        return (
+          <div className="space-y-1">
+            <span className="inline-flex items-center gap-1.5 text-xs text-success"><CheckCircle2 className="size-3.5" />可运行</span>
+            {strategy.sourceKind === 'bundle' && enforcement === 'declared-only' ? (
+              <span className="flex items-center gap-1 text-[0.65rem] text-amber-600 dark:text-amber-400"><ShieldAlert className="size-3" />风险仅声明</span>
+            ) : null}
+          </div>
+        )
+      },
     },
     {
       id: 'actions',
       enableSorting: false,
       header: () => <span className="sr-only">策略操作</span>,
-      cell: ({ row }) => row.original.syntaxOk ? (
+      cell: ({ row }) => row.original.syntaxOk && row.original.ready !== false ? (
         <Button size="sm" variant="outline" asChild>
           <Link to={createLocalExperimentPath(row.original)}>正式回测<ArrowRight data-icon="inline-end" /></Link>
         </Button>
@@ -105,7 +139,7 @@ export function LocalStrategiesTable({ isLoading, strategies }: LocalStrategiesT
     data: strategies,
     getCoreRowModel: getCoreRowModel(),
     getFilteredRowModel: getFilteredRowModel(),
-    getRowId: (strategy) => strategy.path,
+    getRowId: (strategy) => strategy.strategyId || strategy.path,
     getSortedRowModel: getSortedRowModel(),
     globalFilterFn: localStrategyFilter,
     onGlobalFilterChange: setGlobalFilter,
@@ -118,7 +152,7 @@ export function LocalStrategiesTable({ isLoading, strategies }: LocalStrategiesT
     <div className="space-y-[var(--section-gap)]">
       <SectionToolbar
         title="本地策略"
-        description={`${rows.length} / ${strategies.length} 个文件`}
+        description={`${rows.length} / ${strategies.length} 个策略`}
         actions={(
           <div className="relative w-full sm:w-72">
             <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" aria-hidden="true" />
@@ -143,7 +177,7 @@ export function LocalStrategiesTable({ isLoading, strategies }: LocalStrategiesT
               <TableBody>
                 {rows.map((row) => <TableRow key={row.id}>{row.getVisibleCells().map((cell) => <TableCell key={cell.id} className={cell.column.id === 'actions' ? 'text-right' : undefined}>{flexRender(cell.column.columnDef.cell, cell.getContext())}</TableCell>)}</TableRow>)}
                 {!rows.length ? (
-                  <TableRow className="hover:bg-transparent"><TableCell colSpan={columns.length} className="h-40 text-center"><FileCode2 className="mx-auto size-5 text-muted-foreground" /><p className="mt-3 text-sm font-medium">暂无本地策略</p><p className="mt-1 text-xs text-muted-foreground">strategies/ 目录中没有可显示的 Python 文件。</p></TableCell></TableRow>
+                  <TableRow className="hover:bg-transparent"><TableCell colSpan={columns.length} className="h-40 text-center"><FileCode2 className="mx-auto size-5 text-muted-foreground" /><p className="mt-3 text-sm font-medium">暂无本地策略</p><p className="mt-1 text-xs text-muted-foreground">strategies/ 目录中没有可显示的 Bundle 或兼容文件。</p></TableCell></TableRow>
                 ) : null}
               </TableBody>
             </Table>
@@ -154,6 +188,7 @@ export function LocalStrategiesTable({ isLoading, strategies }: LocalStrategiesT
   )
 }
 
-export function createLocalExperimentPath(strategy: Pick<LocalStrategy, 'path'>) {
+export function createLocalExperimentPath(strategy: Pick<LocalStrategy, 'id' | 'path' | 'sourceKind' | 'strategyId'>) {
+  if (strategy.sourceKind === 'bundle') return `/strategies/${encodeURIComponent(strategy.strategyId || strategy.id)}`
   return `/experiments/new?sourcePath=${encodeURIComponent(strategy.path)}&step=data`
 }

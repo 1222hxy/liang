@@ -16,6 +16,22 @@ const strategy: LocalStrategy = {
   strategyConfig: { market: 'futures', leverage: 3, marginMode: 'cross', capitalFraction: 0.6, maxTotalExposure: 2 },
 }
 
+const bundleStrategy: LocalStrategy = {
+  ...strategy,
+  bundlePath: 'location-can-change', bundleSha256: 'b'.repeat(64), id: 'bundle-alpha',
+  interface: 'ctx-v1', name: 'Bundle Alpha', path: 'location-can-change', ready: true,
+  sourceKind: 'bundle', strategyId: 'bundle-alpha',
+  manifest: {
+    description: 'Bundle test.', id: 'bundle-alpha', interface: 'ctx-v1',
+    market: { default: 'futures', supported: ['futures'] }, name: 'Bundle Alpha',
+    parameters: { lookback: { default: 20, maximum: 200, minimum: 2, step: 1, title: 'Lookback', type: 'integer' } },
+    risk: { clipPolicy: 'auto', enforcementStatus: 'declared-only', mode: 'dynamic' },
+    schema: 'liang.strategy-bundle', schemaVersion: 1,
+    timeframes: { default: '1h', supported: ['1h'] },
+    universe: { configurable: false, default: ['BTCUSDT', 'ETHUSDT'], maxSize: 2, minSize: 2 },
+  },
+}
+
 describe('strategy detail playground', () => {
   it('builds a user-selected single-symbol snapshot from strategy defaults', () => {
     const snapshot = buildPlaygroundSnapshot(strategy, { capital: 20_000, endDate: '2026-06-30', interval: '15m', leverage: 2, market: 'futures', startDate: '2026-06-01', symbol: 'ETHUSDT' })
@@ -27,6 +43,14 @@ describe('strategy detail playground', () => {
   it('builds a full declared-universe snapshot for a formal run', () => {
     const snapshot = buildPlaygroundSnapshot(strategy, { capital: 20_000, endDate: '2026-06-30', interval: '15m', leverage: 2, market: 'futures', startDate: '2026-06-01', symbol: 'ETHUSDT' }, false)
     expect(snapshot.dataset).toMatchObject({ symbol: 'BTCUSDT', symbols: ['BTCUSDT', 'ETHUSDT'] })
+  })
+
+  it('pins Bundle identity and keeps a non-configurable universe intact', () => {
+    const snapshot = buildPlaygroundSnapshot(bundleStrategy, { capital: 20_000, endDate: '2026-06-30', interval: '1h', leverage: 2, market: 'futures', params: { lookback: 30 }, startDate: '2026-06-01', symbol: 'ETHUSDT' })
+
+    expect(snapshot.strategy).toEqual({ strategyId: 'bundle-alpha', strategyName: 'Bundle Alpha', interface: 'ctx-v1', expectedBundleSha256: 'b'.repeat(64), market: 'futures', params: { lookback: 30 } })
+    expect(snapshot.dataset).toMatchObject({ symbol: 'ETHUSDT', symbols: ['BTCUSDT', 'ETHUSDT'], timeframe: '1h' })
+    expect(JSON.stringify(snapshot)).not.toContain('sourcePath')
   })
 
   it('renders successful KPIs and real data origin', () => {

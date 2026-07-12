@@ -36,21 +36,61 @@ export interface LocalStrategySyntaxError {
   message: string
 }
 
+export interface BundleParameterSpec {
+  choices?: string[]
+  default: JsonValue
+  description?: string
+  maxLength?: number
+  maximum?: number
+  minLength?: number
+  minimum?: number
+  step?: number
+  title: string
+  type: 'integer' | 'number' | 'boolean' | 'string' | 'enum'
+}
+
+export interface BundleManifest {
+  description: string
+  id: string
+  interface: 'ctx-v1'
+  market: { default: 'spot' | 'futures'; supported: Array<'spot' | 'futures'> }
+  name: string
+  parameters: Record<string, BundleParameterSpec>
+  risk: {
+    clipPolicy: 'auto' | 'all_or_none'
+    enforcementStatus: 'declared-only' | 'enforced'
+    mode: 'dynamic' | 'guardrail_only'
+  }
+  schema: 'liang.strategy-bundle'
+  schemaVersion: 1
+  timeframes: { default: string; supported: string[] }
+  universe: { configurable: boolean; default: string[]; maxSize: number; minSize: number }
+}
+
 export interface LocalStrategy {
+  bundlePath?: string
+  bundleSha256?: string
   declaredUniverse: string[]
+  diagnostics?: Array<Record<string, unknown>>
   docstring: string
   id: string
+  interface?: string
+  manifest?: BundleManifest | null
   modifiedAt: string | null
   name: string
   path: string
   sizeBytes: number
   sourceSha256: string
+  sourceKind?: 'bundle' | 'legacy-file'
+  strategyId?: string
   strategyConfig?: Record<string, JsonValue>
   syntaxError: LocalStrategySyntaxError | null
   syntaxOk: boolean
+  ready?: boolean
 }
 
 export interface LocalStrategiesResponse {
+  schemaVersion: 2
   strategies: LocalStrategy[]
 }
 
@@ -85,6 +125,8 @@ export interface PlaygroundDefaults {
 }
 
 export interface StrategyRunAttempt {
+  bundlePath?: string
+  bundleSha256?: string
   createdAt: string
   dataOrigin?: string | null
   defaultsProfile?: string | null
@@ -102,6 +144,7 @@ export interface StrategyRunAttempt {
   sourceMtime?: string | null
   sourcePath: string
   sourceSha256: string
+  strategyId?: string
   status: string
   summary?: AnalysisReportSummary | null
   symbol: string

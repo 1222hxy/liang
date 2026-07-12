@@ -1,5 +1,12 @@
 # 策略生命周期
 
+> 新策略权威入口是一个策略一个目录的 `ctx-v1` Strategy Bundle，固定导出
+> `initialize(ctx)` 与 `on_bar(ctx)`。本页的内部 class/`prepare(all_bars)` 和脚本
+> facade 章节仅用于既有实现与迁移兼容；Agent 不应据此创建新策略。
+
+规范 Bundle 示例见 `strategies/example-sma-cross/`，完整契约和迁移状态见
+[Strategy Bundle 路线图](./21-strategy-bundle-contract-and-roadmap.md)。
+
 ## 1. 当前原生生命周期
 
 **状态：当前可用（同步 bar 生命周期）**

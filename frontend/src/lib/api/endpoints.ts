@@ -17,6 +17,7 @@ import {
   localStrategiesResponseSchema,
   playgroundDefaultsSchema,
   prepareDataResponseSchema,
+  riskWorkspaceResponseSchema,
   strategiesResponseSchema,
   strategyRunsResponseSchema,
   uploadCsvResponseSchema,
@@ -37,12 +38,16 @@ export const healthApi = {
   get: (signal?: AbortSignal) => apiGet('/api/health', healthResponseSchema, undefined, signal),
 }
 
+export const riskApi = {
+  workspace: (signal?: AbortSignal) => apiGet('/api/risk/workspace', riskWorkspaceResponseSchema, undefined, signal),
+}
+
 export const backtestsApi = {
   list: (signal?: AbortSignal) => apiGet('/api/backtests', backtestsResponseSchema, undefined, signal),
   strategies: (signal?: AbortSignal) => apiGet('/api/backtests/strategies', strategiesResponseSchema, undefined, signal),
   localStrategies: (signal?: AbortSignal) => apiGet('/api/strategies/local', localStrategiesResponseSchema, undefined, signal),
   playgroundDefaults: (market: 'spot' | 'futures', signal?: AbortSignal) => apiGet('/api/backtests/playground/defaults', playgroundDefaultsSchema, { market }, signal),
-  strategyRuns: (sourcePath: string, signal?: AbortSignal) => apiGet('/api/strategies/local/runs', strategyRunsResponseSchema, { sourcePath }, signal),
+  strategyRuns: (identity: string, bundle: boolean, signal?: AbortSignal) => apiGet('/api/strategies/local/runs', strategyRunsResponseSchema, bundle ? { strategyId: identity } : { sourcePath: identity }, signal),
   create: (request: CreateBacktestRequest, signal?: AbortSignal) => apiPost('/api/backtests', request, backtestTaskCreatedSchema, signal),
   validate: (request: CreateBacktestRequest, signal?: AbortSignal) => apiPost('/api/backtests/validate', request, backtestTaskCreatedSchema, signal),
   status: (id: string, signal?: AbortSignal) => apiGet(`/api/backtests/${encodeURIComponent(id)}/status`, backtestTaskStatusSchema, undefined, signal),

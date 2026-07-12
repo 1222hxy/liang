@@ -119,7 +119,7 @@ describe('experiment request builder', () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const path = new URL(String(input), window.location.origin).pathname
       if (path === '/api/backtests/strategies') return jsonResponse({ strategies: [strategy] })
-      if (path === '/api/strategies/local') return jsonResponse({ strategies: [] })
+      if (path === '/api/strategies/local') return jsonResponse({ schemaVersion: 2, strategies: [] })
       if (path === '/api/backtests/analysis/datasets') return jsonResponse({ datasets: [], inventory: { binanceKlines: [], csvKlines: [], hftDatasets: [], l1Datasets: [], rawFeeds: [] } })
       if (path === '/api/backtests/validate' && init?.method === 'POST') return jsonResponse({ backtestId: 'btv_created', configSnapshotId: '', progress: 0, reportPath: '', status: 'queued' })
       return jsonResponse({ detail: 'not found' }, 404)
@@ -161,7 +161,7 @@ describe('experiment request builder', () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       const path = new URL(String(input), window.location.origin).pathname
       if (path === '/api/backtests/strategies') return jsonResponse({ strategies: [strategy] })
-      if (path === '/api/strategies/local') return jsonResponse({ strategies: [{ declaredUniverse: ['ETHUSDT', 'BTCUSDT'], docstring: 'local alpha', id: 'alpha', modifiedAt: '2026-07-12T00:00:00Z', name: 'alpha.py', path: 'alpha.py', sizeBytes: 100, sourceSha256: 'abc123', syntaxError: null, syntaxOk: true }] })
+      if (path === '/api/strategies/local') return jsonResponse({ schemaVersion: 2, strategies: [{ declaredUniverse: ['ETHUSDT', 'BTCUSDT'], docstring: 'local alpha', id: 'alpha', modifiedAt: '2026-07-12T00:00:00Z', name: 'alpha.py', path: 'alpha.py', sizeBytes: 100, sourceSha256: 'abc123', syntaxError: null, syntaxOk: true }] })
       if (path === '/api/backtests/analysis/datasets') return jsonResponse({ datasets: [], inventory: { binanceKlines: [], csvKlines: [], hftDatasets: [], l1Datasets: [], rawFeeds: [] } })
       return jsonResponse({ detail: 'not found' }, 404)
     })

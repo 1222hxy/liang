@@ -130,9 +130,14 @@ export function buildExperimentSnapshot(data: ExperimentValues, selectedStrategy
   const primarySymbol = (selectedL1Dataset?.symbol || data.primarySymbol).toUpperCase()
   const symbols = isL1 ? [primarySymbol] : experimentSymbols(primarySymbol, data.universe)
   const strategyName = data.strategyMode === 'local' ? selectedLocalStrategy?.name || data.sourcePath : data.strategyMode === 'inline' ? data.scriptName : selectedStrategy?.name || data.strategyId
+  const bundleParams = Object.fromEntries(
+    Object.entries(selectedLocalStrategy?.manifest?.parameters || {}).map(([name, spec]) => [name, spec.default]),
+  )
   const snapshot: BacktestConfigSnapshot = {
     strategy: data.strategyMode === 'local'
-      ? { strategyId: `local-${selectedLocalStrategy?.id || 'strategy'}`, strategyName, interface: 'script', market: marketType, params: { sourcePath: data.sourcePath, market: marketType, leverage: data.leverage, interface: 'script' } }
+      ? selectedLocalStrategy?.sourceKind === 'bundle'
+        ? { strategyId: selectedLocalStrategy.strategyId || selectedLocalStrategy.id, strategyName, interface: 'ctx-v1', expectedBundleSha256: selectedLocalStrategy.bundleSha256 || selectedLocalStrategy.sourceSha256, market: marketType, params: bundleParams }
+        : { strategyId: `local-${selectedLocalStrategy?.id || 'strategy'}`, strategyName, interface: 'script', market: marketType, params: { sourcePath: data.sourcePath, market: marketType, leverage: data.leverage, interface: 'script' } }
       : data.strategyMode === 'inline'
       ? { strategyId: 'script-strategy', strategyName, interface: 'script', market: marketType, params: { sourceCode: data.scriptSource, market: marketType, leverage: data.leverage, interface: 'script' } }
       : { strategyId: data.strategyId, strategyName, strategyVersion: 'v1', params: {} },

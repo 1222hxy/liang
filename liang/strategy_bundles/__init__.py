@@ -18,6 +18,7 @@ from .freeze import freeze_strategy_bundle
 from .hashing import BUNDLE_HASH_ALGORITHM, compute_bundle_sha256
 from .loader import LOADER_POLICY_VERSION, BundleStrategy, load_bundle_strategy
 from .manifest import parse_strategy_manifest
+from .migrate import MigrationResult, migrate_legacy_strategy
 
 __all__ = [
     "BUNDLE_HASH_ALGORITHM",
@@ -31,10 +32,12 @@ __all__ = [
     "BundleVersionMismatchError",
     "FrozenStrategyBundle",
     "LOADER_POLICY_VERSION",
+    "MigrationResult",
     "StrategyManifest",
     "compute_bundle_sha256",
     "freeze_strategy_bundle",
     "list_strategy_descriptors",
     "load_bundle_strategy",
+    "migrate_legacy_strategy",
     "parse_strategy_manifest",
 ]

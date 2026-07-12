@@ -9,14 +9,15 @@ import type {
   PrepareDataRequest,
   UploadCsvRequest,
 } from '@/types'
-import { analysisApi, backtestsApi, barsApi, healthApi, l1Api } from './endpoints'
+import { analysisApi, backtestsApi, barsApi, healthApi, l1Api, riskApi } from './endpoints'
 
 export const queryKeys = {
   health: ['health'] as const,
+  riskWorkspace: ['risk', 'workspace'] as const,
   strategies: ['backtests', 'strategies'] as const,
   localStrategies: ['strategies', 'local'] as const,
   playgroundDefaults: (market: string) => ['backtests', 'playground-defaults', market] as const,
-  strategyRuns: (sourcePath: string) => ['strategies', 'local', sourcePath, 'runs'] as const,
+  strategyRuns: (identity: string) => ['strategies', 'local', identity, 'runs'] as const,
   backtests: ['backtests'] as const,
   backtestStatus: (id: string) => ['backtests', id, 'status'] as const,
   backtestResult: (id: string) => ['backtests', id, 'result'] as const,
@@ -31,6 +32,10 @@ const terminalBacktestStatuses = new Set(['completed', 'failed', 'cancelled'])
 
 export function useHealthQuery() {
   return useQuery({ queryKey: queryKeys.health, queryFn: ({ signal }) => healthApi.get(signal), refetchInterval: 30_000 })
+}
+
+export function useRiskWorkspaceQuery() {
+  return useQuery({ queryKey: queryKeys.riskWorkspace, queryFn: ({ signal }) => riskApi.workspace(signal), refetchInterval: 15_000 })
 }
 
 export function useStrategiesQuery() {
@@ -50,8 +55,8 @@ export function usePlaygroundDefaultsQuery(market: 'spot' | 'futures') {
   return useQuery({ queryKey: queryKeys.playgroundDefaults(market), queryFn: ({ signal }) => backtestsApi.playgroundDefaults(market, signal) })
 }
 
-export function useStrategyRunsQuery(sourcePath: string) {
-  return useQuery({ queryKey: queryKeys.strategyRuns(sourcePath), queryFn: ({ signal }) => backtestsApi.strategyRuns(sourcePath, signal), enabled: Boolean(sourcePath) })
+export function useStrategyRunsQuery(identity: string, bundle = false) {
+  return useQuery({ queryKey: queryKeys.strategyRuns(identity), queryFn: ({ signal }) => backtestsApi.strategyRuns(identity, bundle, signal), enabled: Boolean(identity) })
 }
 
 export function useBacktestsQuery() {
