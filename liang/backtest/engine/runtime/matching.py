@@ -9,6 +9,7 @@ adapter without the gateway changing.
 ``BarMatcher`` is the default bar-level price/quantity matcher. It adds two
 things the old code lacked:
   * conditional orders (STOP_MARKET / TAKE_PROFIT_MARKET / STOP / TAKE_PROFIT),
+  * mark-price trailing stops with deterministic prior-watermark semantics,
   * participation-limited partial fills (PARTIALLY_FILLED over several bars).
 
 Order latency is handled by ``runtime.latency`` before the gateway calls the
@@ -57,6 +58,8 @@ class MatchDecision:
     fill_quantity: float | None = None
     is_maker: bool = False
     triggered: bool = False
+    trailing_activated: bool | None = None
+    trailing_watermark: float | None = None
     reject_reason: str = ""
 
 
@@ -104,6 +107,7 @@ class MatchingStrategy(Protocol):
 _LIMIT_TYPES = frozenset({"LIMIT"})
 _STOP_MARKET_TYPES = frozenset({"STOP_MARKET", "TAKE_PROFIT_MARKET"})
 _STOP_LIMIT_TYPES = frozenset({"STOP", "TAKE_PROFIT"})
+_TRAILING_MARKET_TYPES = frozenset({"TRAILING_STOP_MARKET"})
 
 
 def _triggered(otype: str, side: str, trigger: float | None, high: float, low: float) -> bool:
@@ -150,9 +154,9 @@ class BarMatcher:
     so a large resting limit bleeds into the book over several bars instead of
     filling in one clip. ``1.0`` (default) means full fills - identical to the
     pre-matcher engine, so every existing backtest is byte-for-byte unchanged.
-    Partial participation applies to LIMIT and limit-variant conditional orders
-    only; MARKET and market-variant conditionals fill fully at their reference
-    price (a market order sweeps, it does not rest).
+    Limit orders also compute their own per-order participation cap here. The
+    gateway's shared bar budget applies to every executable order, including
+    market and trailing orders, unless ``market_fill_policy=unlimited_fast``.
     """
 
     max_participation: float = 1.0
@@ -172,7 +176,10 @@ class BarMatcher:
     def bypasses_budget(self, view: OrderView) -> bool:
         return (
             self.market_fill_policy == "unlimited_fast"
-            and (view.type or "MARKET") in _STOP_MARKET_TYPES | {"MARKET"}
+            and (
+                (view.type or "MARKET")
+                in _STOP_MARKET_TYPES | _TRAILING_MARKET_TYPES | {"MARKET"}
+            )
         )
 
     def evaluate(
@@ -181,6 +188,8 @@ class BarMatcher:
         intent: OrderIntent,
         bar: dict[str, Any],
         bar_index: int,
+        *,
+        mark_bar: dict[str, Any] | None = None,
     ) -> MatchDecision:
         del bar_index
 
@@ -212,10 +221,105 @@ class BarMatcher:
                 )
             return MatchDecision(MatchOutcome.SKIP)
 
+        if otype in _TRAILING_MARKET_TYPES:
+            return self._eval_trailing_market(
+                view,
+                intent,
+                open_price,
+                mark_bar or bar,
+            )
+
         if otype in _STOP_LIMIT_TYPES:
             return self._eval_conditional_limit(view, intent, otype, open_price, high, low, volume)
 
         return MatchDecision(MatchOutcome.REJECT, reject_reason=f"unsupported-type:{otype}")
+
+    def _eval_trailing_market(
+        self,
+        view: OrderView,
+        intent: OrderIntent,
+        execution_open: float,
+        mark_bar: dict[str, Any],
+    ) -> MatchDecision:
+        """Evaluate Binance-style callback percentages against mark OHLC.
+
+        Bar OHLC does not reveal whether its high or low happened first.  To
+        avoid using an unknowable favourable path, a bar may trigger only from
+        the watermark known *before* that bar.  A non-triggering bar updates
+        the watermark for the following bar.  Activation inside a bar likewise
+        starts tracking without allowing a same-bar reversal trigger.
+        """
+        if view.triggered:
+            # A participation-limited market order may have a remainder.  Once
+            # triggered, that remainder stays marketable on subsequent bars.
+            return MatchDecision(
+                MatchOutcome.FILL,
+                fill_price=execution_open,
+                is_maker=False,
+                triggered=True,
+                trailing_activated=True,
+                trailing_watermark=view.trailing_watermark,
+            )
+
+        callback_rate = float(intent.callback_rate or 0.0) / 100.0
+        if callback_rate <= 0.0:
+            return MatchDecision(
+                MatchOutcome.REJECT,
+                reject_reason="invalid-callback-rate",
+            )
+
+        mark_open = float(mark_bar["open"])
+        mark_high = float(mark_bar["high"])
+        mark_low = float(mark_bar["low"])
+        side = view.side
+
+        if not view.trailing_activated or view.trailing_watermark is None:
+            activation = intent.activation_price
+            if activation is not None:
+                activation = float(activation)
+                reached = (
+                    mark_high >= activation
+                    if side == "SELL"
+                    else mark_low <= activation
+                )
+                if not reached:
+                    return MatchDecision(MatchOutcome.SKIP)
+            # The activation bar cannot reverse-trigger, but its favourable
+            # extreme is certainly reached at or after activation and is the
+            # correct starting watermark for the following bar.
+            watermark = mark_high if side == "SELL" else mark_low
+            return MatchDecision(
+                MatchOutcome.REST,
+                trailing_activated=True,
+                trailing_watermark=watermark,
+            )
+
+        watermark = float(view.trailing_watermark)
+        if side == "SELL":
+            trigger_price = watermark * (1.0 - callback_rate)
+            gap_triggered = mark_open <= trigger_price
+            range_triggered = mark_low <= trigger_price
+            next_watermark = max(watermark, mark_high)
+        else:
+            trigger_price = watermark * (1.0 + callback_rate)
+            gap_triggered = mark_open >= trigger_price
+            range_triggered = mark_high >= trigger_price
+            next_watermark = min(watermark, mark_low)
+
+        if gap_triggered or range_triggered:
+            return MatchDecision(
+                MatchOutcome.FILL,
+                fill_price=execution_open if gap_triggered else trigger_price,
+                is_maker=False,
+                triggered=True,
+                trailing_activated=True,
+                trailing_watermark=watermark,
+            )
+        return MatchDecision(
+            MatchOutcome.REST,
+            trailing_activated=True,
+            trailing_watermark=next_watermark,
+        )
 
     def _eval_limit(
         self,

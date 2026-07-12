@@ -140,6 +140,25 @@ class PositionRead(Protocol):
 
 
 @runtime_checkable
+class UniverseControl(Protocol):
+    """Static data candidates plus the subset currently allowed to open."""
+
+    @property
+    @abstractmethod
+    def candidates(self) -> tuple[str, ...]: ...
+
+    @property
+    @abstractmethod
+    def active_symbols(self) -> tuple[str, ...]: ...
+
+    @abstractmethod
+    def is_active(self, symbol: str) -> bool: ...
+
+    @abstractmethod
+    def set_active(self, symbols: str | Sequence[str]) -> tuple[str, ...]: ...
+
+
+@runtime_checkable
 class OrderGatewayLike(Protocol):
     """Backend boundary consumed by the shared ``OrdersFacade``."""
 
@@ -183,4 +202,10 @@ class OrderGatewayLike(Protocol):
     ) -> OrderEstimate: ...
 
 
-__all__ = ["AccountRead", "DataRead", "OrderGatewayLike", "PositionRead"]
+__all__ = [
+    "AccountRead",
+    "DataRead",
+    "OrderGatewayLike",
+    "PositionRead",
+    "UniverseControl",
+]

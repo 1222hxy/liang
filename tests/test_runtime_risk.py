@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import math
 
+import pytest
+
 from liang.backtest.engine.broker import Broker, CostModel, ExchangeRules
 from liang.backtest.engine.futures.position import FuturesAccount
 from liang.backtest.engine.runtime.orders import BacktestOrderGateway
@@ -345,3 +347,54 @@ def test_order_for_symbol_outside_runtime_universe_is_rejected():
     assert ticket.reject_reason == "symbol-not-in-universe"
     assert gateway.open_order_count() == 0
     assert gateway.reserved_margin() == 0.0
+
+
+def test_inactive_symbol_rejects_open_and_flip_but_allows_plain_close():
+    account, gateway = _multi_gateway(
+        risk=BacktestRiskEngine(),
+        max_total_exposure=2.0,
+        initial_capital=10_000.0,
+    )
+    _seed_long(
+        account,
+        symbol="ETHUSDT",
+        quantity=10.0,
+        entry_price=100.0,
+    )
+    gateway.set_mark_prices({"BTCUSDT": 100.0, "ETHUSDT": 100.0})
+    gateway.set_active_symbols(["BTCUSDT"])
+
+    inactive_add = gateway.place(
+        OrderIntent(symbol="ETHUSDT", side="BUY", quantity=1.0),
+        now=1,
+        reference_price=100.0,
+    )
+    exact_close = gateway.place(
+        OrderIntent(symbol="ETHUSDT", side="SELL", quantity=10.0),
+        now=2,
+        reference_price=100.0,
+    )
+    flip_excess = gateway.place(
+        OrderIntent(symbol="ETHUSDT", side="SELL", quantity=1.0),
+        now=3,
+        reference_price=100.0,
+    )
+    active_open = gateway.place(
+        OrderIntent(symbol="BTCUSDT", side="BUY", quantity=1.0),
+        now=4,
+        reference_price=100.0,
+    )
+
+    assert inactive_add.accepted is False
+    assert inactive_add.reject_reason == "symbol-not-active"
+    assert exact_close.accepted is True
+    assert flip_excess.accepted is False
+    assert flip_excess.reject_reason == "symbol-not-active"
+    assert active_open.accepted is True
+
+
+def test_active_symbols_must_stay_inside_preloaded_runtime_universe():
+    _, gateway = _multi_gateway(risk=BacktestRiskEngine())
+
+    with pytest.raises(ValueError, match="outside the runtime universe"):
+        gateway.set_active_symbols(["DOGEUSDT"])

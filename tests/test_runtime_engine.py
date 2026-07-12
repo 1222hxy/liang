@@ -306,6 +306,125 @@ def test_runtime_strategy_trades_through_ctx():
     assert res.exposure_series[-1]["value"] == 0.0
 
 
+def test_runtime_forwards_mark_bars_to_trailing_orders_end_to_end():
+    class PlaceTrailingOnce:
+        params = {}
+
+        def __init__(self):
+            self.ticket = None
+
+        def prepare(self, bars):
+            pass
+
+        def on_bar(self, ctx):
+            if self.ticket is None:
+                self.ticket = ctx.orders.place({
+                    "symbol": ctx.symbol,
+                    "side": "SELL",
+                    "type": "TRAILING_STOP_MARKET",
+                    "quantity": 1.0,
+                    "activationPrice": 105.0,
+                    "callbackRate": 10.0,
+                })
+
+    bars = _bars([100.0, 100.0, 100.0, 100.0], spread=0.0)
+    mark_bars = [
+        {**bars[0], "high": 100.0, "low": 100.0},
+        {**bars[1], "high": 110.0, "low": 95.0},
+        {**bars[2], "open": 105.0, "high": 109.0, "low": 98.0},
+        {**bars[3], "high": 100.0, "low": 100.0},
+    ]
+    strategy = PlaceTrailingOnce()
+    runtime = run_runtime_backtest(
+        bars,
+        strategy,
+        FuturesEngineConfig(
+            initial_capital=10_000.0,
+            rules=ExchangeRules(0.0001, 0.00001, 0.0),
+            cost=CostModel(0.0, 0.0, "percent", 0.0),
+            leverage=1.0,
+            max_position_fraction=1.0,
+            max_total_exposure=1.0,
+            mark_price_bars=mark_bars,
+        ),
+        symbol="BTCUSDT",
+    )
+
+    fills = [
+        fill
+        for fill in runtime.order_fills
+        if fill["engineOrderId"] == strategy.ticket.engine_order_id
+    ]
+    assert len(fills) == 1
+    assert fills[0]["price"] == 99.0
+    assert fills[0]["isMaker"] is False
+    assert any(
+        event["orderType"] == "TRAILING_STOP_MARKET"
+        and event["eventType"] == "FILLED"
+        for event in runtime.order_events
+    )
+
+
+def test_native_ctx_universe_controls_the_active_risk_subset():
+    class ActiveSubsetStrategy:
+        params = {}
+
+        def __init__(self):
+            self.placed = False
+            self.candidates = ()
+            self.active = ()
+            self.inactive_ticket = None
+            self.active_ticket = None
+            self.state = None
+
+        def prepare(self, bars):
+            pass
+
+        def on_bar(self, ctx):
+            if self.placed:
+                return
+            self.placed = True
+            self.candidates = ctx.universe.candidates
+            self.active = ctx.universe.set_active(["ETHUSDT"])
+            self.state = ctx.state
+            self.inactive_ticket = ctx.orders.place(OrderIntent(
+                symbol="BTCUSDT", side="BUY", quantity=1.0,
+            ))
+            self.active_ticket = ctx.orders.place(OrderIntent(
+                symbol="ETHUSDT", side="BUY", quantity=1.0,
+            ))
+
+    strategy = ActiveSubsetStrategy()
+    runtime = run_runtime_backtest(
+        {
+            "BTCUSDT": _bars([100.0, 100.0, 100.0, 100.0]),
+            "ETHUSDT": _bars([10.0, 10.0, 10.0, 10.0]),
+        },
+        strategy,
+        FuturesEngineConfig(
+            initial_capital=10_000.0,
+            rules=ExchangeRules(0.0001, 0.00001, 0.0),
+            cost=CostModel(0.0, 0.0, "percent", 0.0),
+            leverage=1.0,
+            max_position_fraction=1.0,
+            max_total_exposure=1.0,
+        ),
+        symbol="BTCUSDT",
+    )
+
+    assert strategy.candidates == ("BTCUSDT", "ETHUSDT")
+    assert strategy.active == ("ETHUSDT",)
+    assert strategy.inactive_ticket.accepted is False
+    assert strategy.inactive_ticket.reject_reason == "symbol-not-active"
+    assert strategy.active_ticket.accepted is True
+    assert strategy.state["active_universe"] == ["ETHUSDT"]
+    assert [
+        event["activeSymbols"]
+        for event in runtime.result.events
+        if event.get("eventType") == "UNIVERSE"
+    ] == [["ETHUSDT"]]
+
+
 def test_runtime_max_leverage_samples_every_mark_to_market_bar():
     class BuyAndHold:
         params = {}

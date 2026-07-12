@@ -15,7 +15,7 @@ order lifecycle transitions for the script-style ``order_target_*`` façade.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from typing import Any
 
 from ..broker import Broker, Side
@@ -47,6 +47,7 @@ from .types import (
 )
 from .validation import (
     BAR_ORDER_CAPABILITIES,
+    is_positive_finite,
     validate_order_intent,
 )
 
@@ -79,6 +80,7 @@ class BacktestOrderGateway(OrderGatewayLike):
         self._allowed_symbols = frozenset(
             str(item).upper() for item in broker
         ) if isinstance(broker, Mapping) else frozenset({self._symbol})
+        self._active_symbols: frozenset[str] | None = None
         self._matcher = matcher if matcher is not None else BarMatcher()
         self._latency = latency if latency is not None else BarLatencyEngine()
         self._risk = risk if risk is not None else BacktestRiskEngine()
@@ -143,6 +145,8 @@ class BacktestOrderGateway(OrderGatewayLike):
             status=OrderStatus.DRAFT,
             orig_qty=qty,
             price=intent.price,
+            activation_price=intent.activation_price,
+            callback_rate=intent.callback_rate,
             reduce_only=intent.reduce_only,
             close_position=intent.close_position,
             position_side=intent.position_side,
@@ -164,6 +168,7 @@ class BacktestOrderGateway(OrderGatewayLike):
         if not decision.accepted:
             self._reject(live, now, decision.reason)
             return self._ticket(live)
+        self._initialize_trailing(live, reference_price)
         live.earliest_match_index = causal_earliest_match_index(
             self._latency,
             submitted_bar_index=self._bar_index,
@@ -218,6 +223,7 @@ class BacktestOrderGateway(OrderGatewayLike):
                 reference_price=reference_price,
                 marks=current_marks or None,
                 pending_position_deltas=pending_deltas,
+                active_symbols=self._active_symbols,
             )
         except Exception as exc:
             return RiskDecision(False, f"risk-engine-error:{type(exc).__name__}")
@@ -256,6 +262,17 @@ class BacktestOrderGateway(OrderGatewayLike):
             for symbol, price in marks.items()
         }
 
+    def set_active_symbols(self, symbols: Collection[str]) -> None:
+        """Set the risk-approved subset without changing the data universe."""
+        active = frozenset(str(symbol).strip().upper() for symbol in symbols)
+        unknown = sorted(active - self._allowed_symbols)
+        if unknown:
+            raise ValueError(
+                "active symbol(s) are outside the runtime universe: "
+                + ", ".join(unknown)
+            )
+        self._active_symbols = active
+
     def _ticket(self, live: _LiveOrder) -> OrderTicket:
         v = live.view
         return OrderTicket(
@@ -265,6 +282,21 @@ class BacktestOrderGateway(OrderGatewayLike):
             created_at=v.created_at, venue_order_id=v.venue_order_id,
             reject_reason=v.reject_reason,
         )
+
+    @staticmethod
+    def _initialize_trailing(
+        live: _LiveOrder,
+        reference_price: float | None,
+    ) -> None:
+        """Start an activation-less trailing order from the submission mark."""
+        if live.view.type != "TRAILING_STOP_MARKET":
+            return
+        if live.intent.activation_price is not None:
+            return
+        if not is_positive_finite(reference_price):
+            return
+        live.view.trailing_activated = True
+        live.view.trailing_watermark = float(reference_price)
 
     def _live_by_cid(self, client_order_id: str) -> _LiveOrder | None:
         eid = self._cid_index.get(client_order_id)
@@ -362,12 +394,15 @@ class BacktestOrderGateway(OrderGatewayLike):
         index: int,
         *,
         position_index: int | None = None,
+        mark_bar: dict[str, Any] | None = None,
     ) -> None:
         """Evaluate active orders while keeping clock and ledger indices distinct.
 
         ``index`` is the merged runtime clock used by latency and matching.
         ``position_index`` is the symbol-local source-bar index written to the
         position/trade ledger.  They are identical in single-symbol runs.
+        ``mark_bar`` is an optional mark-price OHLC used only by order types
+        whose trigger contract explicitly requires it (currently trailing).
         """
         self._bar_index = index
         ledger_index = index if position_index is None else position_index
@@ -385,7 +420,12 @@ class BacktestOrderGateway(OrderGatewayLike):
                 intent=live.intent,
                 bar=bar,
                 bar_index=index,
+                mark_bar=mark_bar,
             )
+            if decision.trailing_activated is not None:
+                live.view.trailing_activated = bool(decision.trailing_activated)
+            if decision.trailing_watermark is not None:
+                live.view.trailing_watermark = float(decision.trailing_watermark)
             if decision.triggered:
                 live.view.triggered = True
             candidates.append((live, decision))
@@ -654,7 +694,12 @@ class BacktestOrderGateway(OrderGatewayLike):
 def _expires_without_capacity(live: _LiveOrder) -> bool:
     if (live.intent.time_in_force or "GTC").upper() in {"IOC", "FOK"}:
         return True
-    return (live.view.type or "MARKET") in {"MARKET", "STOP_MARKET", "TAKE_PROFIT_MARKET"}
+    return (live.view.type or "MARKET") in {
+        "MARKET",
+        "STOP_MARKET",
+        "TAKE_PROFIT_MARKET",
+        "TRAILING_STOP_MARKET",
+    }
 
 
 def _ordered_match_candidates(

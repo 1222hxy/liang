@@ -466,6 +466,32 @@ def test_cancel_effective_before_submit_prevents_late_activation():
     assert gateway.fills(ticket.client_order_id) == []
 
 
+def test_l1_gateway_does_not_claim_bar_only_trailing_stop_capability():
+    gateway = EventOrderGateway(
+        "BTCUSDT",
+        InstrumentPrecision.from_values(1.0, 1.0),
+        ObservedFuturesAccount(1_000.0),
+        L1EngineConfig(rules=ExchangeRules(1.0, 1.0, 0.0)),
+    )
+    gateway.advance_time(0)
+
+    ticket = gateway.place(
+        OrderIntent(
+            symbol="BTCUSDT",
+            side="SELL",
+            type="TRAILING_STOP_MARKET",
+            quantity=1.0,
+            callback_rate=1.0,
+        ),
+        now=0,
+        reference_price=100.0,
+    )
+
+    assert ticket.accepted is False
+    assert ticket.status is OrderStatus.REJECTED
+    assert ticket.reject_reason == "unsupported-type"
+
+
 def test_duplicate_client_order_id_does_not_replace_canonical_order():
     gateway = EventOrderGateway(
         "BTCUSDT",

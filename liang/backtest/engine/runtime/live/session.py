@@ -77,13 +77,18 @@ class LiveRuntimeSession:
             data=self._data, account=self._account, positions=self._positions,
             orders=self._orders_facade, symbol=self.symbol, instrument_type="usdm_futures",
             params=params or {},
+            candidate_symbols=(self.symbol,),
         )
-        self._dispatcher = RuntimeEventDispatcher(self._gateway, self._ctx)
+        self._dispatcher = RuntimeEventDispatcher(
+            self._gateway,
+            self._ctx,
+            report_events=self._ctx.runtime_events,
+        )
         self._last_bar_time: int | None = None
         self._last_time_regression: tuple[int, int] | None = None
         self._initialized_strategies: set[int] = set()
         self.safety_events: list[dict[str, Any]] = []
-        self.runtime_events = self._dispatcher.report_events
+        self.runtime_events = self._ctx.runtime_events
 
     # --- accessors -----------------------------------------------------------
     @property

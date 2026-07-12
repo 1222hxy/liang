@@ -779,8 +779,11 @@ def run_l1_backtest(
         data=data, account=account_provider, positions=position_provider,
         orders=orders, symbol=symbol, instrument_type="usdm_futures",
         params=getattr(strategy, "params", {}) or {},
+        candidate_symbols=(symbol,),
     )
-    dispatcher = RuntimeEventDispatcher(gateway, ctx)
+    dispatcher = RuntimeEventDispatcher(
+        gateway, ctx, report_events=ctx.runtime_events
+    )
     bar_rows = [event for event in rows if isinstance(event, BarClose)]
     prepare = getattr(strategy, "prepare", None)
     if callable(prepare):
@@ -858,7 +861,7 @@ def run_l1_backtest(
             }
             for position in account.positions.values()
         ],
-        events=list(dispatcher.report_events),
+        events=list(ctx.runtime_events),
     )
 
 

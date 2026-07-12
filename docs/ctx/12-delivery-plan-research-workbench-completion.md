@@ -1,6 +1,6 @@
 # 研究工作台补全实施计划（阶段 0 + A–F）与验证套件前端设计
 
-> 状态：**阶段 0、A、B、C 已完成；下一阶段 D（2026-07-12）**
+> 状态：**阶段 0、A、B、C、D、E 已完成；下一阶段 F（2026-07-12）**
 >
 > 目标：把"个人量化策略研究工作台"从 ~85% 的策略编写层补到研究闭环可日常使用。
 > 阶段字母为**本文档局部命名空间**（与 ctx/11 的 A–F、doc 11 的 G–L 无关）。
@@ -95,6 +95,10 @@ dict/list parity 与两标的 API/SSE 冒烟均已覆盖；阶段 C 验证链路
 
 ## 阶段 D：动态 universe（候选池模式）
 
+实施状态：**已完成**。静态候选池、native `ctx.universe.set_active`、脚本
+`set_active_universe`、inactive 开仓/flip 风控、平仓放行、JSON state 恢复与
+`UNIVERSE` 审计事件均已覆盖；runtime/live/L1/多标的相关定向回归 `260 passed`。
+
 目标：调仓期换池子的策略写得出来，同时不动数据预载边界。
 
 1. `set_universe` 语义扩展为**静态候选池**声明（数据仍按候选池全量预载，
@@ -111,19 +115,29 @@ dict/list parity 与两标的 API/SSE 冒烟均已覆盖；阶段 C 验证链路
 
 ## 阶段 E：订单类型面补全
 
+实施状态：**已完成**。核验并保留既有 GTC/IOC/FOK 状态机；新增 bar-only
+`TRAILING_STOP_MARKET`、mark OHLC 传递和保守 prior-watermark 规则；live/L1
+能力表未扩大。runtime/order/L1/live/risk/façade/scheduler 定向回归 `184 passed`，
+Ruff 通过。
+
 目标：回测撮合语义对齐币安常用面。
 
-1. TIF：`OrderIntent` 增 `time_in_force`（GTC 默认 / IOC / FOK）；
-   BarMatcher 撮合时 IOC 未成部分立即 CANCELED、FOK 不能全成则不成交。
-2. `TRAILING_STOP_MARKET`：对齐币安 `callbackRate` 语义，以 mark 高低水位回撤触发，
-   触发后按市价单撮合；与既有仓位 bracket `trail_pct` 并存不冲突。
-3. live 路径能力表**不变**（仍只 MARKET/LIMIT），差异继续由
+1. TIF：核验既有 `time_in_force`（GTC 默认 / IOC / FOK）；IOC 同 bar 可部分成交、
+   余量进入终态 `EXPIRED`，FOK 在共享流动性不足时零成交并原子过期。
+2. `TRAILING_STOP_MARKET`：新增 `callback_rate` / `activation_price`（dict façade 同时
+   接受 `callbackRate` / `activationPrice`），对齐 Binance 百分数语义和 0.1–10 范围；
+   以 mark 高低水位回撤触发，触发后按 taker 市价路径撮合，与既有仓位 bracket
+   `trail_pct` 并存不冲突。
+3. OHLC 内部路径不明时采用 prior-watermark 规则：本 bar 只按入 bar 前水位判断，
+   未触发后才更新下一 bar 水位；bar 内首次激活不能同 bar 反转触发。
+4. live 路径能力表**不变**（仍只 MARKET/LIMIT），差异继续由
    `OrderValidationCapabilities` 表达。
 
 本阶段不做：post-only、iceberg、GTX。
 
-验收：IOC 部分成交、FOK 拒绝、trailing 触发价的手算金标各一条；
-既有订单状态机测试零回归。
+验收：既有 IOC 部分成交与 FOK 零成交金标继续通过；新增 SELL/BUY trailing 手算
+触发价、activation、跨 bar 部分成交、runner mark 数据传递，以及 live/L1 拒绝能力
+扩张测试；既有订单状态机零回归。
 
 ## 阶段 F：`ctx.state` checkpoint + 调度 misfire（实盘前置）
 

@@ -11,7 +11,7 @@ import math
 from typing import Any
 
 from .latency import LatencyEngine
-from .matching import MatchDecision, MatchOutcome, MatchingStrategy
+from .matching import BarMatcher, MatchDecision, MatchOutcome, MatchingStrategy
 from .types import OrderIntent, OrderView
 
 
@@ -41,10 +41,20 @@ def safe_match_decision(
     intent: OrderIntent,
     bar: dict[str, Any],
     bar_index: int,
+    mark_bar: dict[str, Any] | None = None,
 ) -> MatchDecision:
     """Run a matcher and convert invalid plugin output into a reject decision."""
     try:
-        decision = matcher.evaluate(view, intent, bar, bar_index)
+        if isinstance(matcher, BarMatcher):
+            decision = matcher.evaluate(
+                view,
+                intent,
+                bar,
+                bar_index,
+                mark_bar=mark_bar,
+            )
+        else:
+            decision = matcher.evaluate(view, intent, bar, bar_index)
     except Exception as exc:  # defensive boundary for custom matchers
         return MatchDecision(MatchOutcome.REJECT, reject_reason=f"matcher-error:{type(exc).__name__}")
 
@@ -61,6 +71,14 @@ def safe_match_decision(
             return MatchDecision(MatchOutcome.REJECT, reject_reason="matcher-invalid-fill-price")
         if decision.fill_quantity is not None and not _is_positive_finite(decision.fill_quantity):
             return MatchDecision(MatchOutcome.REJECT, reject_reason="matcher-invalid-fill-quantity")
+    if (
+        decision.trailing_watermark is not None
+        and not _is_positive_finite(decision.trailing_watermark)
+    ):
+        return MatchDecision(
+            MatchOutcome.REJECT,
+            reject_reason="matcher-invalid-trailing-watermark",
+        )
 
     return MatchDecision(
         outcome=outcome,
@@ -68,6 +86,8 @@ def safe_match_decision(
         fill_quantity=decision.fill_quantity,
         is_maker=decision.is_maker,
         triggered=decision.triggered,
+        trailing_activated=decision.trailing_activated,
+        trailing_watermark=decision.trailing_watermark,
         reject_reason=decision.reject_reason,
     )
 

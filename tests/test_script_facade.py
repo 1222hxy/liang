@@ -244,8 +244,20 @@ def test_script_multi_symbol_universe_and_stock_apis_guarded():
     assert rt.universe_symbols == ["BTCUSDT", "ETHUSDT"]
     from liang.backtest.engine.runtime.facade.api import build_namespace
     ns = build_namespace(rt)
+    assert callable(ns["set_active_universe"])
     with pytest.raises(NotImplementedError):
         ns["get_fundamentals"]("q")
+
+
+def test_set_universe_is_a_static_candidate_declaration():
+    runtime = FacadeRuntime()
+    runtime.set_universe(["BTCUSDT", "ETHUSDT"])
+    runtime.set_universe(["BTCUSDT", "ETHUSDT"])
+
+    with pytest.raises(ValueError, match="static candidate pool"):
+        runtime.set_universe(["BTCUSDT", "SOLUSDT"])
+    with pytest.raises(ValueError, match="static candidate pool"):
+        runtime.set_active_universe(["DOGEUSDT"])
 
 
 def test_facade_callables_and_context_hide_runtime_references():
@@ -318,6 +330,98 @@ def handle_data(context, data):
         [100.0, 10.0, False],
         [110.0, 11.0, False],
     ]
+    assert "active_universe" not in strategy.runtime.ctx.state
+    assert not any(
+        event.get("eventType") == "UNIVERSE"
+        for event in runtime.result.events
+    )
+
+
+def test_monthly_active_universe_rotation_is_deterministic_and_audited():
+    source = """
+def rotate(context):
+    symbols = ["BTCUSDT", "ETHUSDT"]
+    scores = {}
+    for symbol in symbols:
+        closes = history(symbol, 2, "close")
+        scores[symbol] = closes[-1] / closes[-2] - 1 if len(closes) == 2 else 0.0
+    selected = max(symbols, key=lambda symbol: scores[symbol])
+    set_active_universe([selected])
+    for symbol in symbols:
+        order_target_percent(symbol, 0.2 if symbol == selected else 0.0)
+    g.selected.append(selected)
+
+def initialize(context):
+    set_universe(["BTCUSDT", "ETHUSDT"])
+    g.selected = []
+    g.visible = []
+    g.active = []
+    run_monthly(rotate, monthday=1, time="00:00")
+
+def handle_data(context, data):
+    g.visible.append(sorted(data))
+    g.active.append(context.active_universe)
+"""
+    timestamps = [
+        dt.datetime(2024, 1, 1, tzinfo=dt.timezone.utc),
+        dt.datetime(2024, 1, 2, tzinfo=dt.timezone.utc),
+        dt.datetime(2024, 2, 1, tzinfo=dt.timezone.utc),
+        dt.datetime(2024, 2, 2, tzinfo=dt.timezone.utc),
+        dt.datetime(2024, 2, 3, tzinfo=dt.timezone.utc),
+    ]
+
+    def run_once():
+        bars = {
+            "BTCUSDT": _bars([100.0] * len(timestamps)),
+            "ETHUSDT": _bars([10.0, 10.0, 20.0, 20.0, 20.0]),
+        }
+        for rows in bars.values():
+            for bar, timestamp in zip(rows, timestamps):
+                bar["time"] = int(timestamp.timestamp())
+        strategy = load_script_strategy(source=source, filename="monthly-rotation.py")
+        runtime = run_runtime_backtest(
+            bars,
+            strategy,
+            _cfg(),
+            symbol="BTCUSDT",
+        )
+        return strategy, runtime
+
+    first_strategy, first = run_once()
+    second_strategy, second = run_once()
+    universe_events = [
+        event
+        for event in first.result.events
+        if event.get("eventType") == "UNIVERSE"
+    ]
+
+    assert [event["activeSymbols"] for event in universe_events] == [
+        ["BTCUSDT"],
+        ["ETHUSDT"],
+    ]
+    assert all(
+        event["candidateSymbols"] == ["BTCUSDT", "ETHUSDT"]
+        for event in universe_events
+    )
+    assert first_strategy.runtime.ctx.state["active_universe"] == ["ETHUSDT"]
+    assert first_strategy.runtime.g.selected == ["BTCUSDT", "ETHUSDT"]
+    assert first_strategy.runtime.g.visible == [
+        ["BTCUSDT", "ETHUSDT"],
+    ] * 4
+    assert first_strategy.runtime.g.active == [
+        ["BTCUSDT"],
+        ["BTCUSDT"],
+        ["ETHUSDT"],
+        ["ETHUSDT"],
+    ]
+    assert {trade["symbol"] for trade in first.result.trades} == {
+        "BTCUSDT",
+        "ETHUSDT",
+    }
+    assert first.result.events == second.result.events
+    assert first.order_events == second.order_events
+    assert first.result.equity_series == second.result.equity_series
+    assert second_strategy.runtime.ctx.state["active_universe"] == ["ETHUSDT"]
 
 
 def test_prelisting_symbol_field_read_has_actionable_error():

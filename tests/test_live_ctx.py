@@ -196,6 +196,17 @@ def test_intent_to_payload_close_position_omits_quantity():
     assert "quantity" not in p
 
 
+def test_live_payload_capability_does_not_expand_to_trailing_stop():
+    with pytest.raises(ValueError, match="unsupported-type"):
+        intent_to_futures_payload(OrderIntent(
+            symbol="BTCUSDT",
+            side="SELL",
+            type="TRAILING_STOP_MARKET",
+            quantity=0.3,
+            callback_rate=1.0,
+        ))
+
+
 # ─── LiveOrderGateway dry-run / submit gate ──────────────────────────────────
 
 

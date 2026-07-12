@@ -12,13 +12,19 @@ from .types import FillView, OrderEvent, OrderView, snapshot_order_view
 class RuntimeEventDispatcher:
     """Consume each gateway event once and invoke registered callbacks once."""
 
-    def __init__(self, gateway: Any, ctx: Any) -> None:
+    def __init__(
+        self,
+        gateway: Any,
+        ctx: Any,
+        *,
+        report_events: list[dict[str, Any]] | None = None,
+    ) -> None:
         self._gateway = gateway
         self._ctx = ctx
         self._order_cursor = 0
         self._fill_cursor = 0
         self._sequence = 0
-        self.report_events: list[dict[str, Any]] = []
+        self.report_events = report_events if report_events is not None else []
 
     def dispatch_once(self) -> None:
         order_events = getattr(self._gateway, "events", ())

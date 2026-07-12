@@ -25,11 +25,16 @@ MARKET_EXECUTION_ORDER_TYPES = frozenset({
     "MARKET",
     "STOP_MARKET",
     "TAKE_PROFIT_MARKET",
+    "TRAILING_STOP_MARKET",
 })
 RUNTIME_ORDER_TYPES = frozenset({
     "MARKET",
     "LIMIT",
     *CONDITIONAL_ORDER_TYPES,
+})
+BAR_ORDER_TYPES = frozenset({
+    *RUNTIME_ORDER_TYPES,
+    "TRAILING_STOP_MARKET",
 })
 RUNTIME_TIME_IN_FORCE = frozenset({"GTC", "IOC", "FOK", "GTX"})
 RUNTIME_WORKING_TYPES = frozenset({"LAST_PRICE", "MARK_PRICE"})
@@ -50,7 +55,7 @@ class OrderValidationCapabilities:
     allow_close_position_without_quantity: bool = False
 
 
-BAR_ORDER_CAPABILITIES = OrderValidationCapabilities()
+BAR_ORDER_CAPABILITIES = OrderValidationCapabilities(order_types=BAR_ORDER_TYPES)
 L1_ORDER_CAPABILITIES = OrderValidationCapabilities()
 LIVE_ORDER_CAPABILITIES = OrderValidationCapabilities(
     order_types=frozenset({"MARKET", "LIMIT"}),
@@ -111,6 +116,23 @@ def validate_order_intent(
     if intent.trigger_price is not None and not is_positive_finite(intent.trigger_price):
         return "invalid-trigger-price"
 
+    if order_type == "TRAILING_STOP_MARKET":
+        if not is_positive_finite(intent.callback_rate):
+            return "invalid-callback-rate"
+        callback_rate = float(intent.callback_rate)
+        if callback_rate < 0.1 or callback_rate > 10.0:
+            return "invalid-callback-rate"
+        if (
+            intent.activation_price is not None
+            and not is_positive_finite(intent.activation_price)
+        ):
+            return "invalid-activation-price"
+    else:
+        if intent.callback_rate is not None:
+            return "callback-rate-requires-trailing-stop"
+        if intent.activation_price is not None:
+            return "activation-price-requires-trailing-stop"
+
     if tif is not None:
         if tif not in capabilities.time_in_force:
             return "unsupported-time-in-force"
@@ -152,7 +174,12 @@ def notional_reference_price(
     intent: OrderIntent,
     reference_price: float | None,
 ) -> float | None:
-    for candidate in (intent.price, reference_price, intent.trigger_price):
+    for candidate in (
+        intent.price,
+        reference_price,
+        intent.trigger_price,
+        intent.activation_price,
+    ):
         if is_positive_finite(candidate):
             return float(candidate)
     return None
@@ -160,6 +187,7 @@ def notional_reference_price(
 
 __all__ = [
     "BAR_ORDER_CAPABILITIES",
+    "BAR_ORDER_TYPES",
     "CONDITIONAL_ORDER_TYPES",
     "L1_ORDER_CAPABILITIES",
     "LIMIT_PRICE_ORDER_TYPES",

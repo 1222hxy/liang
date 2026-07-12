@@ -1,10 +1,10 @@
 """``RuntimeContext`` — the single object an imperative strategy is handed.
 
 The strategy only ever touches ``ctx.data`` / ``ctx.account`` / ``ctx.positions``
-/ ``ctx.orders``. It never imports the broker, the account, or any Binance SDK —
-that is the whole point of the controlled-runtime design (deep-research report
-§"总体架构"). ``ctx.orders`` is a thin facade that stamps the current bar time
-onto every gateway call so a strategy never has to pass ``now`` itself.
+/ ``ctx.orders`` / ``ctx.universe``. It never imports the broker, account, or an
+exchange SDK — that is the controlled-runtime boundary. ``ctx.orders`` stamps
+the current bar time onto gateway calls; ``ctx.universe`` can narrow the static
+preloaded candidate pool without changing which market data remains readable.
 """
 
 from __future__ import annotations
@@ -12,11 +12,12 @@ from __future__ import annotations
 import json
 from collections.abc import Iterator, MutableMapping
 from dataclasses import dataclass, field, fields
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 from .contracts import AccountRead, DataRead, OrderGatewayLike, PositionRead
 from .scheduler import RuntimeScheduler
 from .types import FillView, OrderEstimate, OrderIntent, OrderTicket, OrderView
+from .universe import RuntimeUniverse
 
 
 class StrategyState(MutableMapping[str, Any]):
@@ -118,6 +119,13 @@ class OrdersFacade:
     def next_client_order_id(self) -> str:
         return self._gateway.next_client_order_id()
 
+    def _set_active_symbols(self, symbols: tuple[str, ...]) -> bool:
+        setter = getattr(self._gateway, "set_active_symbols", None)
+        if not callable(setter):
+            return False
+        setter(symbols)
+        return True
+
 
 @dataclass
 class RuntimeContext:
@@ -132,11 +140,32 @@ class RuntimeContext:
     params: dict[str, Any]
     state: StrategyState = field(default_factory=StrategyState)
     scheduler: RuntimeScheduler = field(default_factory=RuntimeScheduler)
+    candidate_symbols: Sequence[str] = field(default_factory=tuple, repr=False)
+    runtime_events: list[dict[str, Any]] = field(
+        default_factory=list,
+        init=False,
+        repr=False,
+    )
+    universe: RuntimeUniverse = field(init=False)
     _callbacks: dict[str, list[Callable[[Any, Any], None]]] = field(
         default_factory=lambda: {"fill": [], "order_update": []},
         init=False,
         repr=False,
     )
+
+    def __post_init__(self) -> None:
+        candidates = (
+            (self.candidate_symbols,)
+            if isinstance(self.candidate_symbols, str)
+            else tuple(self.candidate_symbols)
+        ) or (self.symbol,)
+        self.universe = RuntimeUniverse(
+            candidates,
+            state=self.state,
+            events=self.runtime_events,
+            now=lambda: self.now,
+            apply_active=self.orders._set_active_symbols,
+        )
 
     @property
     def now(self) -> int:
@@ -167,6 +196,8 @@ class RuntimeContext:
 _INTENT_ALIASES = {
     "quoteOrderQty": "quote_order_qty",
     "triggerPrice": "trigger_price",
+    "activationPrice": "activation_price",
+    "callbackRate": "callback_rate",
     "workingType": "working_type",
     "timeInForce": "time_in_force",
     "postOnly": "post_only",

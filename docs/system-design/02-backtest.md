@@ -25,6 +25,21 @@
 > - `engine/runner.py` 与 `engine/futures/runner.py` 仅为尚未迁移预设保留，已经冻结。
 > - `microstructure/hftbacktest/` 已归档冻结，不实现标准 `ctx.*`，也没有活动运行入口。见 §6.3。
 
+### 1.1 标准 runtime 的订单能力
+
+bar runtime 支持 `MARKET`、`LIMIT`、STOP/TAKE_PROFIT 两组 market/limit
+变体，以及仅回测可用的 `TRAILING_STOP_MARKET`。限价单 TIF 默认 GTC；IOC
+同 bar 部分成交后余量进入 `EXPIRED`，FOK 只有在共享 bar 流动性足够覆盖全部
+余量时才原子成交。observed-liquidity L1 暂不声明 trailing 能力，demo/live
+能力表仍仅允许 MARKET/LIMIT。
+
+Trailing 参数沿用 Binance 百分数口径：`callbackRate=1` 表示 1%，可选
+`activationPrice`。水位和触发均使用 mark OHLC；触发后作为 taker 走既有 broker、
+费用、精度、共享流动性、risk 和 account 链。为避免 OHLC 内部先后顺序的未来函数，
+当前 bar 只按入 bar 前水位判断触发，未触发后才用该 bar high/low 更新下一 bar
+水位；bar 内首次激活也不能在同一 bar 反转触发。详细边界见
+[`../runtime-boundaries.md`](../runtime-boundaries.md)。
+
 ---
 
 ## 2. `BacktestAnalysisReport` Schema【现状 · 权威】
@@ -222,6 +237,7 @@ reports/
 | `engine/strategy.py` | `Strategy` 基类 + `Decision` + 注册表（`register_strategy`/`create_strategy`） |
 | `engine/strategies_builtin.py` | 四个内置策略（见 §5），import 即自注册 |
 | `engine/metrics.py` | Sharpe/Sortino/Calmar、最大回撤及持续期、暴露度、换手率、期望值、盈亏金额比、连胜连亏 |
+| `engine/runtime/universe.py` | 静态候选池 + 动态 active 子集；状态写入 `ctx.state`，变更产生 `UNIVERSE` 审计事件，开仓权限由 runtime risk 执行 |
 | `engine/runner.py` | 已冻结的 Spot 兼容循环，仅供现有预设和回归基线使用 |
 
 ### 10.2 因果契约（消除未来函数）【约束】
@@ -274,3 +290,16 @@ markers/trades` 等旧键，**并新增**：`exposureSeries`、`indicatorSeries`
   零成交量窗口输出 `None`，常数序列的震荡类指标与截面 z-score 有稳定退化值。
 - `rank` 并列值取平均 percentile，单个可用标的为 `0.5`；`rolling_corr` 返回对称矩阵，
   窗口内任一缺失点输出 `None`，零方差的跨标的相关系数退化为 `0.0`。
+
+### 10.7 动态 Universe【现状 · 约束】
+
+- `set_universe(...)` 只声明静态候选池，首次声明后不能在运行中改成另一组；数据装载仍由
+  `declared_script_universe` 在执行前完成，不允许运行时拉取新标的。
+- native runtime 调用 `ctx.universe.set_active(symbols)`；脚本 façade 调用
+  `set_active_universe(...)`。active 必须是候选池子集，可以为空；`context.universe` 仍返回
+  静态候选池，`context.active_universe` 返回当前 active 子集。
+- inactive 只限制风险增加：开仓、加仓、反手穿零后的新仓以 `symbol-not-active` 拒绝；
+  不穿零的减仓和全平继续放行。行情、history 与截面计算仍覆盖所有候选标的。
+- 显式 active 集合存为 `ctx.state["active_universe"]`，可从 JSON state 恢复；每次实际变化
+  向报告 `events[]` 追加 `{eventType:"UNIVERSE", candidateSymbols,
+  previousActiveSymbols, activeSymbols}`。从不调用时不新增 state 字段或事件，守住旧路径 parity。

@@ -1,7 +1,8 @@
 """Script-style strategy façade over the runtime.
 
 Free functions a strategy author calls — ``order_target_value``, ``history``,
-``set_universe``, ``run_daily`` — bound to one live ``RuntimeContext`` per run.
+``set_universe``, ``set_active_universe``, ``run_daily`` — bound to one live
+``RuntimeContext`` per run.
 Every order function normalizes to a signed *delta* and calls the existing
 ``ctx.orders.place(OrderIntent)``; the gateway infers open / add / reduce / close
 / flip from the delta's side and size (see ``orders.py``). Nothing here touches
@@ -318,6 +319,14 @@ class _Context(_OpaqueFacadeObject):
         return list(runtime.universe_symbols)
 
     @property
+    def active_universe(self) -> list[str]:
+        runtime = _raw_get(self, "_runtime")
+        controller = getattr(runtime.ctx, "universe", None)
+        if controller is None:
+            return list(runtime.universe_symbols)
+        return list(controller.active_symbols)
+
+    @property
     def symbol(self) -> str:
         runtime = _raw_get(self, "_runtime")
         return str(runtime.ctx.symbol)
@@ -331,6 +340,8 @@ class FacadeRuntime:
         self.params = params or {}
         self.universe: str = ""
         self._universe_symbols: list[str] = []
+        self._universe_declared = False
+        self._pending_active_universe: list[str] | None = None
         self.log = _Log()
         self._ctx: Any = None
         self._context = _Context(self)
@@ -354,6 +365,8 @@ class FacadeRuntime:
             self.universe = configured[0]
             self._universe_symbols = configured
             self._validate_data_universe(configured)
+        if self._universe_declared:
+            self._configure_context_universe(self._universe_symbols)
         state = getattr(ctx, "state", None)
         if state is not None:
             _G.bind(self.g, state)
@@ -362,6 +375,10 @@ class FacadeRuntime:
             self._pending_schedules = []
             for kind, func, day, when in pending:
                 self._register_schedule(kind, func, day, when)
+        if self._pending_active_universe is not None:
+            pending_active = self._pending_active_universe
+            self._pending_active_universe = None
+            self.set_active_universe(pending_active)
 
     @property
     def ctx(self) -> Any:
@@ -437,6 +454,12 @@ class FacadeRuntime:
                 raise ValueError(
                     f"strategy symbol {symbol!r} has no runtime data"
                 ) from exc
+
+    def _configure_context_universe(self, symbols: Sequence[str]) -> None:
+        controller = getattr(self.ctx, "universe", None)
+        configure = getattr(controller, "_configure_candidates", None)
+        if callable(configure):
+            configure(symbols)
 
     def _place_delta(self, security: str, delta: float) -> Any:
         symbol = self._check_symbol(security)
@@ -556,6 +579,11 @@ class FacadeRuntime:
             _normalize_symbol(symbol) for symbol in _as_symbol_list(security)
         ))
         if syms:
+            if self._universe_declared and syms != self.universe_symbols:
+                raise ValueError(
+                    "set_universe declares a static candidate pool and cannot "
+                    "change during a run"
+                )
             if self._ctx is not None:
                 ctx_symbol = _normalize_symbol(self._ctx.symbol)
                 if syms[0] != ctx_symbol:
@@ -566,6 +594,28 @@ class FacadeRuntime:
                 self._validate_data_universe(syms)
             self.universe = syms[0]
             self._universe_symbols = syms
+            self._universe_declared = True
+            if self._ctx is not None:
+                self._configure_context_universe(syms)
+
+    def set_active_universe(self, security: str | Sequence[str]) -> None:
+        syms = list(dict.fromkeys(
+            _normalize_symbol(symbol) for symbol in _as_symbol_list(security)
+        ))
+        unknown = [symbol for symbol in syms if symbol not in self.universe_symbols]
+        if unknown:
+            raise ValueError(
+                "active universe must stay inside the static candidate pool; unknown: "
+                + ", ".join(unknown)
+            )
+        if self._ctx is None:
+            self._pending_active_universe = syms
+            return
+        controller = getattr(self.ctx, "universe", None)
+        setter = getattr(controller, "set_active", None)
+        if not callable(setter):
+            raise RuntimeError("runtime context has no active-universe controller")
+        setter(syms)
 
     def set_benchmark(self, security: str) -> None:
         # Accepted for source compatibility; a single-symbol runtime has no
@@ -685,6 +735,7 @@ def build_namespace(runtime: FacadeRuntime) -> dict[str, Any]:
         "record": _FacadeCallable(runtime.record),
         # universe / scheduling
         "set_universe": _FacadeCallable(runtime.set_universe),
+        "set_active_universe": _FacadeCallable(runtime.set_active_universe),
         "set_benchmark": _FacadeCallable(runtime.set_benchmark),
         "run_daily": _FacadeCallable(runtime.run_daily),
         "run_weekly": _FacadeCallable(runtime.run_weekly),

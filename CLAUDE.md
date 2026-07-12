@@ -42,7 +42,7 @@ Orchestration (Go)  ──启动/停止──▶  Backend (Python/FastAPI :8000)
 | `internal/manager/` | Go 编排共享包（`manager` `config` `port` `service` `proc_*`） |
 | `tests/` | pytest：`test_api` `test_engine` `test_backtest_helpers` `test_binance_data` |
 | `docs/system-design/` | **权威系统设计文档，深入前先读这里** |
-| `docs/ctx/12-delivery-plan-research-workbench-completion.md` | **当前实施计划**（阶段 0+A+B+C 已完成，下一阶段 D）：动态 universe → 订单类型 → checkpoint/misfire → 验证前端；ctx/11（funding→合约闭环）已完成关闭 |
+| `docs/ctx/12-delivery-plan-research-workbench-completion.md` | **当前实施计划**（阶段 0+A+B+C+D+E 已完成，下一阶段 F）：checkpoint/misfire → 验证前端；ctx/11（funding→合约闭环）已完成关闭 |
 | `config.toml` | 管理器配置（端口、启动命令） |
 
 ## 常用命令（Windows / bash shell）

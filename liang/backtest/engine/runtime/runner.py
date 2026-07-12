@@ -92,8 +92,11 @@ def run_runtime_backtest(bars: list[dict[str, Any]] | dict[str, list[dict[str, A
     ctx = RuntimeContext(
         data=data, account=account_prov, positions=pos_prov, orders=orders_facade,
         symbol=symbol, instrument_type="usdm_futures", params=getattr(strategy, "params", {}) or {},
+        candidate_symbols=(symbol,),
     )
-    dispatcher = RuntimeEventDispatcher(gateway, ctx)
+    dispatcher = RuntimeEventDispatcher(
+        gateway, ctx, report_events=ctx.runtime_events
+    )
 
     equity_series: list[dict[str, Any]] = []
     drawdown_series: list[dict[str, Any]] = []
@@ -129,7 +132,7 @@ def run_runtime_backtest(bars: list[dict[str, Any]] | dict[str, list[dict[str, A
 
         # 1) Match orders queued on the PREVIOUS close, at THIS bar's open/range.
         if liquidation is None:
-            gateway.match(bar, broker, index)
+            gateway.match(bar, broker, index, mark_bar=mark_bar)
         settle_funding_points(account, at_open, mark_price=mark_bar["open"])
         liquidation = liquidate_if_needed(
             account, mark_bar, time=time, index=index, cost=config.cost,
@@ -194,7 +197,7 @@ def run_runtime_backtest(bars: list[dict[str, Any]] | dict[str, list[dict[str, A
         leverage_series, gateway.markers, gateway.order_records, indicator_accum,
         mark_price_audit=marks.audit(),
     )
-    result.events.extend(dispatcher.report_events)
+    result.events.extend(ctx.runtime_events)
     result.events.sort(key=lambda event: int(event.get("time", 0)))
     return RuntimeEngineResult(
         result=result,
@@ -279,8 +282,11 @@ def _run_multi_runtime_backtest(
         data=data, account=account_prov, positions=pos_prov, orders=orders_facade,
         symbol=primary, instrument_type="usdm_futures",
         params=getattr(strategy, "params", {}) or {},
+        candidate_symbols=tuple(dict.fromkeys((primary, *symbols))),
     )
-    dispatcher = RuntimeEventDispatcher(gateway, ctx)
+    dispatcher = RuntimeEventDispatcher(
+        gateway, ctx, report_events=ctx.runtime_events
+    )
     funding = {
         item: FundingSchedule(
             config.funding_rates_by_symbol.get(
@@ -346,6 +352,7 @@ def _run_multi_runtime_backtest(
                 gateway.match(
                     fresh[item][0], brokers[item], clock_index,
                     position_index=alignment.visible_indices[item][clock_index],
+                    mark_bar=fresh[item][1],
                 )
 
         for item in symbols:
@@ -451,7 +458,7 @@ def _run_multi_runtime_backtest(
             "fallbackRatio": fallback_count / mark_count if mark_count else 0.0,
         },
     )
-    result.events.extend(dispatcher.report_events)
+    result.events.extend(ctx.runtime_events)
     result.events.sort(
         key=lambda event: (int(event.get("time", 0)), str(event.get("symbol", "")))
     )

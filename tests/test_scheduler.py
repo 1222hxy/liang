@@ -8,6 +8,7 @@ import pytest
 from liang.backtest.engine.runtime.context import StrategyState
 from liang.backtest.engine.runtime.facade import FacadeRuntime
 from liang.backtest.engine.runtime.scheduler import RuntimeScheduler
+from liang.backtest.engine.runtime.universe import RuntimeUniverse
 
 
 def _ts(year: int, month: int, day: int, hour: int = 0, minute: int = 0) -> int:
@@ -40,6 +41,30 @@ def test_facade_g_and_ctx_state_are_bidirectionally_visible():
 
     with pytest.raises(TypeError, match="JSON serializable"):
         runtime.g.invalid = lambda: None
+
+
+def test_active_universe_restores_from_json_state_without_emitting_change():
+    state = StrategyState({"active_universe": ["ethusdt"]})
+    applied: list[tuple[str, ...]] = []
+    events: list[dict] = []
+
+    def apply(symbols: tuple[str, ...]) -> bool:
+        applied.append(symbols)
+        return True
+
+    universe = RuntimeUniverse(
+        ["BTCUSDT", "ETHUSDT"],
+        state=state,
+        events=events,
+        now=lambda: 123,
+        apply_active=apply,
+    )
+
+    assert universe.candidates == ("BTCUSDT", "ETHUSDT")
+    assert universe.active_symbols == ("ETHUSDT",)
+    assert state["active_universe"] == ["ETHUSDT"]
+    assert applied == [("ETHUSDT",)]
+    assert events == []
 
 
 def test_daily_scheduler_crosses_once_and_long_bars_do_not_miss_days():

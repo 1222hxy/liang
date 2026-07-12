@@ -414,6 +414,8 @@ class LiveOrderGateway(OrderGatewayLike):
             status=status,
             orig_qty=float(intent.quantity or 0.0),
             price=intent.price,
+            activation_price=intent.activation_price,
+            callback_rate=intent.callback_rate,
             reduce_only=intent.reduce_only,
             close_position=intent.close_position,
             position_side=intent.position_side or "BOTH",

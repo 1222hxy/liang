@@ -18,7 +18,6 @@ from liang.backtest.engine.runtime.matching import (
     BarMatcher,
     MatchDecision,
     MatchOutcome,
-    MatchingStrategy,
 )
 from liang.backtest.engine.runtime.orders import BacktestOrderGateway
 from liang.backtest.engine.runtime.types import OrderIntent, OrderStatus
@@ -43,9 +42,13 @@ def _bars(closes, *, start=1_700_000_000, step=3600, spread=0.5, volume=1000.0):
 def _raw_bars(ohlc, *, start=1_700_000_000, step=3600, volume=1000.0):
     """Build bars from explicit [open, high, low, close] tuples."""
     bars = []
-    for i, (o, h, l, c) in enumerate(ohlc):
+    for i, (o, h, low, c) in enumerate(ohlc):
         bars.append({
-            "time": start + i * step, "open": o, "high": h, "low": l, "close": c,
+            "time": start + i * step,
+            "open": o,
+            "high": h,
+            "low": low,
+            "close": c,
             "volume": volume, "interval": "1h",
         })
     return bars
@@ -193,6 +196,214 @@ def test_reduce_only_close_bypasses_min_notional_but_open_does_not():
     assert gateway.get(closed.client_order_id).status == OrderStatus.FILLED
     assert account.position is None
     assert account.trades[0]["exitPrice"] == 90.0
+
+
+# --- TRAILING_STOP_MARKET ------------------------------------------------
+
+def test_trailing_sell_uses_prior_mark_high_watermark_and_hand_calculated_trigger():
+    """callbackRate=10 means a 10% retreat from the prior 110 mark high -> 99."""
+    acc, gw, broker = _gw()
+    bars = _raw_bars([
+        (100.0, 100.0, 100.0, 100.0),
+        (100.0, 100.0, 100.0, 100.0),
+        (100.0, 100.0, 100.0, 100.0),
+    ])
+    order = gw.place(
+        OrderIntent(
+            symbol="BTCUSDT",
+            side="SELL",
+            type="TRAILING_STOP_MARKET",
+            quantity=1.0,
+            callback_rate=10.0,
+        ),
+        now=bars[0]["time"],
+        reference_price=100.0,
+    )
+
+    # The old watermark's threshold is 90, so this bar cannot trigger.  Its
+    # low (95) is below the *new* 99 threshold, proving the matcher does not
+    # assume that the high happened before the low inside an OHLC bar.
+    gw.match(
+        bars[1],
+        broker,
+        1,
+        mark_bar={"open": 100.0, "high": 110.0, "low": 95.0, "close": 100.0},
+    )
+    view = gw.get(order.client_order_id)
+    assert view.status == OrderStatus.WORKING
+    assert view.trailing_activated is True
+    assert view.trailing_watermark == 110.0
+    assert acc.position is None
+
+    gw.match(
+        bars[2],
+        broker,
+        2,
+        mark_bar={"open": 105.0, "high": 109.0, "low": 98.0, "close": 100.0},
+    )
+    fill = gw.fills(order.client_order_id)[0]
+    assert fill.price == 99.0
+    assert fill.is_maker is False
+    assert view.triggered is True
+    assert view.status == OrderStatus.FILLED
+    assert acc.position is not None and acc.position.quantity == -1.0
+
+
+def test_trailing_buy_uses_prior_mark_low_watermark():
+    """A 5% rebound from the prior 90 mark low triggers a BUY at 94.5."""
+    acc, gw, broker = _gw()
+    bars = _raw_bars([
+        (100.0, 100.0, 100.0, 100.0),
+        (100.0, 100.0, 100.0, 100.0),
+        (100.0, 100.0, 100.0, 100.0),
+    ])
+    order = gw.place(
+        OrderIntent(
+            symbol="BTCUSDT",
+            side="BUY",
+            type="TRAILING_STOP_MARKET",
+            quantity=1.0,
+            callback_rate=5.0,
+        ),
+        now=bars[0]["time"],
+        reference_price=100.0,
+    )
+
+    gw.match(
+        bars[1],
+        broker,
+        1,
+        mark_bar={"open": 100.0, "high": 96.0, "low": 90.0, "close": 94.0},
+    )
+    view = gw.get(order.client_order_id)
+    assert view.status == OrderStatus.WORKING
+    assert view.trailing_watermark == 90.0
+    assert acc.position is None
+
+    gw.match(
+        bars[2],
+        broker,
+        2,
+        mark_bar={"open": 92.0, "high": 95.0, "low": 91.0, "close": 94.0},
+    )
+    fill = gw.fills(order.client_order_id)[0]
+    assert fill.price == 94.5
+    assert fill.is_maker is False
+    assert view.status == OrderStatus.FILLED
+    assert acc.position is not None and acc.position.quantity == 1.0
+
+
+def test_trailing_activation_bar_cannot_also_reverse_and_trigger():
+    acc, gw, broker = _gw()
+    bars = _raw_bars([
+        (100.0, 100.0, 100.0, 100.0),
+        (100.0, 100.0, 100.0, 100.0),
+        (100.0, 100.0, 100.0, 100.0),
+        (100.0, 100.0, 100.0, 100.0),
+    ])
+    order = gw.place(
+        OrderIntent(
+            symbol="BTCUSDT",
+            side="SELL",
+            type="TRAILING_STOP_MARKET",
+            quantity=1.0,
+            activation_price=105.0,
+            callback_rate=1.0,
+        ),
+        now=bars[0]["time"],
+        reference_price=100.0,
+    )
+
+    gw.match(
+        bars[1],
+        broker,
+        1,
+        mark_bar={"open": 100.0, "high": 104.0, "low": 99.0, "close": 103.0},
+    )
+    view = gw.get(order.client_order_id)
+    assert view.status == OrderStatus.ACCEPTED
+    assert view.trailing_activated is False
+
+    # Activation at 105 and a deep same-bar low have an unknown ordering.  The
+    # conservative contract activates only; it cannot trigger until a later bar.
+    gw.match(
+        bars[2],
+        broker,
+        2,
+        mark_bar={"open": 100.0, "high": 106.0, "low": 95.0, "close": 104.0},
+    )
+    assert view.status == OrderStatus.WORKING
+    assert view.trailing_activated is True
+    assert view.trailing_watermark == 106.0
+    assert acc.position is None
+
+    gw.match(
+        bars[3],
+        broker,
+        3,
+        mark_bar={"open": 105.0, "high": 105.0, "low": 103.0, "close": 104.0},
+    )
+    assert gw.fills(order.client_order_id)[0].price == 104.94
+    assert view.status == OrderStatus.FILLED
+
+
+def test_triggered_trailing_remainder_stays_marketable_across_bars():
+    acc, gw, broker = _gw(
+        capital=1_000_000,
+        matcher=BarMatcher(max_participation=0.1),
+    )
+    bars = _raw_bars([
+        (100.0, 100.0, 100.0, 100.0),
+        (100.0, 100.0, 100.0, 100.0),
+        (100.0, 100.0, 100.0, 100.0),
+    ], volume=10.0)
+    order = gw.place(
+        OrderIntent(
+            symbol="BTCUSDT",
+            side="SELL",
+            type="TRAILING_STOP_MARKET",
+            quantity=2.0,
+            callback_rate=1.0,
+        ),
+        now=bars[0]["time"],
+        reference_price=100.0,
+    )
+
+    trigger = {"open": 100.0, "high": 100.0, "low": 99.0, "close": 99.0}
+    gw.match(bars[1], broker, 1, mark_bar=trigger)
+    view = gw.get(order.client_order_id)
+    assert view.status == OrderStatus.PARTIALLY_FILLED
+    assert view.executed_qty == 1.0
+
+    no_longer_crossed = {
+        "open": 100.0,
+        "high": 100.0,
+        "low": 100.0,
+        "close": 100.0,
+    }
+    gw.match(bars[2], broker, 2, mark_bar=no_longer_crossed)
+    assert view.status == OrderStatus.FILLED
+    assert view.executed_qty == 2.0
+    assert len(gw.fills(order.client_order_id)) == 2
+    assert acc.position is not None and acc.position.quantity == -2.0
+
+
+def test_trailing_callback_rate_validation_is_binance_percent_semantics():
+    for callback_rate in (None, 0.09, 10.01, float("nan")):
+        _, gw, _ = _gw()
+        ticket = gw.place(
+            OrderIntent(
+                symbol="BTCUSDT",
+                side="SELL",
+                type="TRAILING_STOP_MARKET",
+                quantity=1.0,
+                callback_rate=callback_rate,
+            ),
+            now=1,
+            reference_price=100.0,
+        )
+        assert ticket.status == OrderStatus.REJECTED
+        assert ticket.reject_reason == "invalid-callback-rate"
 
 
 # --- STOP (limit) --------------------------------------------------------

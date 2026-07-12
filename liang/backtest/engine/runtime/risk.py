@@ -8,7 +8,7 @@ while demo/live adapters can provide stricter venue-aware policies later.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 import math
 from typing import Protocol
@@ -40,6 +40,7 @@ class RiskEngine(Protocol):
         reference_price: float | None,
         marks: Mapping[str, float] | None,
         pending_position_deltas: Mapping[str, float],
+        active_symbols: Collection[str] | None = None,
     ) -> RiskDecision: ...
 
 
@@ -63,6 +64,7 @@ class BacktestRiskEngine:
         reference_price: float | None,
         marks: Mapping[str, float] | None = None,
         pending_position_deltas: Mapping[str, float] | None = None,
+        active_symbols: Collection[str] | None = None,
     ) -> RiskDecision:
         reason = validate_order_intent(
             intent,
@@ -71,6 +73,24 @@ class BacktestRiskEngine:
         )
         if reason:
             return RiskDecision(False, reason)
+
+        normalized_symbol = str(symbol).upper()
+        normalized_active = (
+            None
+            if active_symbols is None
+            else {str(item).upper() for item in active_symbols}
+        )
+        if (
+            normalized_active is not None
+            and normalized_symbol not in normalized_active
+            and not _only_reduces_existing_exposure(
+                intent,
+                account=account,
+                symbol=normalized_symbol,
+                pending_position_deltas=pending_position_deltas or {},
+            )
+        ):
+            return RiskDecision(False, "symbol-not-active")
 
         leverage = account.leverage if intent.leverage is None else intent.leverage
         if not is_positive_finite(leverage):
@@ -99,7 +119,6 @@ class BacktestRiskEngine:
         if intent.reduce_only or intent.close_position:
             return RiskDecision(True)
 
-        normalized_symbol = str(symbol).upper()
         current_marks = {
             str(item).upper(): float(mark)
             for item, mark in (marks or {}).items()
@@ -201,6 +220,33 @@ def _gross_notional(
         abs(float(quantity)) * float(marks[symbol])
         for symbol, quantity in quantities.items()
         if abs(float(quantity)) > 1e-12
+    )
+
+
+def _only_reduces_existing_exposure(
+    intent: OrderIntent,
+    *,
+    account: FuturesAccount,
+    symbol: str,
+    pending_position_deltas: Mapping[str, float],
+) -> bool:
+    """True when the order moves toward zero without crossing through it."""
+    if intent.reduce_only or intent.close_position:
+        return True
+    quantities = _position_quantities(account, symbol)
+    baseline = quantities.get(symbol, 0.0)
+    baseline += sum(
+        float(delta)
+        for item, delta in pending_position_deltas.items()
+        if str(item).upper() == symbol
+    )
+    quantity = float(intent.quantity or 0.0)
+    delta = quantity if intent.side == "BUY" else -quantity
+    tolerance = 1e-12
+    return (
+        abs(baseline) > tolerance
+        and baseline * delta < 0
+        and abs(delta) <= abs(baseline) + tolerance
     )
 
 

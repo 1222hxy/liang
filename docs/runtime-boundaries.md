@@ -38,3 +38,47 @@ route only after all callers have moved.
 
 The shared futures config/result finalizer lives in
 `engine/futures/common.py`. This is infrastructure, not a third runner.
+
+## Universe contract
+
+- `set_universe(...)` in a script is a static candidate-pool declaration. The
+  analysis layer resolves it before execution and preloads that complete data
+  pool; runtime code cannot add a symbol that was not preloaded.
+- Native strategies use `ctx.universe.set_active(symbols)` and script strategies
+  use `set_active_universe(...)` to change only the trading-active subset.
+  `ctx.data` continues exposing every candidate, including stale/listing state.
+- The bar runtime passes the active subset into pre-order risk. An inactive
+  symbol may reduce or close existing projected exposure, but an open, add, or
+  flip-through-zero order is rejected as `symbol-not-active`.
+- Explicit active state is stored under `ctx.state["active_universe"]`; changes
+  append additive `UNIVERSE` records to the normalized runtime/report event
+  stream. If a strategy never calls `set_active`, state and event output remain
+  unchanged.
+- Live and observed-liquidity backends currently expose the same context object
+  but reject a material active-subset change as unsupported instead of silently
+  bypassing the policy. Their data sessions remain single-symbol.
+
+## Order capability contract
+
+| Backend | Accepted order surface |
+|---|---|
+| Bar replay | `MARKET`, `LIMIT`, STOP/TAKE_PROFIT market and limit variants, `TRAILING_STOP_MARKET` |
+| Observed-liquidity L1 replay | `MARKET`, `LIMIT`, STOP/TAKE_PROFIT market and limit variants |
+| Demo/live adapter | `MARKET`, `LIMIT` only |
+
+- Limit TIF is `GTC` by default. `IOC` may partially fill and moves its same-bar
+  remainder to terminal `EXPIRED`; `FOK` consumes no liquidity and books no fill
+  unless its full remaining quantity is available atomically.
+- Bar-only `TRAILING_STOP_MARKET` follows Binance percentage spelling:
+  `callbackRate=1` means 1%, with an accepted range of 0.1–10. Its optional
+  `activationPrice` and all trailing watermarks are evaluated against mark OHLC;
+  execution remains a taker fill through the normal broker, cost, precision,
+  shared-liquidity, risk, and account paths.
+- OHLC cannot reveal whether a bar's high or low occurred first. A trailing
+  order therefore checks the current bar only against the watermark known on
+  entry to that bar. If it does not trigger, the bar's mark high/low updates the
+  next bar's watermark. Activation inside a bar cannot also trigger a same-bar
+  reversal. This conservative rule is deterministic and avoids an implicit
+  favourable intrabar path.
+- Capability differences are enforced before adapter submission. Adding the
+  bar-only trailing type does not widen the demo/live or L1 surfaces.

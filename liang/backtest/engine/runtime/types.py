@@ -108,9 +108,10 @@ class OrderIntent:
 
     Cross-market by design (spot + usdm_futures); the adapter maps it to a
     venue request. Shared validation defines the common spelling, while each
-    backend declares execution capabilities. Bar/L1 currently support
-    STOP/TAKE_PROFIT variants; demo/live currently submits only MARKET/LIMIT.
-    Several remaining fields are validated or carried for forward
+    backend declares execution capabilities. Bar replay supports STOP/
+    TAKE_PROFIT variants plus TRAILING_STOP_MARKET; observed-liquidity replay
+    supports the fixed-price conditional set; demo/live currently submits only
+    MARKET/LIMIT. Several remaining fields are validated or carried for forward
     compatibility but are not acted on uniformly by every backend.
     """
 
@@ -120,7 +121,9 @@ class OrderIntent:
     quantity: float | None = None
     quote_order_qty: float | None = None       # spot MARKET convenience (reserved)
     price: float | None = None                 # required for LIMIT
-    trigger_price: float | None = None         # STOP/TP trigger (reserved)
+    trigger_price: float | None = None         # STOP/TP trigger
+    activation_price: float | None = None      # optional trailing activation threshold
+    callback_rate: float | None = None         # trailing callback in percent (1 == 1%)
     working_type: str = "LAST_PRICE"           # LAST_PRICE | MARK_PRICE
     time_in_force: str | None = None           # GTC | IOC | FOK | GTX
     post_only: bool = False                    # maker-only; reject if it would cross
@@ -181,6 +184,10 @@ class OrderView:
     executed_qty: float = 0.0
     price: float | None = None
     triggered: bool = False
+    activation_price: float | None = None
+    callback_rate: float | None = None
+    trailing_activated: bool = False
+    trailing_watermark: float | None = None
     reduce_only: bool = False
     close_position: bool = False
     position_side: PositionSideT = "BOTH"
