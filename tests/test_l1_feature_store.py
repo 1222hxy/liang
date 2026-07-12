@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
 
 from liang.marketdata.l1.feature_store import (
     inventory_l1_features,
@@ -83,3 +84,19 @@ def test_inventory_uses_feature_manifest_shape(tmp_path: Path) -> None:
     assert item["interval"] == "10s"
     assert item["rows"] == 1
     assert item["path"].endswith("features/usdm_futures/BTCUSDT")
+
+
+def test_concurrent_symbol_writers_do_not_lose_rows(tmp_path: Path) -> None:
+    root = tmp_path / "l1"
+
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        futures = [
+            executor.submit(merge_rows, "BTCUSDT", [_row(index * 10)], root=root)
+            for index in range(8)
+        ]
+        for future in futures:
+            future.result()
+
+    assert [row["time"] for row in read_range("BTCUSDT", 0, 70, root=root)] == [
+        index * 10 for index in range(8)
+    ]

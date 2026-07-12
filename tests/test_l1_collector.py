@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
+import time
 from typing import Any
 
 import pytest
@@ -311,3 +312,47 @@ def test_flush_failure_requeues_rows_and_recovers(tmp_path: Path) -> None:
     assert attempts == 2
     assert service.status()["pendingRows"] == 0
     assert service.status()["writerError"] == ""
+
+
+def test_collector_hydrates_current_partial_bucket_before_reconnect(
+    tmp_path: Path,
+) -> None:
+    now = int(time.time()) // 10 * 10
+    stored = {
+        "time": now,
+        "quoteUpdates": 0,
+        "spreadTwBps": None,
+        "spreadMinBps": None,
+        "spreadMaxBps": None,
+        "bidQtyTw": None,
+        "askQtyTw": None,
+        "bboCoverage": 0.0,
+        "midOpen": None,
+        "midHigh": None,
+        "midLow": None,
+        "midClose": None,
+        "trades": 1,
+        "volume": 1.0,
+        "quoteVolume": 100.0,
+        "takerBuyVolume": 1.0,
+        "vwap": 100.0,
+        "markPriceClose": None,
+    }
+
+    def load(*_args: Any, **_kwargs: Any) -> list[dict[str, Any]]:
+        return [stored]
+
+    service = L1CollectorService(
+        CollectorConfig(output_root=tmp_path), store_read=load  # type: ignore[arg-type]
+    )
+
+    async def hydrate() -> None:
+        await service._hydrate_current_buckets(["BTCUSDT"])
+
+    asyncio.run(hydrate())
+    service.aggregator.on_trade(
+        "BTCUSDT", now * 1000 + 5_000, 101.0, 2.0, False, 2
+    )
+    row = service.aggregator.checkpoint("BTCUSDT")[0]
+    assert row["trades"] == 2
+    assert row["volume"] == 3.0

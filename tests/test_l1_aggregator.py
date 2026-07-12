@@ -153,3 +153,18 @@ def test_checkpoint_allows_same_bucket_reconnect_to_extend_cumulative_snapshot()
     assert second[0]["trades"] == 2
     assert second[0]["volume"] == 3.0
     assert aggregator.late_event_count == 0
+
+
+def test_restore_continues_a_partial_bucket_without_carrying_stale_quotes() -> None:
+    first = BucketAggregator()
+    first.on_trade("BTCUSDT", 1_000, 100.0, 1.0, False, 1)
+    snapshot = first.checkpoint("BTCUSDT")[0]
+    restored = BucketAggregator()
+    restored.restore("BTCUSDT", snapshot)
+
+    restored.on_trade("BTCUSDT", 6_000, 101.0, 2.0, False, 2)
+    row = restored.checkpoint("BTCUSDT")[0]
+
+    assert row["trades"] == 2
+    assert row["volume"] == 3.0
+    assert row["bboCoverage"] == 0.0

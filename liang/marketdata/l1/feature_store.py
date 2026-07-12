@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import uuid
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Iterator
 
 import duckdb
 
@@ -164,6 +166,33 @@ def _write_manifest(path: Path, payload: dict[str, Any]) -> None:
         temp.unlink(missing_ok=True)
 
 
+@contextmanager
+def _file_lock(path: Path) -> Iterator[None]:
+    """Serialize writers across processes for one symbol directory."""
+    with path.open("a+b") as handle:
+        handle.seek(0, os.SEEK_END)
+        if handle.tell() == 0:
+            handle.write(b"\0")
+            handle.flush()
+        handle.seek(0)
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            handle.seek(0)
+            if os.name == "nt":
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
 def _create_table(connection: duckdb.DuckDBPyConnection) -> None:
     connection.execute(
         """
@@ -209,8 +238,20 @@ def merge_rows(
         grouped.setdefault(_day_key(row["time"]), []).append(row)
     directory = _directory(root, normalized_symbol, normalized_market)
     directory.mkdir(parents=True, exist_ok=True)
+    with _file_lock(directory / "._write.lock"):
+        return _merge_locked(
+            normalized_symbol, normalized_market, grouped, directory
+        )
+
+
+def _merge_locked(
+    symbol: str,
+    market: str,
+    grouped: dict[str, list[BucketRow]],
+    directory: Path,
+) -> list[dict[str, Any]]:
     manifest_path = directory / "_manifest.json"
-    manifest = _read_manifest(manifest_path, normalized_symbol, normalized_market)
+    manifest = _read_manifest(manifest_path, symbol, market)
     entries: list[dict[str, Any]] = []
     for day, day_rows in sorted(grouped.items()):
         destination = directory / f"{day}.parquet"

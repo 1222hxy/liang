@@ -15,7 +15,7 @@ from typing import Any
 
 from .aggregator import BucketAggregator, BucketRow
 from .binance_usdm import BinanceUsdmL1Adapter
-from .feature_store import merge_rows
+from .feature_store import merge_rows, read_range
 
 
 _SYMBOL_RE = re.compile(r"^[A-Z0-9]{3,30}$")
@@ -59,6 +59,7 @@ class L1CollectorService:
         adapter: BinanceUsdmL1Adapter | None = None,
         aggregator: BucketAggregator | None = None,
         store_merge: Callable[..., Any] | None = None,
+        store_read: Callable[..., list[BucketRow]] | None = None,
     ) -> None:
         self.config = config
         self.adapter = adapter or BinanceUsdmL1Adapter(proxy_url=config.proxy_url)
@@ -66,6 +67,7 @@ class L1CollectorService:
             bucket_seconds=config.bucket_seconds, grace_ms=config.grace_ms
         )
         self._store_merge = store_merge or merge_rows
+        self._store_read = store_read or read_range
         self._watchlist = set(config.symbols)
         self._watchlist_changed = asyncio.Event()
         self._stop = asyncio.Event()
@@ -85,6 +87,7 @@ class L1CollectorService:
         self._flush_lock = asyncio.Lock()
         self._exchange_clocks: dict[str, tuple[int, float]] = {}
         self._heartbeat_task: asyncio.Task[None] | None = None
+        self._hydrated_symbols: set[str] = set()
         self._load_watchlist()
 
     def status(self) -> dict[str, Any]:
@@ -186,6 +189,7 @@ class L1CollectorService:
     async def _collect_connection(self, symbols: list[str]) -> None:
         import websockets
 
+        await self._hydrate_current_buckets(symbols)
         self._segment_id = uuid.uuid4().hex
         urls = self.adapter.stream_urls(symbols, self.config.interval)
         self._status = "connecting"
@@ -320,6 +324,25 @@ class L1CollectorService:
             self._queue_rows(symbol, self.aggregator.checkpoint(symbol))
             self._exchange_clocks.pop(symbol, None)
         await self._flush()
+
+    async def _hydrate_current_buckets(self, symbols: list[str]) -> None:
+        current = int(time.time()) // self.config.bucket_seconds * self.config.bucket_seconds
+        for symbol in symbols:
+            if symbol in self._hydrated_symbols:
+                continue
+            rows = await asyncio.to_thread(
+                self._store_read,
+                symbol,
+                current,
+                current,
+                root=self.config.output_root,
+                market="usdm_futures",
+            )
+            persisted = self._persisted_rows.setdefault(symbol, {})
+            for row in rows:
+                self.aggregator.restore(symbol, row)
+                persisted[row["time"]] = row
+            self._hydrated_symbols.add(symbol)
 
     async def _flush(self) -> None:
         async with self._flush_lock:

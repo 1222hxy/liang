@@ -271,13 +271,49 @@ class BucketAggregator:
                 self._quotes.pop(item, None)
         return sorted(rows, key=lambda row: row["time"])
 
+    def restore(self, symbol: str, row: BucketRow | dict[str, object]) -> None:
+        """Restore a cumulative bucket snapshot without restoring quote carry state."""
+        symbol = self._symbol(symbol)
+        start_ms = int(row["time"]) * 1000
+        if start_ms % self.bucket_ms:
+            raise ValueError("restored bucket time is not aligned")
+        items = self._buckets.setdefault(symbol, {})
+        if start_ms in items:
+            return
+        bucket = _Bucket(start_ms=start_ms)
+        covered_ms = round(float(row["bboCoverage"]) * self.bucket_ms)
+        bucket.covered_ms = covered_ms
+        bucket.quote_updates = int(row["quoteUpdates"])
+        if covered_ms:
+            bucket.spread_weighted = float(row["spreadTwBps"]) * covered_ms
+            bucket.bid_qty_weighted = float(row["bidQtyTw"]) * covered_ms
+            bucket.ask_qty_weighted = float(row["askQtyTw"]) * covered_ms
+            bucket.spread_min = float(row["spreadMinBps"])
+            bucket.spread_max = float(row["spreadMaxBps"])
+            bucket.mid_open = float(row["midOpen"])
+            bucket.mid_high = float(row["midHigh"])
+            bucket.mid_low = float(row["midLow"])
+            bucket.mid_close = float(row["midClose"])
+        bucket.trades = int(row["trades"])
+        bucket.volume = float(row["volume"])
+        bucket.quote_volume = float(row["quoteVolume"])
+        bucket.taker_buy_volume = float(row["takerBuyVolume"])
+        mark_price = row.get("markPriceClose")
+        if mark_price is not None:
+            bucket.mark_price_close = float(mark_price)
+            bucket.mark_event_ms = start_ms
+        items[start_ms] = bucket
+        self._last_event_ms[symbol] = max(
+            self._last_event_ms.get(symbol, start_ms), start_ms
+        )
+
     def drain(self, symbol: str | None = None) -> list[BucketRow]:
         symbols = [self._symbol(symbol)] if symbol is not None else sorted(self._known_symbols())
         rows: list[BucketRow] = []
         for item in symbols:
             rows.extend(self.checkpoint(item))
             last_event = self._last_event_ms.get(item)
-            buckets = self._buckets.pop(item, {})
+            self._buckets.pop(item, None)
             if last_event is not None:
                 closed_before = (last_event // self.bucket_ms + 1) * self.bucket_ms
                 self._closed_before_ms[item] = max(
