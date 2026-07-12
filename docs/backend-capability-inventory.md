@@ -8,6 +8,11 @@
 > 测试和现有运行时文档为准；历史 Vue 归档和已冻结 HftBacktest 不计入活跃后端
 > 能力。接口级字段以 `liang/api.py` 的 Pydantic 模型和 OpenAPI 为准。
 
+> **2026-07-12 增量复核**：标准 Bar runtime 已新增确定性 checkpoint/resume。
+> 本文据此更新了 `RUN-04`、`RUN-20`、`BT-34..36` 和 `OPS-09`；单标的、
+> 多标的和脚本 façade 的续跑测试均已通过。该能力只恢复**离线 Bar 回测**的
+> 内存事实，不持久化到应用存储，也不解决 Demo/Live 的 venue 对账或进程重启恢复。
+
 ## 1. 阅读方式与状态定义
 
 每项能力都有稳定编号，便于需求、测试、Issue 和发布说明相互引用。
@@ -22,7 +27,19 @@
 “原子”表示一项能力应有单一可验证结果。例如“接入用户数据流”不是原子项；
 “续期 listen key”“去重订单更新”“用 REST 快照建立同步屏障”才是可分别验收的项。
 
-## 2. 当前后端边界（先确定什么不应该被误设计）
+## 2. 当前设计成熟度
+
+以“可扩展到多交易所、支持回测 / 模拟 / Demo / 显式解锁 Live，且能长期安全
+运行”为目标，当前综合设计成熟度评估为 **约 72%（±5%）**。这个数字不是简单
+按接口数求和，而是按端到端闭环的重要性加权：研究/Bar 回测约 88%，L1 历史
+采集和回放约 80%，而无人值守 Demo/Live 仍约 30%--40%。
+
+本次确定性 checkpoint/resume 使离线回测的可中断、可审计和可复现性明显提升，
+因此由先前的约 70% 上调至约 72%；它**不**提升 Demo/Live 交易闭环的评级。后者
+仍受 user stream、同步对账、持久 EventLog、启动恢复、动态风控与 kill switch
+等高权重缺口限制。
+
+## 3. 当前后端边界（先确定什么不应该被误设计）
 
 ```text
 React Web / CLI / Manager
@@ -50,9 +67,9 @@ FastAPI ──┼── exchange adapter registry ── Binance Spot / USD-M ad
 | ARC-07 | 统一领域事件日志 | **缺失** | 市场、策略、风险、命令、venue 回执、成交、对账尚未形成持久 append-only EventLog。 |
 | ARC-08 | 多交易所实际接入 | **缺失** | 架构允许，除 Binance 外没有 adapter、规则映射或验收夹具。 |
 
-## 3. 平台配置、安全与通用 API 能力
+## 4. 平台配置、安全与通用 API 能力
 
-### 3.1 运行模式与凭证安全
+### 4.1 运行模式与凭证安全
 
 | 编号 | 原子能力 | 状态 | 可验证结果与当前边界 |
 | --- | --- | --- | --- |
@@ -67,7 +84,7 @@ FastAPI ──┼── exchange adapter registry ── Binance Spot / USD-M ad
 | SEC-09 | 保护密钥不经健康接口泄漏 | **可用** | `/api/health` 仅返回凭证是否存在的布尔值。 |
 | SEC-10 | 秘密集中管理与审计 | **有限** | `.env` 已忽略且示例无秘密；尚无 secret provider、轮换、访问审计或多账户隔离。 |
 
-### 3.2 服务契约、校验和文件安全
+### 4.2 服务契约、校验和文件安全
 
 | 编号 | 原子能力 | 状态 | 可验证结果与当前边界 |
 | --- | --- | --- | --- |
@@ -82,9 +99,9 @@ FastAPI ──┼── exchange adapter registry ── Binance Spot / USD-M ad
 | API-09 | 认证、授权、租户隔离 | **缺失（当前非目标）** | 当前是单机单用户工作台；若扩展服务化必须先建立身份、账户所有权和权限模型。 |
 | API-10 | 请求限速、幂等键和审计 ID | **缺失** | 特别是交易写操作和任务创建，尚无 HTTP 级 idempotency/correlation 机制。 |
 
-## 4. 交易所适配器与公共市场数据
+## 5. 交易所适配器与公共市场数据
 
-### 4.1 适配器基础设施
+### 5.1 适配器基础设施
 
 | 编号 | 原子能力 | 状态 | 可验证结果与当前边界 |
 | --- | --- | --- | --- |
@@ -96,7 +113,7 @@ FastAPI ──┼── exchange adapter registry ── Binance Spot / USD-M ad
 | ADP-06 | 交易所规则统一领域模型 | **有限** | API 已抽取 tick/lot/notional 等必要字段；完整 `InstrumentRules`、版本和所有限制未统一。 |
 | ADP-07 | 数值精度统一为固定点/Decimal | **有限** | L1 用 integer tick/lot；账户、适配器和大量 API DTO 仍主要使用 `float`。 |
 
-### 4.2 Spot 公共行情（无需凭证）
+### 5.2 Spot 公共行情（无需凭证）
 
 | 编号 | 原子能力 | 状态 | 当前接口 / 原子结果 |
 | --- | --- | --- | --- |
@@ -113,7 +130,7 @@ FastAPI ──┼── exchange adapter registry ── Binance Spot / USD-M ad
 | MKT-S-11 | 上游 WS 连接回退 | **有限** | 已有多个 Binance stream base URL；无会话级健康、断线指标或下游断点恢复语义。 |
 | MKT-S-12 | Spot 行情完整性恢复 | **缺失** | API WS 转发不维护本地 order book sequence，也未做 snapshot+delta 同步屏障。 |
 
-### 4.3 USD-M 公共行情（无需账户凭证）
+### 5.3 USD-M 公共行情（无需账户凭证）
 
 | 编号 | 原子能力 | 状态 | 当前接口 / 原子结果 |
 | --- | --- | --- | --- |
@@ -131,9 +148,9 @@ FastAPI ──┼── exchange adapter registry ── Binance Spot / USD-M ad
 | MKT-F-12 | 转发合约 K 线 | **可用** | `WS /ws/futures` 可选择 kline 通道。 |
 | MKT-F-13 | 生产行情与交易模式解耦 | **有限** | 公共 USD-M 行情来自 production 公共端点；这不代表已连接或授权 live 账户。 |
 
-## 5. 账户、订单与交易所写操作
+## 6. 账户、订单与交易所写操作
 
-### 5.1 Spot 账户与订单
+### 6.1 Spot 账户与订单
 
 | 编号 | 原子能力 | 状态 | 当前接口 / 原子结果 |
 | --- | --- | --- | --- |
@@ -149,7 +166,7 @@ FastAPI ──┼── exchange adapter registry ── Binance Spot / USD-M ad
 | ORD-S-10 | 订单 client ID 幂等与不确定状态 | **缺失** | SDK/REST 超时后尚未将订单转为 `UNKNOWN` 并防止盲目重发。 |
 | ORD-S-11 | Spot 用户事件驱动账实同步 | **缺失** | 无 listen key/user stream、事件去重或 REST 对账屏障。 |
 
-### 5.2 USD-M 账户、仓位与订单
+### 6.2 USD-M 账户、仓位与订单
 
 | 编号 | 原子能力 | 状态 | 当前接口 / 原子结果 |
 | --- | --- | --- | --- |
@@ -172,7 +189,7 @@ FastAPI ──┼── exchange adapter registry ── Binance Spot / USD-M ad
 | ORD-F-17 | USD-M user stream 与 REST 对账 | **缺失** | 尚无订单、成交、账户、仓位增量的权威事件链。 |
 | ORD-F-18 | 交易所规则量化后再发单 | **有限** | 报告/回测已有 tick/lot 思路，线上 adapter 仍未统一执行完整量化、损失审计与所有 filter。 |
 
-### 5.3 交易命令的长期标准链路（设计约束）
+### 6.3 交易命令的长期标准链路（设计约束）
 
 ```text
 OrderIntent
@@ -186,14 +203,14 @@ OrderIntent
 
 其中“HTTP 返回成功”只能证明请求收到响应，不能证明成交或本地账户已经一致。
 
-## 6. 标准策略运行时与订单领域模型
+## 7. 标准策略运行时与订单领域模型
 
 | 编号 | 原子能力 | 状态 | 可验证结果与当前边界 |
 | --- | --- | --- | --- |
 | RUN-01 | 原生策略生命周期 | **可用** | `RuntimeStrategy.prepare`、`on_bar(ctx)` 运行在标准 runtime。 |
 | RUN-02 | 受控脚本策略加载 | **有限** | script façade 提供聚宽式入口及受限 imports/builtins；不是通用安全沙箱。 |
 | RUN-03 | 构建只读决策上下文 | **可用** | `ctx.data/account/positions/orders/state/scheduler/universe/params/now/index`。 |
-| RUN-04 | 运行内 JSON 策略状态 | **可用** | `ctx.state` 可读写、可用于同次运行恢复；尚无 durable checkpoint。 |
+| RUN-04 | 严格 JSON 策略状态快照与恢复 | **可用** | `ctx.state` 拒绝非 JSON 值；snapshot/restore 是 detached 且原位恢复，脚本 `g` 同步纳入 checkpoint。 |
 | RUN-05 | 参数注入 | **可用** | `ctx.params` 向策略暴露运行参数；当前未强制不可变。 |
 | RUN-06 | 静态候选池声明 | **可用** | universe 在数据加载前声明，运行中不可任意拉取未声明标的。 |
 | RUN-07 | 动态 active universe | **可用** | active 集合是候选子集，变动记入 state 和 `UNIVERSE` 审计事件。 |
@@ -209,13 +226,14 @@ OrderIntent
 | RUN-17 | 统一订单意图校验 | **可用** | 检查类型组合、数量/价格/trigger、position side 与 capability。 |
 | RUN-18 | 运行时风险预检 | **有限** | `BacktestRiskEngine` 覆盖订单数、仓位/总敞口等；线上动态风险未闭环。 |
 | RUN-19 | 日/周/月 UTC 调度 | **可用** | Scheduler 基于 bar event time 触发，支持 occurrence 语义。 |
-| RUN-20 | 调度持久化与 live misfire 恢复 | **缺失** | 重启后无 occurrence watermark 或错过执行策略。 |
+| RUN-20 | Bar scheduler occurrence checkpoint 与 misfire 策略 | **可用** | checkpoint 保存 occurrence cursor；`skip` / `fire_once` 对数据 gap 生成 `MISFIRE` 审计事件，未指定时保持 catch-up 兼容行为。 |
 | RUN-21 | 结构化策略日志 | **有限** | façade 已有 log 与报告日志；没有统一日志 schema、关联 ID 和外部收集。 |
 | RUN-22 | `ctx.clock` 与环境能力声明 | **设计中** | 仍需统一事件时间、可见时间、市场和模式能力。 |
+| RUN-23 | Live scheduler durable checkpoint 与 misfire 恢复 | **缺失** | 当前 scheduler checkpoint 只存在于调用者持有的 Bar snapshot；无持久 occurrence watermark、restart workflow 或 venue reconcile 门。 |
 
-## 7. 历史回测、验证与研究报告
+## 8. 历史回测、验证与研究报告
 
-### 7.1 Bar 回测与合约账本
+### 8.1 Bar 回测与合约账本
 
 | 编号 | 原子能力 | 状态 | 可验证结果与当前边界 |
 | --- | --- | --- | --- |
@@ -234,8 +252,11 @@ OrderIntent
 | BT-13 | bar 内保守账户级强平 | **有限** | 可取消活动单、全平、处理负权益和强平费；不等于交易所 tick 级清算。 |
 | BT-14 | isolated、部分减仓、ADL、margin-call 建模 | **缺失** | 当前 bar 强平不覆盖这些交易所语义。 |
 | BT-15 | 多标的步进与定时进度回调 | **可用** | runtime 可报告逐 bar 进度，用于任务 SSE。 |
+| BT-34 | 生成严格 JSON runtime checkpoint | **可用** | `checkpoint_at` 在完整处理指定 bar 后快照账户账本、订单/ID、dispatcher、scheduler、strategy state、报表前缀与审计事件。 |
+| BT-35 | 拒绝不兼容 checkpoint 续跑 | **可用** | resume 校验 engine/version、single/multi mode、symbol、data/config SHA-256 fingerprint、cursor 和 scheduler 注册。 |
+| BT-36 | 确定性单/多标的及脚本续跑 | **可用** | `resume_from` 从下一绝对 bar/clock 继续；测试证明每个非终点 checkpoint 与不中断结果字节等价。 |
 
-### 7.2 任务、验证与报告
+### 8.2 任务、验证与报告
 
 | 编号 | 原子能力 | 状态 | 当前接口 / 原子结果 |
 | --- | --- | --- | --- |
@@ -258,7 +279,7 @@ OrderIntent
 | BT-32 | 报告读、列举、删除 | **可用** | `analysis/runs`、`analysis/run` 的读删均受路径限制。 |
 | BT-33 | 冻结 HftBacktest 入口 | **可用（冻结）** | 两个执行 API 返回 410；历史资产只作参考，不能误接入活跃路径。 |
 
-### 7.3 数据准备与研究策略
+### 8.3 数据准备与研究策略
 
 | 编号 | 原子能力 | 状态 | 当前接口 / 原子结果 |
 | --- | --- | --- | --- |
@@ -272,9 +293,9 @@ OrderIntent
 | STR-03 | 执行自定义脚本策略 | **有限** | 任务可带 source code 进入 façade；需要进一步资源配额、版本、依赖与安全模型。 |
 | STR-04 | 策略版本、工件签名、可复现依赖锁定 | **缺失** | 当前报告保留配置快照，但没有完整策略 artifact registry。 |
 
-## 8. L1 市场数据、存储与精细回放
+## 9. L1 市场数据、存储与精细回放
 
-### 8.1 采集、存储与数据质量
+### 9.1 采集、存储与数据质量
 
 | 编号 | 原子能力 | 状态 | 可验证结果与当前边界 |
 | --- | --- | --- | --- |
@@ -296,7 +317,7 @@ OrderIntent
 | L1-16 | 自动 quarantine/质量调度 | **设计中** | 尚无关闭小时后的自动 compact→validate→quality summary→隔离流水线。 |
 | L1-17 | 细粒度健康指标与告警 | **缺失** | 需分 stream staleness、writer backlog、resnapshot、磁盘水位、时钟偏移/RTT 阈值。 |
 
-### 8.2 L1 回放与观察流动性撮合
+### 9.2 L1 回放与观察流动性撮合
 
 | 编号 | 原子能力 | 状态 | 可验证结果与当前边界 |
 | --- | --- | --- | --- |
@@ -313,7 +334,7 @@ OrderIntent
 | L1-28 | cross margin、funding、维持保证金、强平 | **缺失（L1 路径）** | 这些目前是 bar futures 模型能力，未进入 observed replay。 |
 | L1-29 | L2 扫多档、隐藏流动性和真实排队 | **明确不支持** | L1 数据无法观察，必须接 L2 或显式 impact 模型。 |
 
-## 9. Demo/Live 运行时、对账与生产风险
+## 10. Demo/Live 运行时、对账与生产风险
 
 这一节是后端设计的关键缺口：当前已有 `LiveRuntimeSession` 和
 `LiveOrderGateway`，但它们是**单 symbol、REST 轮询的功能验证路径**，不能被
@@ -344,7 +365,7 @@ OrderIntent
 | LIV-21 | Demo/Live 与本地 L1 shadow 对照 | **缺失** | 尚无同一命令同时记录 venue truth 与 local expected fills 的比较管线。 |
 | LIV-22 | 多标的 demo/live 组合会话 | **缺失** | 当前 live/L1 session 单 symbol；bar runtime 的多标的能力不能直接外推。 |
 
-## 10. 本地持久化、运维和可观测性
+## 11. 本地持久化、运维和可观测性
 
 | 编号 | 原子能力 | 状态 | 可验证结果与当前边界 |
 | --- | --- | --- | --- |
@@ -356,12 +377,12 @@ OrderIntent
 | OPS-06 | 回测报告持久化 | **可用** | 规范化 JSON 报告落在 `reports/backtests/`，可读/导出/删除。 |
 | OPS-07 | 资金池本地持久化 | **可用** | `data/fund_pool.json` 有非负与比例校验、按 asset totals。 |
 | OPS-08 | 原子持久化基金池/报告 | **有限** | L1 manifest/part 有原子协议；fund pool/report 写入的一致性和并发控制需审视并统一。 |
-| OPS-09 | 任务、订单、会话持久化 | **缺失** | 回测任务在内存；交易会话无 durable state。 |
+| OPS-09 | 应用级任务、订单、会话持久化 | **缺失** | Bar runtime 可向调用者返回 JSON checkpoint，但不负责落盘；回测任务仍在内存，交易会话没有 durable state 或恢复编排。 |
 | OPS-10 | 结构化日志、metrics、traces | **缺失** | 目前主要是进程日志/策略报告，缺指标端点、告警、trace/correlation。 |
 | OPS-11 | 备份、保留、清理策略 | **缺失** | L1/data/reports 无统一 retention、磁盘配额和恢复演练。 |
 | OPS-12 | 配置单一真源 | **有限** | `config.toml` 管服务，环境变量管 mode/keys；端口等配置仍需确保所有消费者统一。 |
 
-## 11. 推荐的后端设计工作包（按依赖而非按界面排期）
+## 12. 推荐的后端设计工作包（按依赖而非按界面排期）
 
 下列是把上述清单变成可交付后端的建议顺序。每个工作包都以已编号原子能力
 为范围，避免“大而全的实时交易”无法验收。
@@ -371,7 +392,7 @@ OrderIntent
 | WP-1：统一领域契约 | ARC-01..06、RUN-13..17 | InstrumentRules、统一 command/result/error、Decimal/fixed-point 边界 | 两个 adapter 对相同 intent 给出一致领域结果；SDK payload 不越过业务层。 |
 | WP-2：实时本地模拟 | L1-01..25、RUN-01..18 | LIV-20、LIV-15 的 market-health 子集、事件日志最小版 | 录制事件在历史/realtime runner 得到相同结果；gap/stale 时停止新增模拟风险。 |
 | WP-3：用户流与对账 | WP-1 | LIV-08..13、LIV-16、LIV-07 | 重复/乱序/断线/REST 超时/重启故障注入不产生重复单或重复 fill。 |
-| WP-4：持久恢复 | WP-3 | ARC-07、LIV-14、OPS-09 | checkpoint+reconcile 后订单、余额、仓位和去重水位与 venue 一致。 |
+| WP-4：持久恢复 | WP-3 | ARC-07、LIV-14、OPS-09、RUN-23 | 复用 Bar checkpoint schema 的可迁移部分；checkpoint+reconcile 后订单、余额、仓位和去重水位与 venue 一致。 |
 | WP-5：动态风控与运维 | WP-2、WP-3、WP-4 | LIV-17..19、OPS-10..12、L1-16..17 | 任一数据/用户流不健康时拒绝新增风险；kill switch 与告警可审计。 |
 | WP-6：多标的与 Shadow | WP-4、WP-5 | LIV-21..22，L1-28 的必要扩展 | 每标的健康独立可见；venue fill 与 local L1 结果可按订单对照。 |
 
@@ -379,19 +400,19 @@ OrderIntent
 WP-3、WP-4、WP-5 的验收完成，并通过 demo 环境的长时间运行和故障注入。没有
 这些能力时，live safety gate 仍应保持关闭。
 
-## 12. 证据索引
+## 13. 证据索引
 
 | 主题 | 一手实现证据 | 关键测试/说明 |
 | --- | --- | --- |
 | API、任务、路径校验 | `liang/api.py` | `tests/test_api.py` |
 | 模式、注册表、live safety | `liang/exchange/`、`liang/spot_adapter.py`、`liang/futures_adapter.py` | `tests/test_exchange_registry.py` |
-| 标准 runtime、订单、风险、多标的 | `liang/backtest/engine/runtime/` | `tests/test_runtime_*.py`、`tests/test_multi_symbol_*.py`、`tests/test_order_contract.py` |
+| 标准 runtime、订单、风险、多标的、checkpoint | `liang/backtest/engine/runtime/` | `tests/test_runtime_*.py`、`tests/test_scheduler.py`、`tests/test_script_facade.py`、`tests/test_multi_symbol_*.py`、`tests/test_order_contract.py` |
 | 合约 funding/维持保证金/强平 | `liang/backtest/engine/futures/`、runtime runner | `tests/test_funding.py`、`tests/test_liquidation.py` |
 | L1 采集、Parquet、回放、撮合 | `liang/marketdata/l1/`、`runtime/liquidity/` | `tests/test_l1_*.py`、`tests/test_liquidity_matching.py` |
 | 现有实时边界和后续路线 | `docs/l1-realtime-trading-capability-roadmap.md` | `docs/l1-observed-data-and-matching.md` |
 | 策略 `ctx` 契约 | `docs/ctx/` | `docs/ctx/10-current-contract-implementation.md` |
 
-## 13. 使用本清单时的规则
+## 14. 使用本清单时的规则
 
 1. 新需求先映射到本清单的一个或多个编号；若无法映射，先补充原子能力定义和
    验收条件，再开始实现。
