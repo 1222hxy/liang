@@ -2,21 +2,40 @@
 <html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Liang Workbench</title>
+    <meta name="theme-color" content="#0e8b60" />
+    <meta name="description" content="Liang 自动化量化研究、回测、验证与审计系统" />
+    <title>Liang Quantitative System</title>
     <script>
-      (function() {
+      (function () {
         try {
-          var stored = localStorage.getItem('liang.theme');
-          var theme = (stored === 'dark' || stored === 'light') ? stored
-            : (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
-          document.documentElement.setAttribute('data-theme', theme);
-        } catch(e) {}
+          var preferences = JSON.parse(localStorage.getItem('liang.theme.preferences') || '{}');
+          var root = document.documentElement;
+          var palettes = ['financial', 'graphite', 'ocean', 'violet', 'amber'];
+          var radii = ['precise', 'balanced', 'soft'];
+          var densities = ['comfortable', 'compact'];
+          var palette = palettes.indexOf(preferences.palette) >= 0 ? preferences.palette : 'financial';
+          root.dataset.palette = palette;
+          root.dataset.radius = radii.indexOf(preferences.radius) >= 0 ? preferences.radius : 'balanced';
+          root.dataset.density = densities.indexOf(preferences.density) >= 0 ? preferences.density : 'comfortable';
+          root.dataset.reduceMotion = String(Boolean(preferences.reduceMotion));
+          var appearance = localStorage.getItem('theme') || 'system';
+          var dark = appearance === 'dark' || (appearance === 'system' && matchMedia('(prefers-color-scheme: dark)').matches);
+          var themeColors = {
+            financial: ['oklch(0.982 0.006 151)', 'oklch(0.155 0.015 151)'],
+            graphite: ['oklch(0.982 0.002 250)', 'oklch(0.15 0.006 250)'],
+            ocean: ['oklch(0.976 0.014 240)', 'oklch(0.145 0.025 245)'],
+            violet: ['oklch(0.976 0.014 296)', 'oklch(0.145 0.025 296)'],
+            amber: ['oklch(0.978 0.018 78)', 'oklch(0.15 0.026 65)']
+          };
+          document.querySelector('meta[name="theme-color"]').content = themeColors[palette][dark ? 1 : 0];
+        } catch (_) {}
       })();
     </script>
   </head>
   <body>
-    <div id="app"></div>
-    <script type="module" src="/src/main.js"></script>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

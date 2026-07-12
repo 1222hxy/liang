@@ -1,7 +1,10 @@
 # Liang
 
-Trading workbench with spot, USD-M futures, backtest, and strategy-runtime
-workflows. Exchange connectivity defaults to simulated/demo trading.
+Automated quantitative research workbench for data preparation, strategy
+experiments, backtests, validation, scheduled tasks, risk monitoring, and
+report audit. The active web frontend is intentionally not a manual spot or
+futures trading terminal. Exchange connectivity defaults to simulated/demo
+trading and remains behind the backend adapter and safety boundaries.
 
 `liang.backtest.engine.runtime` is the only standard strategy runtime. The old
 Spot/Futures runners are frozen compatibility baselines, and HftBacktest is
@@ -84,6 +87,23 @@ Older `BINANCE_TESTNET_API_KEY` and `BINANCE_TESTNET_API_SECRET` variables are i
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
+Install and validate the React frontend separately:
+
+```powershell
+Set-Location frontend
+npm install
+npm run typecheck
+npm run test
+npm run build
+```
+
+The active frontend uses React 19, TypeScript, Vite, Tailwind CSS 4, and
+shadcn/ui. Vite does not define a default host or port in frontend source;
+the manager or shell may provide `LIANG_FRONTEND_HOST` and
+`LIANG_FRONTEND_PORT`. The retired Vue frontend is frozen under
+`archive/frontend-vue-legacy-20260712/frontend` and is not part of the active
+build.
+
 ## Workbench Manager
 
 `bin\workbench-manager.exe` is a desktop launcher that starts, stops, and
@@ -145,14 +165,14 @@ Backtest commands are read-only market-data workflows described below.
 .\.venv\Scripts\python.exe -m liang open-orders --symbol BTCUSDT
 ```
 
-## 合约 (USD-M Futures)
+## Exchange Adapters and USD-M Futures
 
-The `合约` tab in the workbench is a Binance-style USD-M perpetual futures screen
-(hedge/dual-side aware): kline chart + order book, a leverage order ticket
-(1–125x, cross/isolated, long/short, limit/market), a positions/open-orders table
-with one-click market close, and a margin/wallet overview.
+The backend retains adapter-mediated spot and USD-M futures capabilities for
+automated execution workflows. The active React frontend does not expose an
+exchange-style futures tab, order book, leverage ticket, one-click close, or
+other manual trading controls.
 
-Data sources mirror the spot design:
+Backend data and execution boundaries are:
 
 - **Public market data** (`/api/futures/*` klines, depth, ticker24, mark-price,
   symbols, symbol-info) reads from production `https://fapi.binance.com`.
@@ -165,10 +185,10 @@ Data sources mirror the spot design:
   host serves the same production stream payloads and is reachable in environments
   where `fstream.binance.com` is blocked.
 
-The order ticket reads the account's actual position mode: it sends
-`positionSide=LONG/SHORT` in hedge mode and `BOTH` (with `reduceOnly` on close) in
-one-way mode. Orders require `confirm=true`; live writes additionally require the
-live confirmation phrase and configured safety limits.
+Automated execution must read the account's actual position mode and preserve
+the adapter contract. Orders require `confirm=true`; live writes additionally
+require the live confirmation phrase and configured safety limits. Live mode is
+off by default.
 
 ## Archived HftBacktest Backend
 
@@ -225,9 +245,9 @@ The web API exposes the same workflow:
 - `POST /api/backtests/analysis/generate-sample`
 - `GET /api/backtests/analysis/export?path=...&format=json|csv`
 
-The frontend API client tries the current origin first and falls back to
-`http://127.0.0.1:8000`, which allows the workbench to keep working when it is
-served from a static or proxy port.
+The frontend API client uses same-origin relative `/api` by default. A deployment
+may provide `VITE_API_BASE_URL`; no localhost, host, or port fallback is compiled
+into the active frontend.
 
 Validate an order without sending it to the matching engine:
 

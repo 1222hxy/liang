@@ -1,6 +1,6 @@
 # Liang 系统设计指南（主索引）
 
-> 本目录是 **Liang Trading Workbench** 的权威系统设计指南。目标：任何 agent 读完对应章节后，
+> 本目录是 **Liang Quantitative System** 的权威系统设计指南。目标：任何 agent 读完对应章节后，
 > 都能**立即、无偏差地**在现有代码上继续开发。指南同时描述**现状（as-built）**与**目标（target）**，
 > 二者用醒目标签区分，见 [约定](#标签约定)。
 >
@@ -10,16 +10,16 @@
 
 ## 这是什么系统（30 秒版本）
 
-Liang 是一个**只连 Binance Demo / 公共行情**的现货交易 + 回测分析工作台。三层：
+Liang 是一个以数据、策略、回测、验证、自动任务、风险监控和报告审计为主链路的量化系统。交易所访问必须经过可替换的 adapter 边界；支持 `backtest`、`demo`、`live` 模式，默认使用模拟/Demo，Binance 只是首个 adapter。三层：
 
 | 层 | 技术 | 目录 | 作用 |
 |---|---|---|---|
-| Backend | Python 3.14 / FastAPI / uvicorn | `liang/` | REST + WebSocket API，封装 Binance；回测报告生成 |
-| Frontend | Vue 3 / Vite / Tailwind | `frontend/` | 单页工作台：行情、Demo 下单、回测分析 |
+| Backend | Python 3.14 / FastAPI / uvicorn | `liang/` | REST + WebSocket API、exchange adapters、回测与报告生成 |
+| Frontend | React 19 / TypeScript / Vite / Tailwind 4 / shadcn | `frontend/` | 自动化量化工作台：策略、实验、数据、任务、报告、审计 |
 | Orchestration | Go / Wails | `cmd/workbench-manager`, `cmd/workbenchctl` | 桌面/终端进程管理器，启停 backend + frontend |
 
-**绝对红线**：只允许 Binance **Demo** 下单（`https://demo-api.binance.com`）。禁止实盘、主网下单、真实账户接入。
-详见 [05-conventions](./05-conventions.md#硬约束)。
+**绝对红线**：实盘默认关闭。没有显式 live 配置、确认短语和安全上限时，禁止连接主网、使用真实密钥或提交真实订单；上层不得绕过 exchange-adapter 边界。主前端不提供人工交易终端。
+详见根级 `AGENTS.md` 和 [05-conventions](./05-conventions.md#硬约束)。
 
 ---
 
@@ -33,7 +33,7 @@ Liang 是一个**只连 Binance Demo / 公共行情**的现货交易 + 回测分
 | 00 | [00-overview.md](./00-overview.md) | 系统目标、范围、架构图、进程拓扑、数据流、现状/目标全景 | 建立整体心智模型 |
 | 01 | [01-backend.md](./01-backend.md) | FastAPI 路由全清单、DTO、Binance gateway、CLI、启动方式 | 改后端 / 加接口前 |
 | 02 | [02-backtest.md](./02-backtest.md) | `BacktestAnalysisReport` schema、策略预设、HFT 回测链路、数据/报告目录 | 改回测 / 报告前 |
-| 03 | [03-frontend.md](./03-frontend.md) | `api.js` 客户端、`App.vue` 视图、回测工作台组件、WS 行情流 | 改前端前 |
+| 03 | [03-frontend.md](./03-frontend.md) | React 应用壳、路由、API/Query/SSE、主题中心、自动量化 UI 边界 | 改前端前 |
 | 04 | [04-orchestration.md](./04-orchestration.md) | `workbench-manager`(Wails) 与 `workbenchctl`(TUI)、`config.toml`、端口/进程逻辑、构建 | 改管理器 / 端口 / 部署前 |
 | L1 | [L1 observed data and matching](../l1-observed-data-and-matching.md) | USD-M BBO/Trade 采集、Parquet、完整性校验与 L1 回放 | 行情采集 / 精细撮合 |
 | 05 | [05-conventions.md](./05-conventions.md) | 硬约束、编码规范、目录/命名约定、测试、环境变量、安全红线 | **每次动手前都应扫一遍** |
@@ -63,12 +63,11 @@ Liang 是一个**只连 Binance Demo / 公共行情**的现货交易 + 回测分
    - `README.md`（命令速查）
    - `.gitignore`（哪些东西永远不提交）
 2. **永远用项目虚拟环境跑 Python**：Windows 下 `.\.venv\Scripts\python.exe`。见 `AGENTS.md:1`。
-3. **凭证只用 Binance Demo**：环境变量 `BINANCE_DEMO_API_KEY` / `BINANCE_DEMO_API_SECRET`，
-   来自 `.env`（git 忽略）或 Windows 用户级环境变量。见 [05-conventions](./05-conventions.md#环境变量).
+3. **默认只用模拟/Demo**：Demo 凭证来自本地 `.env`（git 忽略）或环境变量。Live 使用独立凭证，且只有在显式模式、enable flag、确认短语和安全上限全部满足时才允许。见根级 `AGENTS.md` 与 [05-conventions](./05-conventions.md#环境变量)。
 4. **不要提交** `data/`、`reports/`、`.env`、`node_modules/`、`dist/`、`.venv/`、日志、缓存。
 5. **改前端契约就要同步后端**，反之亦然：契约的单一事实来源是
    - 后端路由定义（`liang/api.py`）
-   - 前端调用点（`frontend/src/api.js` + `frontend/src/App.vue` / 组件）
+   - 前端调用点（`frontend/src/lib/api/endpoints.ts`、`queries.ts`、`schemas/` 与对应 `features/`）
    两侧必须一致，见 [06-playbooks](./06-playbooks.md).
 6. **回测报告不直接绑定引擎输出**：UI 只消费规范化的 `BacktestAnalysisReport` JSON。
    加引擎 = 产出该 schema 或写一个转换器。见 [02-backtest](./02-backtest.md#schema).
@@ -90,11 +89,14 @@ liang/
 │     ├─ fees.py filters.py #    费用 / 交易规则
 │     ├─ engine/runtime/    #     唯一标准策略运行时
 │     └─ microstructure/hftbacktest/ # 归档冻结，仅保留源码
-├─ frontend/               # Vue 3 前端
+├─ frontend/               # React 19 + TypeScript 主前端
 │  └─ src/
-│     ├─ api.js            #   HTTP 客户端（多 base-url 回退）
-│     ├─ App.vue           #   主壳：dashboard/market/orders/settings 视图
-│     └─ components/backtest/  # 回测工作台组件族
+│     ├─ app/              #   providers、Hash Router、导航、主题偏好
+│     ├─ lib/api/          #   same-origin 客户端、端点、Query hooks、SSE
+│     ├─ features/         #   总览/策略/实验/数据/任务/报告/设置/主题
+│     └─ components/       #   shadcn UI、布局与只读研究图表
+├─ archive/
+│  └─ frontend-vue-legacy-20260712/ # 冻结的旧 Vue 前端，不参与构建
 ├─ cmd/
 │  ├─ workbench-manager/   # Wails 桌面进程管理器（GUI）
 │  └─ workbenchctl/        # 终端 TUI 进程管理器

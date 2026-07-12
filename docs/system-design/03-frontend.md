@@ -1,162 +1,213 @@
 # 03 · 前端架构（Frontend）
 
-> `frontend/` 的权威参考。技术栈：**Vue 3 (`<script setup>`) + Vite + Tailwind 3 + lightweight-charts + @lucide/vue**。
-> 状态管理：**无 Pinia/Vuex**，全用组合式 `ref/reactive/computed`（单页、状态在 `App.vue` 与
-> `BacktestWorkbench.vue` 内聚）。
+> `frontend/` 的权威参考。当前主前端于 2026-07-12 从零重构为 **React 19 + TypeScript + Vite 8 + Tailwind CSS 4 + shadcn/ui**。
+> 被替换的 Vue 前端冻结在 `archive/frontend-vue-legacy-20260712/frontend/`，不参与当前构建、运行或后续开发。
 
 ---
 
-## 1. 工程结构与工具链【现状】
+## 1. 产品定位与硬边界【约束】
+
+主前端是自动化量化研究与运行工作台，核心链路为：
+
+```text
+数据 → 策略 → 回测实验 → 验证 → 自动任务 → 风险监控 → 报告与审计
+```
+
+它不是交易所式人工盯盘终端。活跃前端不得加入：
+
+- 现货或合约人工交易页面；
+- 订单簿、逐笔成交、手工买入/卖出/撤单、调杠杆或平仓控件；
+- 交易所式账户资产、冻结/锁定/保留资产面板；
+- 对 `/api/market/*`、`/ws/market`、`/api/orders/*`、`/api/futures/*`、`/ws/futures`、`/api/account/*`、`/api/fund-pool` 的调用。
+
+回测成交仅作为只读审计数据展示。实盘默认关闭；前端不能绕过后端的 exchange-adapter、显式 live 确认和安全门。
+
+---
+
+## 2. 技术栈与脚本【现状】
+
+| 领域 | 实现 |
+|---|---|
+| UI | React 19、TypeScript、Tailwind CSS 4、shadcn/ui、Radix UI、Lucide React |
+| 路由 | React Router，Hash Router，页面级 lazy loading |
+| 服务端状态 | TanStack Query |
+| 表格与表单 | TanStack Table、React Hook Form、Zod |
+| 图表 | Recharts；TradingView Lightweight Charts 仅用于报告价格/信号图 |
+| 主题 | next-themes + 自定义 `ThemePreferencesProvider` |
+| 测试 | Vitest、Testing Library、MSW 依赖、Playwright 配置 |
+| 字体 | Geist Variable |
+
+常用命令：
+
+```powershell
+Set-Location frontend
+npm install
+npm run dev
+npm run typecheck
+npm run lint
+npm run test
+npm run build
+```
+
+`npm run build` 先执行 `tsc -b`，再生成 Vite 生产产物。
+
+---
+
+## 3. 工程结构【现状】
 
 ```text
 frontend/
-├─ package.json          # name=liang-workbench, type=module
-├─ vite.config.js        # vue 插件 + dev server + /api /ws 代理
-├─ tailwind.config.js postcss.config.js
-├─ BinanceNova-*.woff2   # 品牌字体（Regular/Medium）
+├─ index.html
+├─ package.json
+├─ components.json
+├─ vite.config.ts
+├─ vitest.config.ts
+├─ playwright.config.ts
+├─ public/
+│  └─ favicon.svg
 └─ src/
-   ├─ main.js            # createApp(App).mount('#app')
-   ├─ App.vue            # 主壳（2781 行）：dashboard/market/orders/settings 视图 + 行情/下单逻辑
-   ├─ api.js             # HTTP 客户端（多 base-url 回退 + SSE）
-   ├─ style.css          # Tailwind 指令 + 自定义类（.panel .btn .field .market-* 等）
-   └─ components/backtest/  # 回测工作台组件族（见 §5）
+   ├─ main.tsx
+   ├─ App.tsx
+   ├─ index.css
+   ├─ app/
+   │  ├─ providers.tsx
+   │  ├─ router.tsx
+   │  ├─ navigation.ts
+   │  └─ theme-preferences.tsx
+   ├─ components/
+   │  ├─ ui/                 # shadcn/Radix 基础组件
+   │  ├─ layout/             # 应用壳、侧栏、页头、主题切换
+   │  └─ charts/             # 研究报告图表
+   ├─ features/              # 按页面/业务能力组织
+   ├─ lib/api/               # 请求、端点、Query hooks、SSE
+   ├─ schemas/               # Zod 响应与事件校验
+   ├─ types/                 # 前端领域类型
+   └─ test/                  # Vitest 公共设置
 ```
 
-### 脚本【现状】
-- `npm run dev` → `vite --host 127.0.0.1`
-- `npm run build` → `vite build`（产物 `dist/`，git 忽略）
-- `npm run preview` → `vite preview`
-
-### Vite dev server【现状 · 关键】
-`vite.config.js`：
-- `host = LIANG_FRONTEND_HOST || 127.0.0.1`
-- `port = LIANG_FRONTEND_PORT || 7586`，`strictPort: true`
-- **代理**：`/api` 与 `/ws`（`ws:true`）→ `LIANG_BACKEND_URL || http://127.0.0.1:8000`
-
-> 这些 `LIANG_*` 变量正是 Go 管理器注入的（[04-orchestration](./04-orchestration.md#环境注入)）。
-> 手动 `npm run dev` 时它们缺省，走默认值。**dev 端口默认 7586，与 `config.toml` 的 7584 不一致**，
-> 见 [00-overview 端口表](./00-overview.md#3-进程拓扑与端口)。
+业务能力放在 `features/`，通用视觉组件放在 `components/`，传输逻辑统一放在 `lib/api/`；页面不得自行拼装绝对后端地址。
 
 ---
 
-## 2. API 客户端 `src/api.js`【现状 · 权威】
+## 4. Host、Port 与 API 地址【约束】
 
-导出函数：`apiGet, apiPost, apiPut, apiDelete, apiDownload, apiStreamEvents`。
+`vite.config.ts` 不提供 host 或 port 默认值：
 
-### base-url 回退逻辑（`api.js:123` `requestCandidates`）
-候选顺序：`[VITE_API_BASE_URL, '', 'http://127.0.0.1:8000', 'http://localhost:8000']`（去空去重）。
-- `''` = 当前 origin（走 Vite 代理或同源部署）。
-- `shouldTryFallback`（`api.js:135`）：仅当响应 `404/502/503/504` 且还有候选时才试下一个 base。
-- 网络异常也会滚到下一个候选。
+- `LIANG_FRONTEND_HOST`：存在时才传给 Vite；
+- `LIANG_FRONTEND_PORT`：存在且为正整数时才传给 Vite，并启用 `strictPort`；
+- `LIANG_BACKEND_URL`：存在时用于开发期 `/api` 代理；
+- 变量缺失时，对应 Vite 配置项直接省略。
 
-> **含义**：前端在 Vite dev（同源代理）、静态部署（同源）、以及裸开后端（跨域到 8000）三种场景都能工作。
-> 加新接口**不用改** `api.js`，直接 `apiGet('/api/...')` 即可。
+浏览器请求规则：
 
-### SSE（`api.js:49` `apiStreamEvents`）
-`fetch` + `ReadableStream` 手动解析 `event:`/`data:` 分块（`parseSseChunk` `api.js:112`），回调 `onEvent({type,data})`。
-用于回测任务流 `GET /api/backtests/{id}/stream`。
+- 默认 API base 是同源相对路径 `/api`；
+- 部署需要跨源 base 时，由构建环境提供 `VITE_API_BASE_URL`；
+- `src/lib/api/client.ts` 只接受站内 endpoint，不允许调用方传入任意绝对 URL；
+- 活跃源码不得写死 `localhost`、IP 或数值端口。
 
-### 下载（`api.js:32` `apiDownload`）
-拉 blob → 造 `<a download>` 触发浏览器下载；文件名取参数或 `Content-Disposition`。用于报告导出。
-
-### 错误约定（`api.js:141` `readResponse`）
-非 2xx → `throw new Error(payload.detail || 'HTTP <status>')`。**后端错误文本在 `detail`**，与 `_http_error` 对齐。
+Playwright 同样不写死地址，E2E 目标由 `PLAYWRIGHT_BASE_URL` 提供。
 
 ---
 
-## 3. `App.vue` 主壳【现状】
+## 5. 应用壳与路由【现状】
 
-`<script setup>`，无子路由，用 `activeView` 切换视图。
+`src/app/providers.tsx` 组合：
 
-### 视图（`navItems` `App.vue:70`）
-`dashboard`(总览) / `market`(行情) / `backtests`(回测) / `orders`(Demo 订单) / `settings`(设置)。
-- 初始视图可由 URL `?view=` 或 `#hash` 指定（`initialActiveView` `App.vue:172`）。
-- `?symbol=&interval=&chartMode=&orderTab=` 也可深链（`applyInitialViewFromUrl` `App.vue:1678`）。
-- `backtests` 视图渲染 `<BacktestWorkbench>`（`App.vue:37` 导入）。
+- `ThemeProvider`：亮色、暗色、跟随系统；
+- `ThemePreferencesProvider`：配色、圆角、密度、减少动画；
+- `QueryClientProvider`：请求缓存与重试策略；
+- Tooltip 与全局 toast。
 
-### 顶层状态（`App.vue:79-218`）
-`ref/reactive` 分组：`loading`(各区加载态)、行情(`symbol,marketCandles,orderBook,recentTrades,marketTicker24,marketSymbolInfo`)、
-账户(`balances,openOrders,orderHistory,tradeHistory,fundPool`)、下单票(`buyTicket,sellTicket,orderForm`)、图表句柄(`chart,candleSeries,...`)。
+`src/components/layout/app-shell.tsx` 提供桌面侧栏、移动 Sheet 导航、粘性顶栏、安全提示和路由滚动复位。
 
-### 行情数据流（无凭证）
-- 快照：`loadMarketKlines/DepthSnapshot/RecentTrades/Ticker24/SymbolInfo/Symbols`（`App.vue:609+`）。
-- 实时：`connectMarketStream(kind)`（`App.vue:871`）连 `ws(s)://<host>/ws/market?...`，
-  消息类型 `status/error/depth/kline/trade` 分别更新盘口/K线/成交；
-  断线指数退避重连（`scheduleReconnect` `App.vue:954`，上限 10s）。
-- `buildMarketStreamParams`（`App.vue:1001`）：`book` 流订阅 depth+trades，`kline` 流订阅 kline，二流分离。
-
-### 下单（需凭证）
-- `evaluateTicket(side)`（`App.vue:1395`）：本地做**下单前校验**（价格/数量/最小量/最小名义额/余额/confirm），
-  产出 `{ok,reason,payload}`，用交易规则 `priceTickSize/quantityStepSize/minOrderNotional`（来自 `symbol-info`）。
-- 提交：`placeQuickDemoOrder`（`App.vue:1375`）/ `testOrder` / `placeDemoOrder` / `cancelAllOpenOrders` → `apiPost`。
-- **缺凭证降级**：`credentialsReady`(false) 时 `loadOrderWorkbench`（`App.vue:1279`）不发账户请求，直接提示。
-
-### 图表【现状】
-`lightweight-charts` v5：`createChart` + `CandlestickSeries/LineSeries(MA7/25/99)/HistogramSeries(成交量)`（`initChart` `App.vue:734`）。
-`ResizeObserver` + `requestAnimationFrame` 做尺寸同步。深度图是手绘 SVG（`depthChart` computed `App.vue:439`）。
-
----
-
-## 4. 回测工作台 `BacktestWorkbench.vue`【现状】
-
-`backtests` 视图的根组件，自持状态并编排全部回测 API：
-
-| 动作 | 调用 | 后端 |
-|---|---|---|
-| 加载运行列表 | `apiGet` | `/api/backtests/analysis/runs` |
-| 加载数据集 | `apiGet` | `/api/backtests/analysis/datasets` |
-| 打开某报告 | `apiGet` | `/api/backtests/analysis/run?path=` |
-| 生成样本 | `apiPost` | `/api/backtests/analysis/generate-sample` |
-| 跑任务(向导) | `apiPost` + `apiStreamEvents` + `apiGet` | `POST /api/backtests` → `/{id}/stream` → `/{id}/result` |
-| 准备数据 | `apiPost` | `/api/backtests/analysis/prepare-data` |
-| 导入 CSV | `apiPost` | `/api/backtests/analysis/upload-csv` |
-| HFT 回放 | 已归档 | 后端路由固定返回 `410 Gone` |
-| 导出 JSON/CSV | `apiDownload` | `/api/backtests/analysis/export?...&format=` |
-| 删除 | `apiDelete` | `/api/backtests/analysis/run?path=` |
-
-（调用点见 `BacktestWorkbench.vue:141-389`。）
-
----
-
-## 5. 回测组件族【现状】
-
-`frontend/src/components/backtest/`，一句话职责：
-
-| 组件 | 职责 |
+| 路由 | 页面职责 |
 |---|---|
-| `BacktestWorkbench.vue` | 根：页面组合 + 选中报告状态 + 全部 API 编排 |
-| `BacktestControlBar.vue` | 控制栏：symbol/interval/策略/日期范围/准备数据/生成/刷新/导出 |
-| `BacktestDatasetPanel.vue` | 本地数据集清单（hft/raw/binance/csv） |
-| `BacktestWizard.vue` | 新建回测向导（组装 `configSnapshot` 提交 `POST /api/backtests`） |
-| `BacktestRunnerPanel.vue` | 运行控制 / 任务进度（消费 SSE 事件） |
-| `BacktestRunList.vue` / `BacktestHistoryPanel.vue` | 历史运行选择器与摘要 |
-| `BacktestKpiGrid.vue` | summary KPI 卡片网格 |
-| `BacktestReportTabs.vue` | 报告分区标签容器 |
-| `BacktestTimeSeriesChart.vue` | 通用 lightweight-charts 包装：价格/权益/回撤 |
-| `BacktestEquityComparisonChart.vue` | 策略 vs 基准权益对比 |
-| `BacktestMonthlyHeatmap.vue` | 月度收益热力图（`series.monthlyReturns`） |
-| `BacktestPnlHistogram.vue` | 逐笔 PnL 分布直方图（SVG + hover） |
-| `BacktestTradeTable.vue` | 交易账本：排序/筛选/分页/行展开 |
-| `backtestDisplay.js` | 展示层纯函数（格式化/派生），非组件 |
+| `/overview` | 系统健康、量化流程、运行状态总览 |
+| `/strategies` | 策略目录与能力元数据 |
+| `/experiments/new` | 多步骤回测实验配置 |
+| `/experiments/:taskId` | 任务状态、进度和 SSE 事件 |
+| `/data` | 数据集库存、CSV 导入、数据准备、L1 采集状态/校验 |
+| `/tasks` | 自动任务列表、刷新、取消、删除 |
+| `/reports` | 报告检索、导出与删除 |
+| `/reports/detail?path=...` | KPI、曲线、价格信号、只读成交审计、验证和参数快照 |
+| `/settings` | 环境、安全门与配置状态 |
+| `/themes` | 完整主题中心 |
 
-> 组件通过 props 消费 `BacktestAnalysisReport` 的对应切片（如 `KpiGrid←summary`、
-> `TradeTable←trades`、`TimeSeriesChart←series.*`）。**改 schema 字段名 → 对应组件同步。**
+未知路由进入 404 页面。路由页面均使用动态导入，报告详情和 Lightweight Charts 单独拆包。
 
 ---
 
-## 6. 样式与品牌【现状】
+## 6. API 与 SSE【现状】
 
-- Tailwind 3（`tailwind.config.js`）+ `postcss` + `autoprefixer`；自定义工具类在 `src/style.css`。
-- 字体：`BinanceNova-Regular/Medium.woff2`（Binance 风格）。图表字体也设成 `BinanceNova`（`App.vue:742`）。
-- 配色走 Binance 视觉：涨 `#0ecb81`/`#2ebd85`，跌 `#f6465d`，主题金 `#f0b90b`。
-- 文案**中文**（导航「总览/行情/回测/Demo 订单/设置」、下单票、提示均中文）。
+`src/lib/api/` 分层：
+
+| 文件 | 职责 |
+|---|---|
+| `client.ts` | same-origin 请求、base URL 处理、错误与下载 |
+| `sse.ts` | `event:` / `data:` 帧解析、JSON/文本事件、AbortController |
+| `endpoints.ts` | `healthApi`、`backtestsApi`、`analysisApi`、`l1Api` |
+| `queries.ts` | TanStack Query keys、queries 与 mutations |
+| `index.ts` | 对 feature 层的公共出口 |
+
+所有结构化响应和回测事件先经过 `src/schemas/` 的 Zod 校验。feature 层优先消费 query/mutation hooks，而不是直接调用 `fetch`。
+
+L1 的 `/api/market-data/l1/*` 是量化数据采集与质量校验接口，不是人工市场交易接口。
 
 ---
 
-## 7. 前端改动验收【验收】
+## 7. 报告图表与 TradingView【现状】
 
-1. `npm run dev` 起得来，控制台无报错。
-2. 涉及行情：`market` 视图 K 线/盘口/成交实时刷新，右上角状态显示 `live`。
-3. 涉及下单：勾选「Demo 确认」后按钮才可点；缺凭证时给出中文降级提示。
-4. 涉及回测：`backtests` 视图能加载运行列表、打开报告、KPI/图表/账本正常渲染。
-5. **不要**在前端直连 Binance——一切经本地 `/api`、`/ws`。
+- KPI、权益、回撤、PnL 分布使用 Recharts；
+- 价格与信号使用 `lightweight-charts`，只读且仅出现在报告详情；
+- 图表背景、网格、边框和文字从当前 CSS 主题令牌读取；
+- 涨跌、警告仍使用稳定的语义色；主报告曲线跟随当前 palette；
+- Lightweight Charts 配置 `attributionLogo: false`，不显示内置图形 logo；图下保留最小文本链接 `Charts by TradingView`。
+
+不得把报告图表扩展为人工下单、画线交易或实时交易终端。
+
+---
+
+## 8. 视觉系统与主题中心【现状】
+
+视觉方向是 OpenAI 官网风格的工作台：暖/中性表面、石墨文字、充分留白、细边框、克制圆角与阴影。默认方案为金融绿，同时支持：
+
+- 金融绿 `financial`
+- 石墨 `graphite`
+- 海蓝 `ocean`
+- 研究紫 `violet`
+- 琥珀 `amber`
+
+每套 palette 都完整覆盖页面背景、前景、卡片、弹层、secondary、muted、accent、边框、输入框、侧栏、代码/事件面板和主图表色，并提供亮色/暗色组合。盈利、亏损、警告、信息等语义色不随品牌 palette 改变含义。
+
+主题偏好存储键：
+
+```text
+liang.theme.preferences
+```
+
+存储值包含 `palette`、`radius`、`density`、`reduceMotion`。`index.html` 在 React 挂载前校验并预载这些值，降低闪烁；运行时还会同步 `<meta name="theme-color">`。
+
+---
+
+## 9. 安全与验收【验收】
+
+前端封版或合并前至少执行：
+
+```powershell
+Set-Location frontend
+npm run typecheck
+npm run lint
+npm run test
+npm run build
+```
+
+并检查：
+
+1. `frontend/src` 下没有 `.vue`；
+2. 没有人工交易、订单簿、仓位或账户资产页面模块；
+3. 没有本章 §1 所列禁用接口；
+4. 没有写死 host、IP、localhost 或 port；
+5. 金融绿、石墨、海蓝、研究紫、琥珀在亮/暗模式下都会改变主要 surface；
+6. 页面在桌面和移动宽度下无横向溢出；
+7. 报告价格/信号图无内置 TradingView 图形 logo，并保留文本署名；
+8. 不显示真实密钥，不从浏览器绕过服务端 live 安全门。
