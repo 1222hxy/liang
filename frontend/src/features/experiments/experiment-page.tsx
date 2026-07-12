@@ -416,29 +416,33 @@ export function ExperimentPage() {
     <WorkspacePage>
       <PageHeader title="新建回测实验" />
 
-      <div className="grid gap-[var(--page-gap)] xl:grid-cols-[13rem_minmax(0,1fr)]">
-        <aside className="space-y-1" aria-label="实验步骤">
-          {steps.map((item, index) => {
-            const Icon = item.icon
-            const available = index <= step
-            return (
-              <button
-                key={item.title}
-                type="button"
-                onClick={() => { if (available) setStep(index) }}
-                aria-current={index === step ? 'step' : undefined}
-                className={cn('flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors', index === step ? 'bg-accent text-accent-foreground' : available ? 'text-foreground hover:bg-muted' : 'cursor-default text-muted-foreground')}
-              >
-                <span className={cn('grid size-7 place-items-center rounded-md border', available && 'border-primary/20 bg-primary/10 text-primary')}><Icon className="size-3.5" /></span>
-                <span><strong className="block text-xs font-medium">{item.title}</strong><small className="text-[0.68rem] text-muted-foreground">{item.description}</small></span>
-              </button>
-            )
-          })}
-          <p className="px-2.5 pt-3 text-[0.68rem] leading-5 text-muted-foreground">浏览器只提交不可变研究快照；运行和风控由后端执行。</p>
+      <div className="grid min-w-0 gap-[var(--page-gap)] xl:grid-cols-[13rem_minmax(0,1fr)]">
+        <aside className="min-w-0 xl:sticky xl:top-20 xl:self-start" aria-label="实验步骤">
+          <p className="mb-2 text-xs font-medium text-muted-foreground xl:hidden">步骤 {step + 1} / {steps.length}</p>
+          <ol className="flex gap-2 overflow-x-auto pb-2 xl:block xl:space-y-1 xl:overflow-visible xl:pb-0">
+            {steps.map((item, index) => {
+              const Icon = item.icon
+              const available = index <= step
+              return (
+                <li key={item.title} className="min-w-[8.5rem] flex-none xl:min-w-0">
+                  <button
+                    type="button"
+                    disabled={!available}
+                    onClick={() => setStep(index)}
+                    aria-current={index === step ? 'step' : undefined}
+                    className={cn('flex h-full w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors disabled:cursor-default disabled:opacity-60', index === step ? 'bg-accent text-accent-foreground' : available ? 'text-foreground hover:bg-muted' : 'text-muted-foreground')}
+                  >
+                    <span className={cn('grid size-7 shrink-0 place-items-center rounded-md border', available && 'border-primary/20 bg-primary/10 text-primary')}><Icon className="size-3.5" /></span>
+                    <span className="min-w-0"><strong className="block truncate text-xs font-medium">{item.title}</strong><small className="hidden text-[0.68rem] text-muted-foreground xl:block">{item.description}</small></span>
+                  </button>
+                </li>
+              )
+            })}
+          </ol>
         </aside>
 
-        <form onSubmit={form.handleSubmit(submit)} className={cn('w-full', step === 0 && values.strategyMode === 'inline' ? 'max-w-4xl' : 'max-w-[var(--form-max-width)]')}>
-          <Card className="shadow-none">
+        <form onSubmit={form.handleSubmit(submit)} className={cn('w-full min-w-0 scroll-mt-20', step === 0 && values.strategyMode === 'inline' ? 'max-w-4xl' : 'max-w-[var(--form-max-width)]')}>
+          <Card className="overflow-visible shadow-none">
             <CardHeader className="border-b"><CardTitle className="text-base">{steps[step].title}</CardTitle><CardDescription>{steps[step].description}</CardDescription></CardHeader>
             <CardContent className="space-y-5">
               {step === 0 ? (
@@ -613,7 +617,7 @@ export function ExperimentPage() {
                 </div>
               ) : null}
             </CardContent>
-            <div className="flex items-center justify-between border-t px-[var(--card-padding)] pt-[var(--card-padding)]">
+            <div data-slot="experiment-actions" className="sticky bottom-0 z-10 flex items-center justify-between border-t bg-card/95 px-[var(--card-padding)] py-3 backdrop-blur-sm">
               <Button type="button" variant="ghost" disabled={step === 0} onClick={() => setStep(step - 1)}><ArrowLeft className="size-4" />上一步</Button>
               {step < 3 ? <Button type="button" onClick={next}>下一步<ArrowRight className="size-4" /></Button> : <Button type="submit" disabled={creating}>{creating ? '创建中…' : isValidation ? '创建验证任务' : '创建回测任务'}<FlaskConical className="size-4" /></Button>}
             </div>

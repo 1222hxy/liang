@@ -16,6 +16,7 @@ export interface NavigationItem {
   path: string
   icon: LucideIcon
   accent: 'green' | 'blue' | 'violet' | 'amber' | 'neutral'
+  section: 'research' | 'system'
 }
 
 export const navigationItems: NavigationItem[] = [
@@ -25,6 +26,7 @@ export const navigationItems: NavigationItem[] = [
     path: '/overview',
     icon: LayoutDashboard,
     accent: 'green',
+    section: 'research',
   },
   {
     title: '策略中心',
@@ -32,6 +34,7 @@ export const navigationItems: NavigationItem[] = [
     path: '/strategies',
     icon: BrainCircuit,
     accent: 'violet',
+    section: 'research',
   },
   {
     title: '回测实验',
@@ -39,6 +42,7 @@ export const navigationItems: NavigationItem[] = [
     path: '/experiments/new',
     icon: FlaskConical,
     accent: 'green',
+    section: 'research',
   },
   {
     title: '数据中心',
@@ -46,6 +50,7 @@ export const navigationItems: NavigationItem[] = [
     path: '/data',
     icon: Database,
     accent: 'blue',
+    section: 'research',
   },
   {
     title: '任务中心',
@@ -53,6 +58,7 @@ export const navigationItems: NavigationItem[] = [
     path: '/tasks',
     icon: ListChecks,
     accent: 'amber',
+    section: 'research',
   },
   {
     title: '报告中心',
@@ -60,6 +66,7 @@ export const navigationItems: NavigationItem[] = [
     path: '/reports',
     icon: BarChart3,
     accent: 'blue',
+    section: 'research',
   },
   {
     title: '系统设置',
@@ -67,6 +74,7 @@ export const navigationItems: NavigationItem[] = [
     path: '/settings',
     icon: Settings2,
     accent: 'neutral',
+    section: 'system',
   },
   {
     title: '主题中心',
@@ -74,10 +82,23 @@ export const navigationItems: NavigationItem[] = [
     path: '/themes',
     icon: Palette,
     accent: 'violet',
+    section: 'system',
   },
 ]
 
+export const navigationSections = [
+  { id: 'research', label: '研究' },
+  { id: 'system', label: '系统' },
+] as const
+
+export function isNavigationItemActive(item: NavigationItem, pathname: string): boolean {
+  const routePath = pathname.split(/[?#]/, 1)[0].replace(/\/+$/, '') || '/'
+  if (item.path === '/experiments/new') {
+    return routePath.startsWith('/experiments/')
+  }
+  return routePath === item.path || routePath.startsWith(`${item.path}/`)
+}
+
 export function navigationForPath(pathname: string): NavigationItem {
-  if (pathname.startsWith('/experiments/')) return navigationItems.find((item) => item.path === '/experiments/new') ?? navigationItems[0]
-  return navigationItems.find((item) => pathname.startsWith(item.path)) ?? navigationItems[0]
+  return navigationItems.find((item) => isNavigationItemActive(item, pathname)) ?? navigationItems[0]
 }

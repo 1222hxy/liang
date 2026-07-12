@@ -11,7 +11,7 @@ describe('workspace layout primitives', () => {
   it('renders a compact, accessible page summary', () => {
     const { container } = render(
       <WorkspacePage>
-        <PageHeader title="量化总览" meta="本地回测" />
+        <PageHeader title="量化总览" meta="本地回测" actions={<button type="button">新建实验</button>} />
         <SectionToolbar title="研究状态" actions={<button type="button">刷新</button>} />
         <StatTile icon={Activity} label="运行任务" value="3" hint="自动回测与验证任务" />
       </WorkspacePage>,
@@ -21,6 +21,8 @@ describe('workspace layout primitives', () => {
     expect(screen.getByRole('heading', { name: '量化总览' })).toHaveClass('text-xl')
     expect(screen.getByText('本地回测')).toHaveClass('text-xs')
     expect(screen.getByRole('heading', { name: '研究状态' })).toBeInTheDocument()
+    expect(container.querySelector('[data-slot="page-header-actions"]')).toHaveClass('w-full', 'sm:w-auto')
+    expect(container.querySelector('[data-slot="section-toolbar-actions"]')).toHaveClass('w-full', 'sm:w-auto')
     expect(container.querySelector('[data-stat-tile]')).toHaveClass('min-h-[var(--stat-height)]')
     expect(screen.getByText('自动回测与验证任务')).toHaveClass('sr-only')
   })

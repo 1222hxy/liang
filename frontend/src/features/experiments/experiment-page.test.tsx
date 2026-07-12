@@ -126,7 +126,7 @@ describe('experiment request builder', () => {
     })
     vi.stubGlobal('fetch', fetchMock)
     const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } })
-    render(
+    const { container } = render(
       <QueryClientProvider client={client}>
         <MemoryRouter initialEntries={['/experiments/new?strategy=runtime-ema-cross']}>
           <Routes>
@@ -138,8 +138,12 @@ describe('experiment request builder', () => {
     )
 
     expect(await screen.findAllByText('Runtime EMA Cross')).not.toHaveLength(0)
+    expect(screen.getByText('步骤 1 / 4')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /^数据/ })).toBeDisabled()
+    expect(container.querySelector('[data-slot="experiment-actions"]')).toHaveClass('sticky', 'bottom-0')
     await user.click(screen.getByRole('tab', { name: '稳健性验证' }))
     await user.click(screen.getByRole('button', { name: '下一步' }))
+    expect(screen.getByRole('button', { name: /^数据/ })).toHaveAttribute('aria-current', 'step')
     expect(await screen.findByLabelText('主标的')).toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: '下一步' }))
     expect(await screen.findByLabelText('初始资金')).toBeInTheDocument()
