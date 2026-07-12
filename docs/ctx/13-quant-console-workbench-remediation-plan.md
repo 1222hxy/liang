@@ -1,6 +1,6 @@
 # Quant Console 工作台整改计划（UI-A–UI-L）
 
-> 状态：**UI-A–UI-C 已完成；下一阶段 UI-D**
+> 状态：**UI-A–UI-F 已完成；下一阶段 UI-G**
 >
 > 基线提交：`c5bc653 feat(frontend): rebuild quantitative workbench in React`
 >
