@@ -1,6 +1,6 @@
 import { zodResolver } from '@hookform/resolvers/zod'
 import { ArrowLeft, ArrowRight, Check, Database, FlaskConical, Settings2 } from 'lucide-react'
-import { useMemo, useState } from 'react'
+import { useMemo, useRef, useState } from 'react'
 import { type Resolver, useForm } from 'react-hook-form'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { toast } from 'sonner'
@@ -135,6 +135,7 @@ function FieldError({ message }: { message?: string }) {
 
 export function ExperimentPage() {
   const navigate = useNavigate()
+  const submitLock = useRef(false)
   const [params] = useSearchParams()
   const strategiesQuery = useStrategiesQuery()
   const datasetsQuery = useDatasetsQuery()
@@ -217,6 +218,8 @@ export function ExperimentPage() {
   }
 
   async function submit(data: ExperimentValues) {
+    if (submitLock.current) return
+    submitLock.current = true
     const configSnapshot = buildExperimentSnapshot(data, selectedStrategy, selectedL1Dataset)
     try {
       const task = data.taskType === 'validation'
@@ -225,6 +228,7 @@ export function ExperimentPage() {
       toast.success(data.taskType === 'validation' ? '稳健性验证任务已创建。' : '回测任务已创建。')
       navigate(`/experiments/${encodeURIComponent(task.backtestId)}`)
     } catch (error) {
+      submitLock.current = false
       toast.error(error instanceof Error ? error.message : '实验创建失败。')
     }
   }

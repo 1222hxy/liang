@@ -3,6 +3,9 @@
 @import "shadcn/tailwind.css";
 @import "@fontsource-variable/geist";
 
+@source "./features/data";
+@source "./features/reports";
+
 @custom-variant dark (&:is(.dark *));
 
 @theme inline {

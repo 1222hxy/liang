@@ -42,7 +42,7 @@ Orchestration (Go)  ──启动/停止──▶  Backend (Python/FastAPI :8000)
 | `internal/manager/` | Go 编排共享包（`manager` `config` `port` `service` `proc_*`） |
 | `tests/` | pytest：`test_api` `test_engine` `test_backtest_helpers` `test_binance_data` |
 | `docs/system-design/` | **权威系统设计文档，深入前先读这里** |
-| `docs/ctx/12-delivery-plan-research-workbench-completion.md` | **当前实施计划**（阶段 0+A+B+C+D+E 已完成，下一阶段 F）：checkpoint/misfire → 验证前端；ctx/11（funding→合约闭环）已完成关闭 |
+| `docs/ctx/12-delivery-plan-research-workbench-completion.md` | 研究工作台后端阶段 0、A–F 与验证前端 G 已完成关闭；量化控制台 UI-A–UI-L 亦已按 `docs/ctx/13-quant-console-workbench-remediation-plan.md` 完成关闭 |
 | `config.toml` | 管理器配置（端口、启动命令） |
 
 ## 常用命令（Windows / bash shell）
@@ -107,6 +107,7 @@ Python 3.14/Windows 装 HftBacktest 的变通：`pip install numpy==2.4.6 numba=
 `09-futures-contract-ui.md` | 合约专属 UI 深度逆向：三种下单Tab/杠杆弹窗/TP-SL/仓位表12列/信息Tab/浮动交易条/复刻清单
 `09-futures-trading-page-analysis.md` | 同上页的后端视角：API 清单/WS 端点/数据结构/认证机制
 `10-futures-frontend-remediation.md` | **合约前端整改施工单**：11处"接空气"交互诊断/后端接口可用性表/逐组件差距/7阶段路线(下单闭环→仓位表→底部tab→InfoTab→盘口虚拟滚动→悬浮条→响应式)/不做清单
+`12-quant-console-frontend.md` | **新 React 前端（quant console）逐页设计报告**：路由/布局/数据接线/缺口/完成度；旧 Vue 前端已被其取代
 
 ## 省 token 的工作习惯（给用户 + 给我自己）
 

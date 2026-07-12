@@ -1,6 +1,6 @@
 # 研究工作台补全实施计划（阶段 0 + A–F）与验证套件前端设计
 
-> 状态：**阶段 0、A、B、C、D、E 已完成；下一阶段 F（2026-07-12）**
+> 状态：**阶段 0、A–G 已全部完成并关闭（2026-07-12）**
 >
 > 目标：把"个人量化策略研究工作台"从 ~85% 的策略编写层补到研究闭环可日常使用。
 > 阶段字母为**本文档局部命名空间**（与 ctx/11 的 A–F、doc 11 的 G–L 无关）。
@@ -160,10 +160,9 @@ Ruff 通过。
 
 ## 阶段 G：验证套件前端（可与 A–F 并行）
 
-现状：新 React 前端（`liang-quant-console`）报告详情页已有"稳健性验证"tab，
-`ValidationPanel` 为占位实现（平铺 key-value）；`lib/api` 已接
-`POST /api/backtests/validate` + SSE + `useValidateBacktestMutation`。
-本阶段 = 把占位换成真设计，**不需要后端改动**。
+实施状态：**已完成**。报告详情已提供稳健性验证入口与任务流，验证 tab 已实现评分卡、
+walk-forward、参数敏感性、蒙卡分布和成本敏感性五区证据；宽松 Zod 契约、组件测试及
+Desktop Chrome / Pixel 7 Playwright 工作流均已覆盖。
 
 ### G1 入口与任务流
 

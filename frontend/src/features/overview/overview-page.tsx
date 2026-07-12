@@ -80,7 +80,7 @@ export function OverviewPage() {
       </section>
 
       <section className="grid gap-[var(--section-gap)] xl:grid-cols-[minmax(0,1.6fr)_minmax(20rem,0.7fr)]">
-        <Card className="shadow-none">
+        <Card className="self-start shadow-none">
           <CardHeader>
             <SectionToolbar
               title="最近研究结果"

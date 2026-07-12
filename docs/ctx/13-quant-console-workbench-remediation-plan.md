@@ -1,6 +1,6 @@
 # Quant Console 工作台整改计划（UI-A–UI-L）
 
-> 状态：**UI-A–UI-J 已完成；下一阶段 UI-K**
+> 状态：**UI-A–UI-L 已全部完成并关闭；DevTools 验收通过（2026-07-12）**
 >
 > 基线提交：`c5bc653 feat(frontend): rebuild quantitative workbench in React`
 >
@@ -271,6 +271,8 @@ refactor(frontend): establish compact workbench layout
 
 ### 第二批提交门（UI-D–UI-F）
 
+实施状态：**已完成**。数据清单迁移为 TanStack Table，报告区间与删除语义修正，策略中心统一 Query 架构并压缩卡片密度。
+
 除四项 npm 门禁外，增加数据/报告/策略页面的排序、筛选、删除确认组件测试。通过后提交：
 
 ```text
@@ -339,6 +341,8 @@ refactor(frontend): compact research catalogs and tables
 - 事件超过上限时内存数据结构保持定长。
 
 ### 第三批提交门（UI-G–UI-H）
+
+实施状态：**已完成**。向导接入标准回测/稳健性验证/L1 真实契约，任务列表与详情贯通，SSE 具备退避重连、补读、去重与终态停止。
 
 执行四项 npm 门禁，并增加 fake stream 重连测试与创建实验→任务详情浏览器 smoke。通过后提交：
 
@@ -414,6 +418,8 @@ feat(frontend): tighten experiment and task workflows
 - 单标的报告不因多标的阶段未完成而被阻塞。
 
 ### 第四批提交门（UI-I–UI-J）
+
+实施状态：**已完成**。报告图表修正真实数据域、时间轴与盈亏语义，成交审计分页，五类验证证据工作区及报告复验入口落地。
 
 执行四项 npm 门禁，使用至少一份真实报告做人工数值核对，并跑价格图/验证页 E2E。通过后提交：
 
@@ -506,6 +512,8 @@ npm run build
 - 文档与代码一致。
 
 ### 第五批提交门（UI-K–UI-L）
+
+实施状态：**已完成**。设置与主题中心无死控件；compact 覆盖 Tabs/Dialog/Sheet；Playwright 桌面与移动共 20 项通过，并持续断言无 console error/warn、失败 HTTP 或异常网络失败；`cmdk`、`msw` 与零引用组件已清理；临时截图资产已删除。
 
 全部门禁通过后提交：
 
