@@ -316,31 +316,65 @@ def _reduce_only_preflight(
     reducible_quantity: Decimal,
 ) -> RiskPreflight:
     intent = request.intent
+    reducible = min(intent.quantity, reducible_quantity)
+    constraint_caps = tuple(
+        _QuantityCap(
+            constraint.rule_id,
+            constraint.quantity_limit,
+            GateReasonCode.HARD_RULE_BLOCKED,
+            True,
+            constraint.scope,
+            constraint.scope_id,
+            halt=constraint.halt,
+        )
+        for constraint in request.constraints
+    )
+    constrained = min(
+        (reducible, *(cap.quantity for cap in constraint_caps)),
+    )
     approved = _floor_to_step(
-        min(intent.quantity, reducible_quantity),
+        constrained,
         request.trading_rules.quantity_step,
     )
+    triggered_constraints = tuple(
+        cap for cap in constraint_caps if cap.quantity < reducible
+    )
+    reason_values = {
+        GateReasonCode.HARD_RULE_BLOCKED.value
+        for _ in triggered_constraints
+    }
     if approved == 0:
         outcome = GateDecision.REJECT
-        reasons = (GateReasonCode.NO_REDUCIBLE_POSITION.value,)
+        if reducible == 0:
+            reason_values.add(GateReasonCode.NO_REDUCIBLE_POSITION.value)
     elif approved < intent.quantity:
         outcome = GateDecision.CLIP
-        reasons = (GateReasonCode.REDUCE_CLAMP.value,)
+        if reducible < intent.quantity:
+            reason_values.add(GateReasonCode.REDUCE_CLAMP.value)
     else:
         outcome = GateDecision.PASS
-        reasons = ()
+    reasons = tuple(sorted(reason_values))
     result = _reason_result(
         policy,
         request,
         rule_id="gate.reduce-clamp",
         reason=(
             GateReasonCode.NO_REDUCIBLE_POSITION
-            if approved == 0
+            if reducible == 0
             else GateReasonCode.REDUCE_CLAMP
         ),
         hard_gate=True,
-        reject=approved == 0,
-        triggered=approved < intent.quantity,
+        reject=reducible == 0,
+        triggered=reducible < intent.quantity,
+    )
+    constraint_results = tuple(
+        _cap_result(
+            policy,
+            request,
+            cap,
+            opening_requested=reducible,
+        )
+        for cap in constraint_caps
     )
     unit_notional = (
         request.trading_rules.contract_multiplier * intent.reference_price
@@ -360,8 +394,14 @@ def _reduce_only_preflight(
         approved_risk_amount=Decimal(0),
         protection_plan_id=None,
         reason_codes=reasons,
-        decisive_rule_id=result.rule_id if result.triggered else None,
-        rule_results=(result,),
+        decisive_rule_id=(
+            sorted(cap.rule_id for cap in triggered_constraints)[0]
+            if triggered_constraints
+            else result.rule_id if result.triggered else None
+        ),
+        rule_results=tuple(
+            sorted((result, *constraint_results), key=lambda item: item.result_id)
+        ),
     )
 
 
@@ -497,6 +537,18 @@ def _quantity_caps(
     intent = request.intent
     snapshot = request.snapshot
     caps: list[_QuantityCap] = []
+    caps.extend(
+        _QuantityCap(
+            constraint.rule_id,
+            constraint.quantity_limit,
+            GateReasonCode.HARD_RULE_BLOCKED,
+            True,
+            constraint.scope,
+            constraint.scope_id,
+            halt=constraint.halt,
+        )
+        for constraint in request.constraints
+    )
     account_budget = _one_budget(
         budgets,
         scope=RiskScope.ACCOUNT,

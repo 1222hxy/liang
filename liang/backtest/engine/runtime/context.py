@@ -457,6 +457,7 @@ class RuntimeContext:
     symbol: str
     instrument_type: str
     params: dict[str, Any]
+    risk: Any | None = None
     state: StrategyState = field(default_factory=StrategyState)
     scheduler: RuntimeScheduler = field(default_factory=RuntimeScheduler)
     candidate_symbols: Sequence[str] = field(default_factory=tuple, repr=False)

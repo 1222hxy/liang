@@ -1853,6 +1853,23 @@ def test_futures_cancel_order_rejected_without_confirm():
     assert response.status_code == 400
 
 
+@pytest.mark.parametrize(
+    ("path", "payload"),
+    [
+        ("/api/futures/leverage", {"symbol": "BTCUSDT", "leverage": 5}),
+        (
+            "/api/futures/margin-type",
+            {"symbol": "BTCUSDT", "marginType": "ISOLATED"},
+        ),
+    ],
+)
+def test_futures_account_changes_require_confirm(path, payload):
+    response = TestClient(app).post(path, json=payload)
+
+    assert response.status_code == 400
+    assert "confirm=true" in response.json()["detail"]
+
+
 def test_normalize_futures_symbol_rules_extracts_min_notional():
     result = normalize_futures_symbol_rules(
         {

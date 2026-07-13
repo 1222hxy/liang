@@ -4,6 +4,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from liang.api import app
+from liang.futures_adapter import FuturesExchangeAdapter
 from liang.exchange import (
     LIVE_CONFIRMATION_PHRASE,
     ExchangeAdapterRegistry,
@@ -140,6 +141,80 @@ def test_demo_write_does_not_require_live_confirmation():
         confirmation=None,
         order_notional=None,
     )
+
+
+def test_live_futures_order_checks_current_venue_leverage_before_submit(monkeypatch):
+    class Response:
+        def data(self):
+            return [{"symbol": "BTCUSDT", "leverage": "20"}]
+
+    class RestApi:
+        def position_information_v3(self, *, symbol):
+            assert symbol == "BTCUSDT"
+            return Response()
+
+    class Client:
+        rest_api = RestApi()
+
+    placed = []
+    adapter = FuturesExchangeAdapter(
+        environment=TradingMode.LIVE,
+        safety=_live_safety(max_leverage=5),
+    )
+    monkeypatch.setattr(FuturesExchangeAdapter, "_client", lambda self: Client())
+    monkeypatch.setattr(
+        "liang.futures_adapter.place_futures_order",
+        lambda client, payload: placed.append((client, payload)),
+    )
+
+    with pytest.raises(LiveTradingDisabled, match="MAX_LEVERAGE"):
+        adapter.place_order(
+            {
+                "symbol": "BTCUSDT",
+                "side": "BUY",
+                "type": "LIMIT",
+                "quantity": 1,
+                "price": 100,
+            },
+            live_confirmation=LIVE_CONFIRMATION_PHRASE,
+        )
+
+    assert placed == []
+
+
+def test_live_margin_type_change_requires_flat_symbol_and_no_orders(monkeypatch):
+    class Response:
+        def __init__(self, value):
+            self._value = value
+
+        def data(self):
+            return self._value
+
+    class RestApi:
+        def current_all_open_orders(self, **kwargs):
+            return Response([])
+
+        def position_information_v3(self, **kwargs):
+            return Response([{"symbol": "BTCUSDT", "positionAmt": "0.25"}])
+
+        def change_margin_type(self, **kwargs):
+            raise AssertionError("unsafe margin change reached the venue")
+
+    class Client:
+        rest_api = RestApi()
+
+    adapter = FuturesExchangeAdapter(
+        environment=TradingMode.LIVE,
+        safety=_live_safety(),
+    )
+    monkeypatch.setattr(FuturesExchangeAdapter, "_client", lambda self: Client())
+
+    with pytest.raises(LiveTradingDisabled, match="flat position"):
+        adapter.change_margin_type(
+            symbol="BTCUSDT",
+            margin_type="ISOLATED",
+            live_confirmation=LIVE_CONFIRMATION_PHRASE,
+        )
 
 
 def test_default_registry_constructs_demo_adapters_without_network():

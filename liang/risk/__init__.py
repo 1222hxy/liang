@@ -86,6 +86,7 @@ from .gate import RiskGate
 from .gate_types import (
     GateReasonCode,
     InstrumentTradingRules,
+    RiskGateConstraint,
     RiskGatePlacement,
     RiskGateRequest,
     RiskOrderIntent,
@@ -158,6 +159,17 @@ from .strategy_api import (
     RiskStrategyPlacement,
     RiskStrategySession,
 )
+from .venue import (
+    ProtectionAllocation,
+    ProtectionPlanFact,
+    ProtectionReconciliation,
+    VenueCursor,
+    VenueFactDisposition,
+    VenueOrderFact,
+    VenuePositionFact,
+    VenueReconciliationResult,
+    VenueRiskReconciler,
+)
 
 
 __all__ = [
@@ -187,12 +199,15 @@ __all__ = [
     "PositionSide",
     "PositionRiskReconciliationEvent",
     "PositionRiskUpdate",
+    "ProtectionAllocation",
     "PriceSource",
     "ProtectionCapability",
     "ProtectionExecutionType",
     "ProtectionFailureAction",
     "ProtectionOwner",
     "ProtectionPlan",
+    "ProtectionPlanFact",
+    "ProtectionReconciliation",
     "ProtectionStatus",
     "ProtectionSupportLevel",
     "RISK_BACKEND_CAPABILITY_MATRIX",
@@ -226,6 +241,7 @@ __all__ = [
     "RiskEvaluation",
     "RiskEvidenceReport",
     "RiskGate",
+    "RiskGateConstraint",
     "RiskGateInputError",
     "RiskGatePlacement",
     "RiskGateRequest",
@@ -259,6 +275,12 @@ __all__ = [
     "RuleAggregation",
     "MetricRiskRule",
     "StrategyRiskProfile",
+    "VenueCursor",
+    "VenueFactDisposition",
+    "VenueOrderFact",
+    "VenuePositionFact",
+    "VenueReconciliationResult",
+    "VenueRiskReconciler",
     "capabilities_for",
     "aggregate_rule_results",
     "build_risk_ai_context",

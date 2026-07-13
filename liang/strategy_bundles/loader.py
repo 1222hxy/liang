@@ -298,6 +298,8 @@ class BundleStrategy(RuntimeStrategy):
         strategy_id: str,
         strategy_name: str,
         market: str,
+        risk_mode: str,
+        risk_clip_policy: str,
     ) -> None:
         self._namespace = namespace
         self._initialize = module.initialize
@@ -308,6 +310,8 @@ class BundleStrategy(RuntimeStrategy):
         self.id = strategy_id
         self.name = strategy_name
         self.market = market
+        self.risk_mode = risk_mode
+        self.risk_clip_policy = risk_clip_policy
         self._initialized = False
 
     def prepare(self, bars: list[dict[str, Any]]) -> None:
@@ -371,6 +375,8 @@ def load_bundle_strategy(
             strategy_id=strategy_id,
             strategy_name=strategy_name,
             market=market,
+            risk_mode=validation.manifest.risk.mode,
+            risk_clip_policy=validation.manifest.risk.clip_policy,
         )
     except Exception:
         namespace.close()

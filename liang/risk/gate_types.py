@@ -16,6 +16,7 @@ from .contracts import (
     RiskDecision,
     RiskMeasure,
     RiskMode,
+    RiskScope,
     RiskSnapshot,
     RuleResult,
 )
@@ -134,6 +135,7 @@ class RiskGateRequest:
     evaluation: RiskEvaluation
     intent: RiskOrderIntent
     trading_rules: InstrumentTradingRules
+    constraints: tuple["RiskGateConstraint", ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.snapshot, RiskSnapshot):
@@ -144,6 +146,35 @@ class RiskGateRequest:
             raise ValueError("intent must be RiskOrderIntent")
         if not isinstance(self.trading_rules, InstrumentTradingRules):
             raise ValueError("trading_rules must be InstrumentTradingRules")
+        if not isinstance(self.constraints, tuple) or any(
+            not isinstance(item, RiskGateConstraint) for item in self.constraints
+        ):
+            raise ValueError("constraints must contain RiskGateConstraint values")
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class RiskGateConstraint:
+    """Adapter/runtime fact that narrows quantity without becoming a second Gate."""
+
+    rule_id: str
+    quantity_limit: Decimal
+    scope: RiskScope
+    scope_id: str
+    halt: bool = False
+
+    def __post_init__(self) -> None:
+        _require_id(self.rule_id, "rule_id")
+        if (
+            not isinstance(self.quantity_limit, Decimal)
+            or not self.quantity_limit.is_finite()
+            or self.quantity_limit < 0
+        ):
+            raise ValueError("quantity_limit must be a non-negative finite Decimal")
+        if not isinstance(self.scope, RiskScope):
+            raise ValueError("scope must be RiskScope")
+        _require_id(self.scope_id, "scope_id")
+        if type(self.halt) is not bool:
+            raise ValueError("halt must be bool")
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -182,6 +213,7 @@ __all__ = [
     "GateReasonCode",
     "InstrumentTradingRules",
     "RiskGatePlacement",
+    "RiskGateConstraint",
     "RiskGateRequest",
     "RiskOrderIntent",
     "RiskPreflight",

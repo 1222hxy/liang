@@ -200,6 +200,7 @@ class FuturesLeverageRequest(BaseModel):
     symbol: str = "BTCUSDT"
     leverage: int = Field(default=20, ge=1, le=125)
     recv_window: int = Field(default=5000, alias="recvWindow")
+    confirm: bool = False
     live_confirmation: str | None = Field(default=None, alias="liveConfirmation")
 
 
@@ -207,6 +208,7 @@ class FuturesMarginTypeRequest(BaseModel):
     symbol: str = "BTCUSDT"
     margin_type: Literal["ISOLATED", "CROSSED"] = Field(alias="marginType")
     recv_window: int = Field(default=5000, alias="recvWindow")
+    confirm: bool = False
     live_confirmation: str | None = Field(default=None, alias="liveConfirmation")
 
 
@@ -1383,12 +1385,17 @@ def futures_cancel_all(request: FuturesCancelAllRequest) -> dict[str, Any]:
 
 @app.post("/api/futures/leverage")
 def futures_change_leverage(request: FuturesLeverageRequest) -> dict[str, Any]:
+    if not request.confirm:
+        raise HTTPException(
+            status_code=400,
+            detail="Futures leverage change refused without confirm=true.",
+        )
     try:
         adapter = _futures_adapter()
         adapter.validate_write(
             confirmation=request.live_confirmation,
             leverage=request.leverage,
-            reduces_exposure=True,
+            requires_order_notional=False,
         )
         return adapter.response_payload(
             adapter.change_leverage(
@@ -1404,11 +1411,16 @@ def futures_change_leverage(request: FuturesLeverageRequest) -> dict[str, Any]:
 
 @app.post("/api/futures/margin-type")
 def futures_change_margin_type(request: FuturesMarginTypeRequest) -> dict[str, Any]:
+    if not request.confirm:
+        raise HTTPException(
+            status_code=400,
+            detail="Futures margin-type change refused without confirm=true.",
+        )
     try:
         adapter = _futures_adapter()
         adapter.validate_write(
             confirmation=request.live_confirmation,
-            reduces_exposure=True,
+            requires_order_notional=False,
         )
         return adapter.response_payload(
             adapter.change_margin_type(
@@ -1433,7 +1445,7 @@ def futures_set_position_mode(request: FuturesPositionModeRequest) -> dict[str, 
         adapter = _futures_adapter()
         adapter.validate_write(
             confirmation=request.live_confirmation,
-            reduces_exposure=True,
+            requires_order_notional=False,
         )
         return adapter.response_payload(
             adapter.change_position_mode(

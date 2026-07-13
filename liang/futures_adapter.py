@@ -24,7 +24,11 @@ from typing import Any
 
 from .cli import to_jsonable
 from .exchange.modes import MarketType, TradingMode
-from .exchange.safety import LiveTradingSafety, reject_backtest_network_mode
+from .exchange.safety import (
+    LiveTradingDisabled,
+    LiveTradingSafety,
+    reject_backtest_network_mode,
+)
 from .futures_gateway import (
     FUTURES_DEMO_REST_BASE_URL,
     FUTURES_CREDENTIAL_ENVS,
@@ -309,6 +313,7 @@ class FuturesExchangeAdapter:
         order_notional: float | None = None,
         leverage: float | None = None,
         reduces_exposure: bool = False,
+        requires_order_notional: bool = True,
     ) -> None:
         self.safety.validate_write(
             self.mode,
@@ -316,6 +321,7 @@ class FuturesExchangeAdapter:
             order_notional=order_notional,
             leverage=leverage,
             reduces_exposure=reduces_exposure,
+            requires_order_notional=requires_order_notional,
         )
 
     # --- signed account/position/order reads ---------------------------------
@@ -333,8 +339,9 @@ class FuturesExchangeAdapter:
         rows = rows if isinstance(rows, list) else []
         return [normalize_futures_position(item) for item in rows]
 
-    def open_orders(self, *, symbol: str) -> list[dict[str, Any]]:
-        rows = to_jsonable(self._client().rest_api.current_all_open_orders(symbol=symbol).data())
+    def open_orders(self, *, symbol: str | None = None) -> list[dict[str, Any]]:
+        kwargs = {"symbol": symbol} if symbol else {}
+        rows = to_jsonable(self._client().rest_api.current_all_open_orders(**kwargs).data())
         rows = rows if isinstance(rows, list) else []
         return [normalize_futures_order(item) for item in rows]
 
@@ -408,13 +415,23 @@ class FuturesExchangeAdapter:
             if quantity is not None and reference_price is not None
             else None
         )
+        reduces_exposure = _truthy(payload.get("reduce_only")) or _truthy(
+            payload.get("close_position")
+        )
         self.validate_write(
             confirmation=live_confirmation,
             order_notional=notional,
-            reduces_exposure=_truthy(payload.get("reduce_only"))
-            or _truthy(payload.get("close_position")),
+            reduces_exposure=reduces_exposure,
         )
-        return place_futures_order(self._client(), payload)
+        client = self._client()
+        if self.mode is TradingMode.LIVE and not reduces_exposure:
+            leverage = _current_symbol_leverage(client, payload.get("symbol"))
+            self.validate_write(
+                confirmation=live_confirmation,
+                order_notional=notional,
+                leverage=leverage,
+            )
+        return place_futures_order(client, payload)
 
     def cancel_order(
         self,
@@ -453,9 +470,12 @@ class FuturesExchangeAdapter:
         self.validate_write(
             confirmation=live_confirmation,
             leverage=leverage,
-            reduces_exposure=True,
+            requires_order_notional=False,
         )
-        return self._client().rest_api.change_initial_leverage(
+        client = self._client()
+        if self.mode is TradingMode.LIVE:
+            _require_no_open_orders(client, symbol=symbol)
+        return client.rest_api.change_initial_leverage(
             symbol=symbol,
             leverage=leverage,
             recv_window=recv_window,
@@ -469,8 +489,15 @@ class FuturesExchangeAdapter:
         recv_window: int | None = None,
         live_confirmation: str | None = None,
     ) -> Any:
-        self.validate_write(confirmation=live_confirmation, reduces_exposure=True)
-        return self._client().rest_api.change_margin_type(
+        self.validate_write(
+            confirmation=live_confirmation,
+            requires_order_notional=False,
+        )
+        client = self._client()
+        if self.mode is TradingMode.LIVE:
+            _require_no_open_orders(client, symbol=symbol)
+            _require_flat_positions(client, symbol=symbol)
+        return client.rest_api.change_margin_type(
             symbol=symbol,
             margin_type=margin_type,
             recv_window=recv_window,
@@ -483,8 +510,15 @@ class FuturesExchangeAdapter:
         recv_window: int | None = None,
         live_confirmation: str | None = None,
     ) -> Any:
-        self.validate_write(confirmation=live_confirmation, reduces_exposure=True)
-        return self._client().rest_api.change_position_mode(
+        self.validate_write(
+            confirmation=live_confirmation,
+            requires_order_notional=False,
+        )
+        client = self._client()
+        if self.mode is TradingMode.LIVE:
+            _require_no_open_orders(client)
+            _require_flat_positions(client)
+        return client.rest_api.change_position_mode(
             dual_side_position=("true" if dual_side_position else "false"),
             recv_window=recv_window,
         )
@@ -494,3 +528,54 @@ def _truthy(value: Any) -> bool:
     if isinstance(value, str):
         return value.strip().lower() in {"1", "true", "yes", "on"}
     return bool(value)
+
+
+def _current_symbol_leverage(client: Any, symbol: Any) -> float:
+    normalized = str(symbol or "").strip().upper()
+    if not normalized:
+        raise LiveTradingDisabled("Live opening orders require a symbol for leverage validation.")
+    payload = to_jsonable(
+        client.rest_api.position_information_v3(symbol=normalized).data()
+    )
+    rows = payload if isinstance(payload, list) else [payload]
+    leverages = [
+        value
+        for row in rows
+        if isinstance(row, dict)
+        and str(row.get("symbol") or normalized).upper() == normalized
+        and (value := _optional_float(row.get("leverage"))) is not None
+        and value > 0
+    ]
+    if not leverages:
+        raise LiveTradingDisabled(
+            "Live opening order refused: current venue leverage is unavailable."
+        )
+    return max(leverages)
+
+
+def _require_no_open_orders(client: Any, *, symbol: str | None = None) -> None:
+    kwargs = {"symbol": str(symbol).upper()} if symbol else {}
+    payload = to_jsonable(client.rest_api.current_all_open_orders(**kwargs).data())
+    rows = payload if isinstance(payload, list) else []
+    if rows:
+        scope = f" for {str(symbol).upper()}" if symbol else ""
+        raise LiveTradingDisabled(
+            f"Live account change requires no open orders{scope}."
+        )
+
+
+def _require_flat_positions(client: Any, *, symbol: str | None = None) -> None:
+    kwargs = {"symbol": str(symbol).upper()} if symbol else {}
+    payload = to_jsonable(client.rest_api.position_information_v3(**kwargs).data())
+    rows = payload if isinstance(payload, list) else []
+    nonflat = [
+        row
+        for row in rows
+        if isinstance(row, dict)
+        and abs(_optional_float(row.get("positionAmt")) or 0.0) > 0
+    ]
+    if nonflat:
+        scope = f" for {str(symbol).upper()}" if symbol else ""
+        raise LiveTradingDisabled(
+            f"Live account change requires a flat position{scope}."
+        )

@@ -63,6 +63,7 @@ class LiveTradingSafety:
         order_notional: float | None = None,
         leverage: float | None = None,
         reduces_exposure: bool = False,
+        requires_order_notional: bool = True,
     ) -> None:
         if mode is not TradingMode.LIVE:
             return
@@ -71,7 +72,7 @@ class LiveTradingSafety:
             raise LiveTradingDisabled(
                 "Live write refused: liveConfirmation must contain the configured confirmation phrase."
             )
-        if not reduces_exposure and order_notional is None:
+        if requires_order_notional and not reduces_exposure and order_notional is None:
             raise LiveTradingDisabled(
                 "Live opening orders require an explicit calculable order notional."
             )

@@ -36,6 +36,7 @@ from liang.risk import (
     RiskBudgetSnapshot,
     RiskCostPolicy,
     RiskGate,
+    RiskGateConstraint,
     RiskGateRequest,
     RiskLedger,
     RiskMeasure,
@@ -559,6 +560,43 @@ def test_reduce_only_clamp_overrides_all_or_none_without_reversal():
     assert decision.outcome is GateDecision.CLIP
     assert decision.approved_quantity == D("3")
     assert decision.reserved_risk_amount == 0
+
+
+def test_reduce_only_cannot_bypass_runtime_hard_constraint():
+    policy = _policy()
+    snapshot = _snapshot(long_quantity="5")
+    gate, ledger = _gate(policy, snapshot)
+    request = _request(
+        policy,
+        snapshot,
+        suffix="reduce-runtime-block",
+        quantity="4",
+        side=OrderSide.SELL,
+        reduce_only=True,
+    )
+    request = replace(
+        request,
+        constraints=(
+            RiskGateConstraint(
+                rule_id="runtime.constraint.close-quantity-exceeds-position",
+                quantity_limit=D("0"),
+                scope=RiskScope.ORDER,
+                scope_id=request.intent.intent_id,
+            ),
+        ),
+    )
+
+    placement = gate.evaluate_and_reserve(
+        request,
+        decision_id="decision-reduce-runtime-block",
+        reservation_event_id="event-reduce-runtime-block-unused",
+    )
+
+    assert placement.decision.outcome is GateDecision.REJECT
+    assert placement.decision.approved_quantity == 0
+    assert GateReasonCode.HARD_RULE_BLOCKED.value in placement.decision.reason_codes
+    assert placement.reservation_event is None
+    assert ledger.events() == ()
 
 
 def test_reversal_is_clamped_to_flat_or_rejected_for_all_or_none():

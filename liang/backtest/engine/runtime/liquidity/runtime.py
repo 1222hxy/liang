@@ -3,13 +3,34 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
+from decimal import Decimal
 from typing import Any, Callable, Iterable
+
+from liang.risk import (
+    ClipPolicy,
+    ExecutionBackend,
+    InstrumentTradingRules,
+    OrderLifecycleStatus,
+    OrderSide,
+    PositionSide,
+    RiskMode,
+)
 
 from ...broker import CostModel, ExchangeRules
 from ..contracts import AccountRead, OrderGatewayLike, PositionRead
 from ..context import OrdersFacade, RuntimeContext
 from ..dispatcher import RuntimeEventDispatcher
 from ..providers import DataProvider
+from ..risk_gate import (
+    RuntimeRiskAccountFacts,
+    RuntimeRiskFacts,
+    RuntimeRiskGateController,
+    RuntimeRiskLimits,
+    RuntimeRiskPositionFacts,
+    decimal_from_number,
+    positive_limit,
+    resolve_strategy_risk_settings,
+)
 from ..types import (
     AccountType,
     AccountView,
@@ -311,11 +332,37 @@ class EventOrderGateway(OrderGatewayLike):
         precision: InstrumentPrecision,
         account: ObservedFuturesAccount,
         config: L1EngineConfig,
+        *,
+        risk_controller: RuntimeRiskGateController | None = None,
+        strategy_id: str = "runtime-strategy",
+        risk_mode: RiskMode = RiskMode.GUARDRAIL_ONLY,
+        clip_policy: ClipPolicy = ClipPolicy.ALL_OR_NONE,
     ) -> None:
         self._symbol = str(symbol).upper()
         self._precision = precision
         self._account = account
         self._config = config
+        canonical_limits = clip_policy is ClipPolicy.AUTO
+        account_limit = positive_limit(config.initial_capital)
+        self._compatibility_constraints_only = not canonical_limits
+        self._risk_controller = risk_controller or RuntimeRiskGateController(
+            backend=ExecutionBackend.L1,
+            symbols=(self._symbol,),
+            strategy_id=strategy_id,
+            risk_mode=risk_mode,
+            clip_policy=clip_policy,
+            limits=RuntimeRiskLimits(
+                max_leverage=Decimal(1),
+                max_open_orders=1_000_000,
+                max_order_notional=(account_limit if canonical_limits else positive_limit(None)),
+                max_symbol_notional=(account_limit if canonical_limits else positive_limit(None)),
+                max_account_notional=(account_limit if canonical_limits else positive_limit(None)),
+                dynamic_account_budget=(account_limit if canonical_limits else positive_limit(None)),
+                dynamic_strategy_budget=(account_limit if canonical_limits else positive_limit(None)),
+                dynamic_symbol_budget=(account_limit if canonical_limits else positive_limit(None)),
+            ),
+        )
+        self.risk_context = self._risk_controller.context
         self._matcher = L1ObservedLiquidityMatcher(config.visible_queue_multiplier)
         self._latency = EventLatencyModel(config.submit_latency_ms, config.cancel_latency_ms)
         self._state = MatchingState()
@@ -388,8 +435,9 @@ class EventOrderGateway(OrderGatewayLike):
             else requested_quantity
         )
         intent = replace(intent, quantity=canonical_quantity)
+        blocking_reason = ""
         if not reason:
-            reason = self._validate_backend_intent(
+            blocking_reason = self._validate_backend_intent(
                 intent,
                 reference_price=reference_price,
             )
@@ -409,6 +457,68 @@ class EventOrderGateway(OrderGatewayLike):
                 )
             except ValueError as exc:
                 reason = f"price-not-aligned:{exc}"
+        if not reason:
+            gate_price = intent.price or reference_price
+            has_gate_price = gate_price is not None and gate_price > 0
+            if not has_gate_price:
+                gate_price = 1.0
+                if not self._compatibility_constraints_only and not blocking_reason:
+                    blocking_reason = "reference-price-unavailable"
+            runtime_facts = self._runtime_risk_facts(
+                now=now,
+                mark_price=float(gate_price),
+            )
+            if self._compatibility_constraints_only:
+                runtime_facts = replace(
+                    runtime_facts,
+                    account=replace(
+                        runtime_facts.account,
+                        equity=positive_limit(None),
+                        wallet_balance=positive_limit(None),
+                        available_balance=positive_limit(None),
+                        initial_margin=Decimal(0),
+                        maintenance_margin=Decimal(0),
+                    ),
+                    positions=(
+                        runtime_facts.positions
+                        if intent.reduce_only or intent.close_position
+                        else ()
+                    ),
+                )
+            try:
+                authorization = self._risk_controller.authorize(
+                    engine_order_id=eid,
+                    client_order_id=cid,
+                    symbol=self._symbol,
+                    side=OrderSide(intent.side),
+                    position_side=PositionSide(intent.position_side),
+                    quantity=decimal_from_number(canonical_quantity),
+                    reference_price=decimal_from_number(gate_price),
+                    leverage=Decimal(1),
+                    reduce_only=bool(intent.reduce_only or intent.close_position),
+                    liquidity_quantity_limit=decimal_from_number(canonical_quantity),
+                    trading_rules=self._risk_trading_rules(
+                        enforce_min_notional=has_gate_price,
+                    ),
+                    facts=runtime_facts,
+                    audit_reason=(intent.tags[0] if intent.tags else "runtime-order"),
+                    blocking_reason=blocking_reason,
+                )
+            except Exception as exc:
+                reason = f"risk-engine-error:{type(exc).__name__}"
+            else:
+                if not authorization.accepted:
+                    reason = authorization.reason or "risk-rejected"
+                elif authorization.approved_quantity < decimal_from_number(
+                    canonical_quantity
+                ):
+                    quantity_lots = self._precision.quantity_to_lots(
+                        authorization.approved_quantity
+                    )
+                    canonical_quantity = float(
+                        self._precision.lots_to_decimal(quantity_lots)
+                    )
+                    intent = replace(intent, quantity=canonical_quantity)
         view = OrderView(
             client_order_id=cid,
             symbol=intent.symbol or self._symbol,
@@ -556,6 +666,85 @@ class EventOrderGateway(OrderGatewayLike):
                     quantity=view.executed_qty or view.orig_qty, reason="end-of-data",
                     order_view=snapshot_order_view(view),
                 ))
+                self._record_risk_state(view, now)
+
+    def _runtime_risk_facts(
+        self,
+        *,
+        now: int,
+        mark_price: float,
+    ) -> RuntimeRiskFacts:
+        now_ms = _risk_time_ms(now)
+        latest_snapshot = self._risk_controller.latest_snapshot
+        if latest_snapshot is not None:
+            now_ms = max(now_ms, latest_snapshot.generated_at_ms)
+        mark = positive_limit(mark_price, fallback=Decimal("0.00000001"))
+        positions = tuple(
+            RuntimeRiskPositionFacts(
+                symbol=self._symbol,
+                quantity=decimal_from_number(position.quantity),
+                mark_price=mark,
+                updated_at_ms=now_ms,
+            )
+            for position in self._account.positions.values()
+        )
+        equity = decimal_from_number(self._account.equity(float(mark)))
+        gross = sum(
+            (abs(position.quantity) * mark for position in positions),
+            Decimal(0),
+        )
+        return RuntimeRiskFacts(
+            account=RuntimeRiskAccountFacts(
+                equity=equity,
+                wallet_balance=decimal_from_number(self._account.wallet_balance),
+                available_balance=max(equity - gross, Decimal(0)),
+                initial_margin=gross,
+                maintenance_margin=Decimal(0),
+                updated_at_ms=now_ms,
+                reconciled=True,
+            ),
+            positions=positions,
+            event_time_ms=now_ms,
+        )
+
+    def _risk_trading_rules(
+        self,
+        *,
+        enforce_min_notional: bool,
+    ) -> InstrumentTradingRules:
+        minimum_notional = (
+            positive_limit(
+                self._config.rules.min_notional,
+                fallback=Decimal("0.00000001"),
+            )
+            if enforce_min_notional
+            else Decimal("0.00000001")
+        )
+        return InstrumentTradingRules(
+            contract_multiplier=Decimal(1),
+            quantity_step=self._precision.lot_size,
+            minimum_quantity=self._precision.lot_size,
+            minimum_notional_amount=minimum_notional,
+        )
+
+    def _record_risk_state(self, view: OrderView, now: int) -> None:
+        status = OrderLifecycleStatus(view.status.value)
+        if view.status is OrderStatus.FILLED and view.executed_qty < view.orig_qty - 1e-12:
+            status = OrderLifecycleStatus.PARTIALLY_FILLED
+        self._risk_controller.record_order_state(
+            engine_order_id=view.engine_order_id,
+            status=status,
+            cumulative_filled_quantity=decimal_from_number(view.executed_qty),
+            occurred_at_ms=_risk_time_ms(now),
+            reconciliation_id="l1-runtime",
+        )
+
+    def _reconcile_risk_positions(self, *, now: int, mark_price: float) -> None:
+        self._risk_controller.reconcile_positions(
+            self._runtime_risk_facts(now=now, mark_price=mark_price),
+            complete=True,
+            reconciliation_id=f"l1-position:{self._sequence}:{now}",
+        )
 
     def _validate_backend_intent(
         self,
@@ -732,6 +921,8 @@ class EventOrderGateway(OrderGatewayLike):
         )
         self.fill_records.append(fill)
         self._fills_by_client_id.setdefault(fill.client_order_id, []).append(fill)
+        self._record_risk_state(view, view.updated_at)
+        self._reconcile_risk_positions(now=view.updated_at, mark_price=price)
         self.order_records.append({
             "engineOrderId": view.engine_order_id,
             "clientOrderId": view.client_order_id,
@@ -776,6 +967,7 @@ class EventOrderGateway(OrderGatewayLike):
             quantity=view.executed_qty or view.orig_qty, reason=reason,
             order_view=snapshot_order_view(view),
         ))
+        self._record_risk_state(view, view.updated_at)
 
     @staticmethod
     def _ticket(view: OrderView) -> OrderTicket:
@@ -810,12 +1002,22 @@ def run_l1_backtest(
     data = EventDataProvider(symbol, precision)
     account_provider = EventAccountProvider(account, config.cost)
     position_provider = EventPositionProvider(account, symbol)
-    gateway = EventOrderGateway(symbol, precision, account, config)
+    strategy_id, risk_mode, clip_policy = resolve_strategy_risk_settings(strategy)
+    gateway = EventOrderGateway(
+        symbol,
+        precision,
+        account,
+        config,
+        strategy_id=strategy_id,
+        risk_mode=risk_mode,
+        clip_policy=clip_policy,
+    )
     orders = OrdersFacade(gateway)
     ctx = RuntimeContext(
         data=data, account=account_provider, positions=position_provider,
         orders=orders, symbol=symbol, instrument_type="usdm_futures",
         params=getattr(strategy, "params", {}) or {},
+        risk=gateway.risk_context,
         candidate_symbols=(symbol,),
     )
     dispatcher = RuntimeEventDispatcher(
@@ -981,6 +1183,11 @@ def _stable_market_identity(
         (event.symbol, event.event_type, event.event_id),
         (event.exchange_ts_ns, event.local_receive_ts_ns, event.receive_seq),
     )
+
+
+def _risk_time_ms(value: int) -> int:
+    parsed = max(int(value), 0)
+    return parsed * 1000 if parsed < 10_000_000_000 else parsed
 
 
 __all__ = [

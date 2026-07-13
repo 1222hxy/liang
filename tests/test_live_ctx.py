@@ -81,6 +81,8 @@ class FakeAdapter:
         self.placed: list[dict[str, Any]] = []
         self.canceled: list[dict[str, Any]] = []
         self.cancel_all_calls: list[dict[str, Any]] = []
+        self.position_symbols: list[str | None] = []
+        self.open_order_symbols: list[str | None] = []
         self.kline_calls = 0
 
     async def klines(self, *, symbol, interval, limit=500):
@@ -103,12 +105,14 @@ class FakeAdapter:
         return self._account
 
     def positions(self, *, symbol=None):
+        self.position_symbols.append(symbol)
         return list(self._positions)
 
     def position_mode(self):
         return dict(self._position_mode)
 
-    def open_orders(self, *, symbol):
+    def open_orders(self, *, symbol=None):
+        self.open_order_symbols.append(symbol)
         return list(self._open_orders)
 
     def order_history(self, *, symbol, limit=100):
@@ -700,6 +704,69 @@ def test_session_sync_populates_ctx():
     # These are historical bars; closeTime proves all five are closed.
     assert len(ctx.data.bars()) == 5
     assert ctx.data.value("close") == 104.0
+
+
+def test_order_enabled_session_sync_requests_account_wide_risk_state():
+    adapter, session = _session(allow_orders=True)
+
+    asyncio.run(session.sync())
+
+    assert adapter.position_symbols == [None]
+    assert adapter.open_order_symbols == [None]
+
+
+def test_session_startup_venue_order_counts_toward_open_order_limit():
+    adapter = FakeAdapter(
+        klines_rows=_bars(5),
+        account={
+            "totalMarginBalance": "1000",
+            "totalWalletBalance": "1000",
+            "availableBalance": "1000",
+            "totalInitialMargin": "0",
+            "totalMaintMargin": "0",
+            "totalUnrealizedProfit": "0",
+            "assets": [],
+        },
+        positions=[],
+        open_orders=[{
+            "orderId": 77,
+            "clientOrderId": "preexisting-order",
+            "symbol": "BTCUSDT",
+            "side": "BUY",
+            "type": "LIMIT",
+            "status": "NEW",
+            "price": 90.0,
+            "quantity": 0.1,
+            "executedQuantity": 0.0,
+            "reduceOnly": False,
+            "closePosition": False,
+            "positionSide": "BOTH",
+            "updateTime": 1,
+        }],
+    )
+    session = LiveRuntimeSession(
+        "BTCUSDT",
+        adapter=adapter,
+        allow_orders=True,
+        risk_max_open_orders=1,
+    )
+
+    asyncio.run(session.sync())
+    ticket = session.order_gateway.place(
+        OrderIntent(
+            symbol="BTCUSDT",
+            side="BUY",
+            type="LIMIT",
+            quantity=0.1,
+            price=89.0,
+        ),
+        now=2,
+        reference_price=100.0,
+    )
+
+    assert ticket.accepted is False
+    assert ticket.reject_reason == "max-open-orders-exceeded"
+    assert adapter.placed == []
 
 
 def test_session_sync_restores_flat_position_leverage_and_margin_mode():

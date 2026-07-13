@@ -41,6 +41,7 @@ from .matching import BarMatcher
 from .orders import BacktestOrderGateway
 from .providers import AccountProvider, DataProvider, PositionProvider
 from .risk import BacktestRiskEngine
+from .risk_gate import resolve_strategy_risk_settings
 
 
 @dataclass
@@ -129,8 +130,19 @@ def run_runtime_backtest(bars: list[dict[str, Any]] | dict[str, list[dict[str, A
         max_total_notional=config.risk_max_total_notional,
         allow_short=config.market_type == "futures",
     )
-    gateway = BacktestOrderGateway(symbol, account, config.leverage, broker=broker,
-                                   matcher=matcher, latency=latency, risk=risk)
+    strategy_id, risk_mode, clip_policy = resolve_strategy_risk_settings(strategy)
+    gateway = BacktestOrderGateway(
+        symbol,
+        account,
+        config.leverage,
+        broker=broker,
+        matcher=matcher,
+        latency=latency,
+        risk=risk,
+        strategy_id=strategy_id,
+        risk_mode=risk_mode,
+        clip_policy=clip_policy,
+    )
     if checkpoint_state is not None:
         gateway.restore_state(checkpoint_state["orders"])
     instrument_type = "spot" if config.market_type == "spot" else "usdm_futures"
@@ -145,6 +157,7 @@ def run_runtime_backtest(bars: list[dict[str, Any]] | dict[str, list[dict[str, A
     ctx = RuntimeContext(
         data=data, account=account_prov, positions=pos_prov, orders=orders_facade,
         symbol=symbol, instrument_type=instrument_type, params=getattr(strategy, "params", {}) or {},
+        risk=gateway.risk_context,
         state=StrategyState(
             checkpoint_state["strategyState"]
             if checkpoint_state is not None
@@ -639,6 +652,7 @@ def _run_multi_runtime_backtest(
             account.set_maintenance_brackets(item, normalize_brackets(rows))
     if checkpoint_state is not None:
         restore_account(account, checkpoint_state["account"])
+    strategy_id, risk_mode, clip_policy = resolve_strategy_risk_settings(strategy)
     gateway = BacktestOrderGateway(
         primary, account, config.leverage, broker=brokers,
         matcher=BarMatcher(
@@ -654,6 +668,9 @@ def _run_multi_runtime_backtest(
             max_total_notional=config.risk_max_total_notional,
             allow_short=config.market_type == "futures",
         ),
+        strategy_id=strategy_id,
+        risk_mode=risk_mode,
+        clip_policy=clip_policy,
     )
     if checkpoint_state is not None:
         gateway.restore_state(checkpoint_state["orders"])
@@ -668,6 +685,7 @@ def _run_multi_runtime_backtest(
         data=data, account=account_prov, positions=pos_prov, orders=orders_facade,
         symbol=primary, instrument_type=instrument_type,
         params=getattr(strategy, "params", {}) or {},
+        risk=gateway.risk_context,
         state=StrategyState(
             checkpoint_state["strategyState"]
             if checkpoint_state is not None

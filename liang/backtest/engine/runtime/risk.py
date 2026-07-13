@@ -28,6 +28,8 @@ from .validation import (
 class RiskDecision:
     accepted: bool
     reason: str = ""
+    approved_quantity: float | None = None
+    canonical_decision: object | None = None
 
 
 class RiskEngine(Protocol):

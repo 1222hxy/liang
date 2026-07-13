@@ -21,6 +21,8 @@ import asyncio
 import time
 from typing import Any, Callable
 
+from liang.risk import ClipPolicy, ExecutionBackend, RiskMode
+
 from ..context import OrdersFacade, RuntimeContext
 from ..dispatcher import RuntimeEventDispatcher
 from ..risk import LiveRiskEngine
@@ -46,9 +48,15 @@ class LiveRuntimeSession:
                  risk_max_open_orders: int | None = 100,
                  risk_max_order_notional: float | None = None,
                  max_position_fraction: float = 1.0,
-                 max_total_exposure: float = 1.0) -> None:
+                 max_total_exposure: float = 1.0,
+                 strategy_id: str = "runtime-strategy",
+                 risk_mode: RiskMode = RiskMode.GUARDRAIL_ONLY,
+                 clip_policy: ClipPolicy = ClipPolicy.ALL_OR_NONE) -> None:
         self.symbol = str(symbol).upper()
-        self.environment = environment
+        normalized_environment = str(environment).strip().lower()
+        if normalized_environment not in {"demo", "live"}:
+            raise ValueError("live runtime environment must be demo or live")
+        self.environment = normalized_environment
         self._interval = interval
         self._klines_limit = klines_limit
         self._drop_unclosed = drop_unclosed
@@ -58,7 +66,7 @@ class LiveRuntimeSession:
             from liang.exchange import MarketType, configured_exchange_adapter
             adapter = configured_exchange_adapter(
                 MarketType.USDM_FUTURES,
-                mode=environment,
+                mode=self.environment,
             )
         if allow_orders:
             required = (
@@ -96,12 +104,21 @@ class LiveRuntimeSession:
             fee_maker=fee_maker,
             fee_taker=fee_taker,
             risk=risk_policy,
+            backend=(
+                ExecutionBackend.LIVE
+                if self.environment == "live"
+                else ExecutionBackend.DEMO
+            ),
+            strategy_id=strategy_id,
+            risk_mode=risk_mode,
+            clip_policy=clip_policy,
         )
         self._orders_facade = OrdersFacade(self._gateway)
         self._ctx = RuntimeContext(
             data=self._data, account=self._account, positions=self._positions,
             orders=self._orders_facade, symbol=self.symbol, instrument_type="usdm_futures",
             params=params or {},
+            risk=self._gateway.risk_context,
             candidate_symbols=(self.symbol,),
         )
         self._dispatcher = RuntimeEventDispatcher(
@@ -139,12 +156,12 @@ class LiveRuntimeSession:
             ),
             self._adapter.mark_price(symbol=self.symbol),
             asyncio.to_thread(self._adapter.account),
-            asyncio.to_thread(self._adapter.positions, symbol=self.symbol),
+            asyncio.to_thread(self._adapter.positions),
         ]
         if self.allow_orders:
             tasks.extend([
                 asyncio.to_thread(self._adapter.position_mode),
-                asyncio.to_thread(self._adapter.open_orders, symbol=self.symbol),
+                asyncio.to_thread(self._adapter.open_orders),
                 asyncio.to_thread(
                     self._adapter.order_history,
                     symbol=self.symbol,
@@ -201,6 +218,7 @@ class LiveRuntimeSession:
             self._account.snapshot(),
             self._positions.list(),
             position_configs=[position_view_from_dict(item) for item in positions],
+            observed_at=snapshot_now,
         )
         if not klines:
             return None
