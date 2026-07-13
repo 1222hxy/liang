@@ -20,6 +20,8 @@ in a later pass; the normalized dicts returned here are their single source.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from decimal import Decimal
+from threading import Lock
 from typing import Any
 
 from .cli import to_jsonable
@@ -38,6 +40,7 @@ from .futures_gateway import (
     futures_public_rest_gateway,
     place_futures_order,
 )
+from .risk import ExecutionBackend, GateDecision, RiskDecision, RiskOrderIntent
 
 
 def _optional_float(value: Any) -> float | None:
@@ -272,6 +275,8 @@ class FuturesExchangeAdapter:
     safety: LiveTradingSafety = field(default_factory=LiveTradingSafety.from_env)
     venue: str = field(default="binance", init=False)
     market: MarketType = field(default=MarketType.USDM_FUTURES, init=False)
+    _consumed_risk_decisions: set[str] = field(default_factory=set, init=False, repr=False)
+    _approval_lock: Lock = field(default_factory=Lock, init=False, repr=False)
 
     def __post_init__(self) -> None:
         self.environment = TradingMode.parse(self.environment)
@@ -402,6 +407,7 @@ class FuturesExchangeAdapter:
         *,
         live_confirmation: str | None = None,
         reference_price: float | None = None,
+        risk_approval: Any = None,
     ) -> Any:
         """Place an order from a pre-built /fapi/v1/order payload (snake_case keys)."""
         quantity = _optional_float(payload.get("quantity"))
@@ -423,14 +429,27 @@ class FuturesExchangeAdapter:
             order_notional=notional,
             reduces_exposure=reduces_exposure,
         )
-        client = self._client()
+        decision_id: str | None = None
         if self.mode is TradingMode.LIVE and not reduces_exposure:
+            decision_id = _validate_live_risk_approval(
+                risk_approval,
+                payload,
+                order_notional=notional,
+            )
+        client = self._client()
+        if decision_id is not None:
             leverage = _current_symbol_leverage(client, payload.get("symbol"))
             self.validate_write(
                 confirmation=live_confirmation,
                 order_notional=notional,
                 leverage=leverage,
             )
+            with self._approval_lock:
+                if decision_id in self._consumed_risk_decisions:
+                    raise LiveTradingDisabled(
+                        "Live opening order refused: canonical risk approval was already consumed."
+                    )
+                self._consumed_risk_decisions.add(decision_id)
         return place_futures_order(client, payload)
 
     def cancel_order(
@@ -551,6 +570,50 @@ def _current_symbol_leverage(client: Any, symbol: Any) -> float:
             "Live opening order refused: current venue leverage is unavailable."
         )
     return max(leverages)
+
+
+def _validate_live_risk_approval(
+    approval: Any,
+    payload: dict[str, Any],
+    *,
+    order_notional: float | None,
+) -> str:
+    decision = getattr(approval, "decision", None)
+    intent = getattr(approval, "intent", None)
+    accepted = getattr(approval, "accepted", False)
+    if (
+        accepted is not True
+        or not isinstance(decision, RiskDecision)
+        or not isinstance(intent, RiskOrderIntent)
+        or decision.outcome not in {GateDecision.PASS, GateDecision.CLIP}
+        or decision.backend is not ExecutionBackend.LIVE
+    ):
+        raise LiveTradingDisabled(
+            "Live opening order requires a canonical risk approval."
+        )
+    symbol = str(payload.get("symbol") or "").upper()
+    side = str(payload.get("side") or "").upper()
+    position_side = str(payload.get("position_side") or "BOTH").upper()
+    quantity = _optional_float(payload.get("quantity"))
+    if (
+        symbol != intent.symbol
+        or side != intent.side.value
+        or position_side != intent.position_side.value
+        or quantity is None
+        or Decimal(str(quantity)) != decision.approved_quantity
+    ):
+        raise LiveTradingDisabled(
+            "Live opening order differs from its canonical risk approval."
+        )
+    if order_notional is not None:
+        approved = decision.approved_notional_amount
+        observed = Decimal(str(order_notional))
+        tolerance = max(abs(approved), abs(observed), Decimal(1)) * Decimal("1E-12")
+        if abs(approved - observed) > tolerance:
+            raise LiveTradingDisabled(
+                "Live opening order notional differs from its canonical risk approval."
+            )
+    return decision.decision_id
 
 
 def _require_no_open_orders(client: Any, *, symbol: str | None = None) -> None:

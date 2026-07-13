@@ -15,7 +15,8 @@ adapter/environment layer and is never enabled here implicitly.
 
 from __future__ import annotations
 
-from dataclasses import replace
+from collections.abc import Mapping
+from dataclasses import asdict, replace
 from decimal import Decimal
 from typing import Any
 
@@ -30,7 +31,6 @@ from liang.risk import (
 )
 
 from ..contracts import OrderGatewayLike
-from ..risk import LiveRiskEngine, RiskDecision
 from ..risk_gate import (
     RuntimeRiskAccountFacts,
     RuntimeRiskFacts,
@@ -112,8 +112,12 @@ class LiveOrderGateway(OrderGatewayLike):
     def __init__(self, adapter: Any, symbol: str, *, dry_run: bool = True,
                  live_confirmation: str | None = None,
                  fee_maker: float = 0.0002, fee_taker: float = 0.0004,
-                 risk: LiveRiskEngine | None = None,
                  risk_controller: RuntimeRiskGateController | None = None,
+                 risk_limits: RuntimeRiskLimits | None = None,
+                 require_snapshot: bool = False,
+                 require_reference_price: bool = False,
+                 max_position_fraction: float | None = None,
+                 max_total_exposure: float | None = None,
                  backend: ExecutionBackend = ExecutionBackend.DEMO,
                  strategy_id: str = "runtime-strategy",
                  risk_mode: RiskMode = RiskMode.GUARDRAIL_ONLY,
@@ -124,53 +128,30 @@ class LiveOrderGateway(OrderGatewayLike):
         # method alone is not a sufficient dry-run boundary.
         self._adapter = None if dry_run else adapter
         self._symbol = str(symbol).upper()
+        self._backend = backend
         self._dry_run = dry_run
         self._live_confirmation = live_confirmation
         self._fee_maker = fee_maker
         self._fee_taker = fee_taker
-        configured_risk = risk if risk is not None else LiveRiskEngine()
-        self._supplemental_risk = (
-            None if isinstance(configured_risk, LiveRiskEngine) else configured_risk
-        )
-        self._static_risk = (
-            configured_risk
-            if isinstance(configured_risk, LiveRiskEngine)
-            else LiveRiskEngine()
-        )
-        canonical_limits = clip_policy is ClipPolicy.AUTO
+        self._require_snapshot = bool(require_snapshot)
+        self._require_reference_price = bool(require_reference_price)
+        self._max_position_fraction = max_position_fraction
+        self._max_total_exposure = max_total_exposure
+        self._kill_switch_active = False
+        self._kill_switch_reason = ""
+        self._restart_reconcile_required = False
         self._risk_controller = risk_controller or RuntimeRiskGateController(
             backend=backend,
             symbols=(self._symbol,),
             strategy_id=strategy_id,
             risk_mode=risk_mode,
             clip_policy=clip_policy,
-            limits=RuntimeRiskLimits(
-                max_leverage=(
-                    positive_limit(self._static_risk.max_leverage)
-                    if canonical_limits
-                    else Decimal("1000000")
-                ),
-                max_open_orders=(
-                    self._static_risk.max_open_orders
-                    if canonical_limits and self._static_risk.max_open_orders is not None
-                    else 1_000_000
-                ),
-                max_order_notional=(
-                    positive_limit(self._static_risk.max_order_notional)
-                    if canonical_limits
-                    else positive_limit(None)
-                ),
-                max_symbol_notional=positive_limit(None),
-                max_account_notional=positive_limit(None),
-                dynamic_account_budget=positive_limit(None),
-                dynamic_strategy_budget=positive_limit(None),
-                dynamic_symbol_budget=positive_limit(None),
-            ),
+            limits=risk_limits or RuntimeRiskLimits(),
         )
-        self._compatibility_constraints_only = not canonical_limits
         self.risk_context = self._risk_controller.context
         self._risk_account: AccountView | None = None
         self._risk_positions: list[PositionView] = []
+        self._risk_snapshot_observed_at_ms: int | None = None
         self._risk_snapshot_quantities: dict[str, float] = {}
         self._unabsorbed_execution_endpoints: dict[str, float] = {}
         self._eids = OrderIdGenerator("eng")
@@ -189,13 +170,68 @@ class LiveOrderGateway(OrderGatewayLike):
         self._leverage_by_symbol: dict[str, float] = {}
         self._margin_mode_by_symbol: dict[str, str] = {}
         self._config_updated_at: dict[str, int] = {}
+        self.risk_context.bind_preview(self._preview_risk)
 
     @property
     def dry_run(self) -> bool:
         return self._dry_run
 
+    @property
+    def kill_switch_active(self) -> bool:
+        return self._kill_switch_active
+
+    @property
+    def restart_reconcile_required(self) -> bool:
+        return self._restart_reconcile_required
+
+    def engage_kill_switch(self, reason: str) -> None:
+        self._kill_switch_active = True
+        self._kill_switch_reason = str(reason or "operator-kill-switch")
+
+    def reset_kill_switch(self) -> None:
+        if self._restart_reconcile_required:
+            raise RuntimeError("kill switch cannot reset before restart reconciliation")
+        self._kill_switch_active = False
+        self._kill_switch_reason = ""
+
+    def mark_restart_reconciled(self) -> None:
+        self._restart_reconcile_required = False
+
     def next_client_order_id(self) -> str:
         return self._cids.next()
+
+    def _preview_risk(self, value: Any):
+        intent = normalize_order_intent(value, symbol_fallback=self._symbol)
+        reference_hint = next(
+            (
+                item.mark_price or item.entry_price
+                for item in self._risk_positions
+                if str(item.symbol).upper() == self._symbol
+            ),
+            None,
+        )
+        reference = notional_reference_price(intent, reference_hint)
+        if not is_positive_finite(reference):
+            reference = 1.0
+        quantity = decimal_from_number(intent.quantity)
+        now_ms = (
+            self._risk_controller.latest_snapshot.generated_at_ms
+            if self._risk_controller.latest_snapshot is not None
+            else (self._risk_snapshot_observed_at_ms or 0)
+        )
+        return self._risk_controller.preview(
+            engine_order_id="runtime-preview-live",
+            symbol=self._symbol,
+            side=OrderSide(intent.side),
+            position_side=PositionSide(intent.position_side),
+            quantity=quantity,
+            reference_price=decimal_from_number(reference),
+            leverage=decimal_from_number(self.position_config(self._symbol).leverage),
+            reduce_only=bool(intent.reduce_only or intent.close_position),
+            liquidity_quantity_limit=quantity,
+            trading_rules=self._risk_trading_rules(),
+            facts=self._runtime_risk_facts(now=now_ms),
+        )
 
     def update_risk_snapshot(
         self,
@@ -233,6 +269,7 @@ class LiveOrderGateway(OrderGatewayLike):
         )
         if observed_at is not None:
             snapshot_time = max(snapshot_time, int(observed_at))
+        self._risk_snapshot_observed_at_ms = _risk_time_ms(snapshot_time)
         self._risk_controller.reconcile_positions(
             self._runtime_risk_facts(now=snapshot_time),
             complete=True,
@@ -321,41 +358,15 @@ class LiveOrderGateway(OrderGatewayLike):
             ):
                 blocking_reason = "position-snapshot-stale-after-fill"
             else:
-                engine_constraint = self._static_risk.evaluate(
+                blocking_reason = self._live_blocking_reason(
                     intent,
-                    symbol=self._symbol,
-                    account=self._risk_account,
-                    positions=self._risk_positions,
-                    open_orders=self.open_orders(),
                     reference_price=reference_price,
                     configured_leverage=position_config.leverage,
-                )
-                blocking_reason = (
-                    engine_constraint.reason or "risk-rejected"
-                    if not engine_constraint.accepted
-                    else ""
                 )
             gate_price = notional_reference_price(intent, reference_price)
             if gate_price is None or not is_positive_finite(gate_price):
                 gate_price = 1.0
             runtime_facts = self._runtime_risk_facts(now=now)
-            if self._compatibility_constraints_only:
-                runtime_facts = replace(
-                    runtime_facts,
-                    account=replace(
-                        runtime_facts.account,
-                        equity=positive_limit(None),
-                        wallet_balance=positive_limit(None),
-                        available_balance=positive_limit(None),
-                        initial_margin=Decimal(0),
-                        maintenance_margin=Decimal(0),
-                    ),
-                    positions=(
-                        runtime_facts.positions
-                        if intent.reduce_only or intent.close_position
-                        else ()
-                    ),
-                )
             authorization = self._risk_controller.authorize(
                 engine_order_id=eid,
                 client_order_id=cid,
@@ -364,11 +375,7 @@ class LiveOrderGateway(OrderGatewayLike):
                 position_side=PositionSide(intent.position_side),
                 quantity=decimal_from_number(intent.quantity),
                 reference_price=decimal_from_number(gate_price),
-                leverage=(
-                    Decimal("1000000")
-                    if self._compatibility_constraints_only
-                    else decimal_from_number(position_config.leverage)
-                ),
+                leverage=decimal_from_number(position_config.leverage),
                 reduce_only=bool(intent.reduce_only or intent.close_position),
                 liquidity_quantity_limit=decimal_from_number(intent.quantity),
                 trading_rules=self._risk_trading_rules(),
@@ -376,44 +383,25 @@ class LiveOrderGateway(OrderGatewayLike):
                 audit_reason=(intent.tags[0] if intent.tags else "runtime-order"),
                 blocking_reason=blocking_reason,
             )
-            decision = RiskDecision(
-                authorization.accepted,
-                authorization.reason,
-                approved_quantity=float(authorization.approved_quantity),
-                canonical_decision=authorization.decision,
-            )
-            if decision.accepted and self._supplemental_risk is not None:
-                supplemental = self._supplemental_risk.evaluate(
-                    intent,
-                    symbol=self._symbol,
-                    account=self._risk_account,
-                    positions=self._risk_positions,
-                    open_orders=self.open_orders(),
-                    reference_price=reference_price,
-                    configured_leverage=position_config.leverage,
-                )
-                if not isinstance(supplemental, RiskDecision):
-                    decision = RiskDecision(False, "risk-engine-invalid-decision")
-                elif not supplemental.accepted:
-                    decision = supplemental
-        except Exception as exc:  # defensive boundary for custom policies
-            decision = RiskDecision(False, f"risk-engine-error:{type(exc).__name__}")
-        if not isinstance(decision, RiskDecision):
-            decision = RiskDecision(False, "risk-engine-invalid-decision")
-        if not decision.accepted:
+        except Exception as exc:  # defensive boundary around risk facts and Gate
+            authorization = None
+            rejection_reason = f"risk-engine-error:{type(exc).__name__}"
+        else:
+            rejection_reason = authorization.reason
+        if authorization is None or not authorization.accepted:
             view = self._record(
                 cid,
                 eid,
                 intent,
                 OrderStatus.REJECTED,
                 now,
-                reject_reason=decision.reason or "risk-rejected",
+                reject_reason=rejection_reason or "risk-rejected",
             )
             self._emit(view, "REJECTED", now, view.reject_reason)
             return self._ticket(view)
 
-        if decision.approved_quantity is not None:
-            approved_quantity = max(float(decision.approved_quantity), 0.0)
+        if authorization.approved_quantity is not None:
+            approved_quantity = max(float(authorization.approved_quantity), 0.0)
             if approved_quantity < float(intent.quantity or 0.0) - 1e-12:
                 intent = replace(intent, quantity=approved_quantity)
                 payload = intent_to_futures_payload(intent, symbol_fallback=self._symbol)
@@ -439,14 +427,15 @@ class LiveOrderGateway(OrderGatewayLike):
         }
         self.submitted.append(audit)
         try:
-            if self._live_confirmation is None:
-                response = self._adapter.place_order(payload)
-            else:
-                response = self._adapter.place_order(
-                    payload,
+            submit_kwargs: dict[str, Any] = {}
+            if self._live_confirmation is not None:
+                submit_kwargs.update(
                     live_confirmation=self._live_confirmation,
                     reference_price=reference_price,
                 )
+            if self._backend is ExecutionBackend.LIVE:
+                submit_kwargs["risk_approval"] = authorization
+            response = self._adapter.place_order(payload, **submit_kwargs)
             venue_id = _extract_order_id(response)
             if venue_id is None:
                 view.status = OrderStatus.UNKNOWN
@@ -611,6 +600,127 @@ class LiveOrderGateway(OrderGatewayLike):
             return list(self._fills)
         return list(self._fills_by_client_id.get(client_order_id, ()))
 
+    def snapshot_state(self) -> dict[str, Any]:
+        """Return strict-JSON-compatible live order and reconciliation state."""
+        return {
+            "version": 1,
+            "symbol": self._symbol,
+            "backend": self._backend.value,
+            "dryRun": self._dry_run,
+            "idCounters": {
+                "engine": self._eids.snapshot(),
+                "client": self._cids.snapshot(),
+                "fill": self._fids.snapshot(),
+            },
+            "orders": [_snapshot_order_view(view) for view in self._orders.values()],
+            "events": [_snapshot_order_event(event) for event in self.events],
+            "fills": [asdict(fill) for fill in self._fills],
+            "submitted": [dict(item) for item in self.submitted],
+            "venueToClient": dict(sorted(self._venue_to_client.items())),
+            "venueUpdateTimes": dict(sorted(self._venue_update_times.items())),
+            "seenTradeKeys": sorted(self._seen_trade_keys),
+            "reportedAnomalies": [list(item) for item in sorted(self._reported_anomalies)],
+            "leverageBySymbol": dict(sorted(self._leverage_by_symbol.items())),
+            "marginModeBySymbol": dict(sorted(self._margin_mode_by_symbol.items())),
+            "configUpdatedAt": dict(sorted(self._config_updated_at.items())),
+            "riskSnapshotQuantities": dict(sorted(self._risk_snapshot_quantities.items())),
+            "unabsorbedExecutionEndpoints": dict(
+                sorted(self._unabsorbed_execution_endpoints.items())
+            ),
+            "riskSnapshotObservedAtMs": self._risk_snapshot_observed_at_ms,
+            "killSwitchActive": self._kill_switch_active,
+            "killSwitchReason": self._kill_switch_reason,
+            "risk": self._risk_controller.checkpoint_state(),
+        }
+
+    def restore_state(self, snapshot: Mapping[str, Any]) -> None:
+        """Restore local state and lock new risk until the venue is reconciled."""
+        state = dict(snapshot)
+        identity = (
+            state.get("version"),
+            state.get("symbol"),
+            state.get("backend"),
+            state.get("dryRun"),
+        )
+        expected = (1, self._symbol, self._backend.value, self._dry_run)
+        if identity != expected:
+            raise ValueError("live order checkpoint identity differs from this session")
+        counters = state.get("idCounters")
+        rows = state.get("orders")
+        if not isinstance(counters, Mapping) or not isinstance(rows, list):
+            raise ValueError("invalid live order checkpoint")
+
+        self._orders.clear()
+        for row in rows:
+            view = _restore_order_view(row)
+            if view.client_order_id in self._orders:
+                raise ValueError("duplicate client order id in live checkpoint")
+            self._orders[view.client_order_id] = view
+        self.events.clear()
+        self.events.extend(
+            _restore_order_event(row) for row in state.get("events") or []
+        )
+        self._fills.clear()
+        self._fills.extend(FillView(**dict(row)) for row in state.get("fills") or [])
+        self._fills_by_client_id.clear()
+        for fill in self._fills:
+            self._fills_by_client_id.setdefault(fill.client_order_id, []).append(fill)
+        self.submitted.clear()
+        self.submitted.extend(dict(item) for item in state.get("submitted") or [])
+        self._venue_to_client = {
+            str(key): str(value)
+            for key, value in dict(state.get("venueToClient") or {}).items()
+        }
+        self._venue_update_times = {
+            str(key): int(value)
+            for key, value in dict(state.get("venueUpdateTimes") or {}).items()
+        }
+        self._seen_trade_keys = {
+            str(item) for item in state.get("seenTradeKeys") or []
+        }
+        self._reported_anomalies = {
+            (str(item[0]), str(item[1]))
+            for item in state.get("reportedAnomalies") or []
+        }
+        self._leverage_by_symbol = {
+            str(key).upper(): float(value)
+            for key, value in dict(state.get("leverageBySymbol") or {}).items()
+        }
+        self._margin_mode_by_symbol = {
+            str(key).upper(): str(value)
+            for key, value in dict(state.get("marginModeBySymbol") or {}).items()
+        }
+        self._config_updated_at = {
+            str(key).upper(): int(value)
+            for key, value in dict(state.get("configUpdatedAt") or {}).items()
+        }
+        self._risk_snapshot_quantities = {
+            str(key).upper(): float(value)
+            for key, value in dict(state.get("riskSnapshotQuantities") or {}).items()
+        }
+        self._unabsorbed_execution_endpoints = {
+            str(key).upper(): float(value)
+            for key, value in dict(
+                state.get("unabsorbedExecutionEndpoints") or {}
+            ).items()
+        }
+        observed = state.get("riskSnapshotObservedAtMs")
+        self._risk_snapshot_observed_at_ms = (
+            None if observed is None else int(observed)
+        )
+        self._kill_switch_active = bool(state.get("killSwitchActive", False))
+        self._kill_switch_reason = str(state.get("killSwitchReason") or "")
+        risk = state.get("risk")
+        if not isinstance(risk, Mapping):
+            raise ValueError("live checkpoint is missing canonical risk state")
+        self._risk_controller.restore_state(risk)
+        self._eids.restore(int(counters.get("engine", 0)))
+        self._cids.restore(int(counters.get("client", 0)))
+        self._fids.restore(int(counters.get("fill", 0)))
+        self._risk_account = None
+        self._risk_positions = []
+        self._restart_reconcile_required = True
+
     def reconcile(
         self,
         *,
@@ -727,6 +837,18 @@ class LiveOrderGateway(OrderGatewayLike):
             filled=status is OrderStatus.FILLED,
         )
         self._remember_venue_update_time(view, row)
+        self._risk_controller.register_external_order(
+            engine_order_id=view.engine_order_id,
+            client_order_id=view.client_order_id,
+            venue_order_id=view.venue_order_id,
+            symbol=view.symbol,
+            side=OrderSide(view.side),
+            status=OrderLifecycleStatus(view.status.value),
+            quantity=decimal_from_number(view.orig_qty),
+            filled_quantity=decimal_from_number(view.executed_qty),
+            reduce_only=view.reduce_only or view.close_position,
+            occurred_at_ms=_risk_time_ms(now),
+        )
         self._emit(view, f"RECONCILED_{status.value}", now, "venue-order-adopted")
 
     def _record(self, cid: str, eid: str, intent: OrderIntent, status: OrderStatus, now: int,
@@ -795,12 +917,85 @@ class LiveOrderGateway(OrderGatewayLike):
             reconciliation_id=reconciliation_id,
         )
 
+    def _live_blocking_reason(
+        self,
+        intent: OrderIntent,
+        *,
+        reference_price: float | None,
+        configured_leverage: float,
+    ) -> str:
+        if intent.reduce_only or intent.close_position:
+            return ""
+        if self._kill_switch_active:
+            return "kill-switch-active"
+        if self._restart_reconcile_required:
+            return "restart-reconcile-required"
+        if self._require_snapshot and self._risk_account is None:
+            return "risk-snapshot-unavailable"
+        if not is_positive_finite(configured_leverage):
+            return "invalid-leverage"
+        if (
+            intent.leverage is not None
+            and abs(float(intent.leverage) - configured_leverage) > 1e-12
+        ):
+            return "leverage-mismatch"
+        price = notional_reference_price(intent, reference_price)
+        if not is_positive_finite(price):
+            if self._require_reference_price:
+                return "reference-price-unavailable"
+            return ""
+        if self._max_position_fraction is None and self._max_total_exposure is None:
+            return ""
+        account = self._risk_account
+        if account is None or not is_positive_finite(account.equity):
+            return "risk-snapshot-unavailable"
+        quantities: dict[str, float] = {}
+        marks: dict[str, float] = {}
+        for position in self._risk_positions:
+            symbol = str(position.symbol).upper()
+            quantities[symbol] = quantities.get(symbol, 0.0) + float(position.qty)
+            mark = position.mark_price or position.entry_price
+            if is_positive_finite(mark):
+                marks[symbol] = float(mark)
+        marks[self._symbol] = max(
+            marks.get(self._symbol, 0.0),
+            float(reference_price or 0.0),
+            float(price),
+        )
+        pending: dict[str, list[float]] = {}
+        for order in self.open_orders():
+            if order.reduce_only or order.close_position:
+                continue
+            remaining = max(float(order.orig_qty) - float(order.executed_qty), 0.0)
+            delta = remaining if order.side == "BUY" else -remaining
+            pending.setdefault(str(order.symbol).upper(), []).append(delta)
+        candidate = float(intent.quantity) * (1.0 if intent.side == "BUY" else -1.0)
+        pending.setdefault(self._symbol, []).append(candidate)
+        if any(symbol not in marks for symbol in set(quantities) | set(pending)):
+            return "mark-price-unavailable"
+        notionals = _worst_case_notionals(quantities, pending, marks)
+        equity = float(account.equity)
+        if (
+            self._max_position_fraction is not None
+            and notionals.get(self._symbol, 0.0)
+            > equity * self._max_position_fraction + 1e-12
+        ):
+            return "max-position-fraction-exceeded"
+        if (
+            self._max_total_exposure is not None
+            and sum(notionals.values())
+            > equity * self._max_total_exposure + 1e-12
+        ):
+            return "max-total-exposure-exceeded"
+        return ""
+
     def _runtime_risk_facts(self, *, now: int) -> RuntimeRiskFacts:
         now_ms = _risk_time_ms(now)
         latest_snapshot = self._risk_controller.latest_snapshot
         if latest_snapshot is not None:
             now_ms = max(now_ms, latest_snapshot.generated_at_ms)
         account = self._risk_account
+        observed_at_ms = self._risk_snapshot_observed_at_ms or now_ms
         if account is None:
             account_facts = RuntimeRiskAccountFacts(
                 equity=positive_limit(None),
@@ -808,8 +1003,8 @@ class LiveOrderGateway(OrderGatewayLike):
                 available_balance=positive_limit(None),
                 initial_margin=Decimal(0),
                 maintenance_margin=Decimal(0),
-                updated_at_ms=now_ms,
-                reconciled=not self._static_risk.require_snapshot,
+                updated_at_ms=observed_at_ms,
+                reconciled=not self._require_snapshot,
             )
         else:
             account_facts = RuntimeRiskAccountFacts(
@@ -818,7 +1013,7 @@ class LiveOrderGateway(OrderGatewayLike):
                 available_balance=decimal_from_number(account.available_balance),
                 initial_margin=decimal_from_number(max(account.initial_margin, 0.0)),
                 maintenance_margin=decimal_from_number(max(account.maint_margin, 0.0)),
-                updated_at_ms=now_ms,
+                updated_at_ms=observed_at_ms,
                 reconciled=True,
             )
         positions = tuple(
@@ -832,7 +1027,11 @@ class LiveOrderGateway(OrderGatewayLike):
                         fallback=Decimal("0.00000001"),
                     ),
                 ),
-                updated_at_ms=_risk_time_ms(item.updated_at or now),
+                updated_at_ms=(
+                    _risk_time_ms(item.updated_at)
+                    if item.updated_at
+                    else observed_at_ms
+                ),
             )
             for item in self._risk_positions
         )
@@ -1234,6 +1433,50 @@ def _row_time(row: dict[str, Any]) -> int:
         return int(value)
     except (TypeError, ValueError):
         return 0
+
+
+def _worst_case_notionals(
+    quantities: dict[str, float],
+    pending: dict[str, list[float]],
+    marks: dict[str, float],
+) -> dict[str, float]:
+    result: dict[str, float] = {}
+    for symbol in set(quantities) | set(pending):
+        current = quantities.get(symbol, 0.0)
+        deltas = pending.get(symbol, ())
+        lower = current + sum(min(delta, 0.0) for delta in deltas)
+        upper = current + sum(max(delta, 0.0) for delta in deltas)
+        result[symbol] = max(abs(lower), abs(upper)) * marks[symbol]
+    return result
+
+
+def _snapshot_order_view(view: OrderView) -> dict[str, Any]:
+    state = asdict(view)
+    state["status"] = view.status.value
+    return state
+
+
+def _restore_order_view(snapshot: Any) -> OrderView:
+    state = dict(snapshot)
+    state["status"] = OrderStatus(str(state["status"]))
+    return OrderView(**state)
+
+
+def _snapshot_order_event(event: OrderEvent) -> dict[str, Any]:
+    state = asdict(event)
+    state["status"] = event.status.value
+    state["order_view"] = (
+        None if event.order_view is None else _snapshot_order_view(event.order_view)
+    )
+    return state
+
+
+def _restore_order_event(snapshot: Any) -> OrderEvent:
+    state = dict(snapshot)
+    state["status"] = OrderStatus(str(state["status"]))
+    if state.get("order_view") is not None:
+        state["order_view"] = _restore_order_view(state["order_view"])
+    return OrderEvent(**state)
 
 
 def _risk_time_ms(value: int) -> int:

@@ -20,7 +20,6 @@ from liang.backtest.engine.runtime.matching import (
     MatchOutcome,
 )
 from liang.backtest.engine.runtime.orders import BacktestOrderGateway
-from liang.backtest.engine.runtime.risk import BacktestRiskEngine
 from liang.backtest.engine.runtime.types import OrderIntent, OrderStatus
 
 
@@ -262,7 +261,7 @@ def test_competing_spot_sells_cannot_mutate_account_into_a_short():
         account,
         leverage=1.0,
         broker=broker,
-        risk=BacktestRiskEngine(allow_short=False),
+        allow_short=False,
     )
     reduce_order = gateway.place(
         OrderIntent(
@@ -1123,7 +1122,7 @@ def test_fok_quantity_is_canonicalized_before_all_or_none_check():
     assert view.status == OrderStatus.FILLED
 
 
-def test_fok_flip_is_atomic_when_open_leg_fails_min_notional():
+def test_fok_flip_is_rejected_before_matching_by_canonical_gate():
     broker = Broker(
         ExchangeRules(tick_size=0.01, step_size=0.01, min_notional=10.0),
         CostModel(0.0, 0.0, "percent", 0.0),
@@ -1166,7 +1165,8 @@ def test_fok_flip_is_atomic_when_open_leg_fails_min_notional():
     gw.match(bars[2], broker, 2)
 
     view = gw.get(cid)
-    assert view.status == OrderStatus.EXPIRED
+    assert view.status == OrderStatus.REJECTED
+    assert view.reject_reason == "risk.gate.all_or_none"
     assert view.executed_qty == 0.0
     assert gw.fills(cid) == []
     assert account.position is not None

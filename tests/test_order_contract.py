@@ -3,7 +3,7 @@
 Acceptance (doc 09 §4.5 / 阶段5):
 - placing returns a *tracking ticket* immediately, carrying all three ids;
 - the final state comes from the event stream / OrderView, not the ticket;
-- every fill traces back to its order by engine_order_id (a flip books two);
+- every fill traces back to its order by engine_order_id;
 - ``estimate`` is a pure dry-run — no position, trade, or fill is booked.
 """
 
@@ -70,7 +70,7 @@ def test_fill_traces_back_to_ticket_by_engine_id():
     assert gw.get(ticket.client_order_id).status == OrderStatus.FILLED
 
 
-def test_flip_books_two_fills_under_one_engine_id():
+def test_all_or_none_gate_rejects_flip_before_matching():
     acc, gw, broker = _gateway()
     b0, b1, b2 = _bars([100, 100, 100])
     gw.place(OrderIntent(symbol="BTCUSDT", side="BUY", type="MARKET", quantity=10.0), now=b0["time"])
@@ -79,9 +79,10 @@ def test_flip_books_two_fills_under_one_engine_id():
                     now=b1["time"])
     gw.match(b2, broker, 2)
     fills = gw.fills(flip.client_order_id)
-    assert len(fills) == 2
-    assert {f.role for f in fills} == {"flip-close", "flip-open"}
-    assert {f.engine_order_id for f in fills} == {flip.engine_order_id}
+    assert flip.accepted is False
+    assert flip.reject_reason == "risk.gate.all_or_none"
+    assert fills == []
+    assert acc.position is not None and acc.position.quantity == 10.0
 
 
 def test_estimate_is_a_pure_dry_run():

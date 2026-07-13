@@ -434,6 +434,7 @@ def test_bar_touch_event_budget_is_shared():
 
 def test_cancel_effective_before_submit_prevents_late_activation():
     config = L1EngineConfig(
+        initial_capital=2_000.0,
         rules=ExchangeRules(1.0, 1.0, 0.0),
         submit_latency_ms=10.0,
         cancel_latency_ms=0.0,
@@ -441,7 +442,7 @@ def test_cancel_effective_before_submit_prevents_late_activation():
     gateway = EventOrderGateway(
         "BTCUSDT",
         InstrumentPrecision.from_values(1.0, 1.0),
-        ObservedFuturesAccount(1_000.0),
+        ObservedFuturesAccount(2_000.0),
         config,
     )
     gateway.advance_time(0)
@@ -496,8 +497,11 @@ def test_duplicate_client_order_id_does_not_replace_canonical_order():
     gateway = EventOrderGateway(
         "BTCUSDT",
         InstrumentPrecision.from_values(1.0, 1.0),
-        ObservedFuturesAccount(1_000.0),
-        L1EngineConfig(rules=ExchangeRules(1.0, 1.0, 0.0)),
+        ObservedFuturesAccount(2_000.0),
+        L1EngineConfig(
+            initial_capital=2_000.0,
+            rules=ExchangeRules(1.0, 1.0, 0.0),
+        ),
     )
     gateway.advance_time(0)
     first = gateway.place(

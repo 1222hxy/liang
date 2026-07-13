@@ -5,6 +5,7 @@ from fastapi.testclient import TestClient
 
 from liang.api import app
 from liang.futures_adapter import FuturesExchangeAdapter
+from liang.spot_adapter import SpotExchangeAdapter
 from liang.exchange import (
     LIVE_CONFIRMATION_PHRASE,
     ExchangeAdapterRegistry,
@@ -143,6 +144,20 @@ def test_demo_write_does_not_require_live_confirmation():
     )
 
 
+def test_live_spot_opening_cannot_bypass_gate_with_boolean_approval():
+    adapter = SpotExchangeAdapter(
+        mode=TradingMode.LIVE,
+        safety=_live_safety(),
+    )
+
+    with pytest.raises(LiveTradingDisabled, match="canonical risk approval"):
+        adapter.validate_write(
+            confirmation=LIVE_CONFIRMATION_PHRASE,
+            order_notional=100,
+            risk_approved=True,
+        )
+
+
 def test_live_futures_order_checks_current_venue_leverage_before_submit(monkeypatch):
     class Response:
         def data(self):
@@ -165,6 +180,10 @@ def test_live_futures_order_checks_current_venue_leverage_before_submit(monkeypa
     monkeypatch.setattr(
         "liang.futures_adapter.place_futures_order",
         lambda client, payload: placed.append((client, payload)),
+    )
+    monkeypatch.setattr(
+        "liang.futures_adapter._validate_live_risk_approval",
+        lambda approval, payload, order_notional: "decision-1",
     )
 
     with pytest.raises(LiveTradingDisabled, match="MAX_LEVERAGE"):
@@ -308,3 +327,44 @@ def test_api_live_futures_opening_market_order_fails_without_notional(monkeypatc
 
     assert response.status_code == 400
     assert "notional" in response.json()["detail"].lower()
+
+
+def test_api_live_futures_opening_order_requires_canonical_risk_approval(monkeypatch):
+    _configure_live_env(monkeypatch)
+    client = TestClient(app)
+
+    response = client.post(
+        "/api/futures/orders/place",
+        json={
+            "symbol": "BTCUSDT",
+            "side": "BUY",
+            "type": "LIMIT",
+            "quantity": 1,
+            "price": 100,
+            "confirm": True,
+            "liveConfirmation": LIVE_CONFIRMATION_PHRASE,
+        },
+    )
+
+    assert response.status_code == 400
+    assert "canonical risk approval" in response.json()["detail"].lower()
+
+
+def test_api_live_spot_opening_order_requires_canonical_risk_approval(monkeypatch):
+    _configure_live_env(monkeypatch)
+    client = TestClient(app)
+
+    response = client.post(
+        "/api/orders/place",
+        json={
+            "symbol": "BTCUSDT",
+            "side": "BUY",
+            "type": "MARKET",
+            "quoteOrderQty": 20,
+            "confirm": True,
+            "liveConfirmation": LIVE_CONFIRMATION_PHRASE,
+        },
+    )
+
+    assert response.status_code == 400
+    assert "canonical risk approval" in response.json()["detail"].lower()

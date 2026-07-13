@@ -342,9 +342,7 @@ class EventOrderGateway(OrderGatewayLike):
         self._precision = precision
         self._account = account
         self._config = config
-        canonical_limits = clip_policy is ClipPolicy.AUTO
         account_limit = positive_limit(config.initial_capital)
-        self._compatibility_constraints_only = not canonical_limits
         self._risk_controller = risk_controller or RuntimeRiskGateController(
             backend=ExecutionBackend.L1,
             symbols=(self._symbol,),
@@ -354,12 +352,12 @@ class EventOrderGateway(OrderGatewayLike):
             limits=RuntimeRiskLimits(
                 max_leverage=Decimal(1),
                 max_open_orders=1_000_000,
-                max_order_notional=(account_limit if canonical_limits else positive_limit(None)),
-                max_symbol_notional=(account_limit if canonical_limits else positive_limit(None)),
-                max_account_notional=(account_limit if canonical_limits else positive_limit(None)),
-                dynamic_account_budget=(account_limit if canonical_limits else positive_limit(None)),
-                dynamic_strategy_budget=(account_limit if canonical_limits else positive_limit(None)),
-                dynamic_symbol_budget=(account_limit if canonical_limits else positive_limit(None)),
+                max_order_notional=account_limit,
+                max_symbol_notional=account_limit,
+                max_account_notional=account_limit,
+                dynamic_account_budget=account_limit,
+                dynamic_strategy_budget=account_limit,
+                dynamic_symbol_budget=account_limit,
             ),
         )
         self.risk_context = self._risk_controller.context
@@ -379,6 +377,8 @@ class EventOrderGateway(OrderGatewayLike):
         self.fill_records: list[FillView] = []
         self._fills_by_client_id: dict[str, list[FillView]] = {}
         self.order_records: list[dict[str, Any]] = []
+        self._risk_reference_price = 0.0
+        self.risk_context.bind_preview(self._preview_risk)
 
     def advance_time(self, now_ns: int) -> None:
         self._now_ns = now_ns
@@ -460,31 +460,16 @@ class EventOrderGateway(OrderGatewayLike):
         if not reason:
             gate_price = intent.price or reference_price
             has_gate_price = gate_price is not None and gate_price > 0
+            if has_gate_price:
+                self._risk_reference_price = float(gate_price)
             if not has_gate_price:
                 gate_price = 1.0
-                if not self._compatibility_constraints_only and not blocking_reason:
+                if not blocking_reason:
                     blocking_reason = "reference-price-unavailable"
             runtime_facts = self._runtime_risk_facts(
                 now=now,
                 mark_price=float(gate_price),
             )
-            if self._compatibility_constraints_only:
-                runtime_facts = replace(
-                    runtime_facts,
-                    account=replace(
-                        runtime_facts.account,
-                        equity=positive_limit(None),
-                        wallet_balance=positive_limit(None),
-                        available_balance=positive_limit(None),
-                        initial_margin=Decimal(0),
-                        maintenance_margin=Decimal(0),
-                    ),
-                    positions=(
-                        runtime_facts.positions
-                        if intent.reduce_only or intent.close_position
-                        else ()
-                    ),
-                )
             try:
                 authorization = self._risk_controller.authorize(
                     engine_order_id=eid,
@@ -495,7 +480,7 @@ class EventOrderGateway(OrderGatewayLike):
                     quantity=decimal_from_number(canonical_quantity),
                     reference_price=decimal_from_number(gate_price),
                     leverage=Decimal(1),
-                    reduce_only=bool(intent.reduce_only or intent.close_position),
+                    reduce_only=self._is_reducing(intent),
                     liquidity_quantity_limit=decimal_from_number(canonical_quantity),
                     trading_rules=self._risk_trading_rules(
                         enforce_min_notional=has_gate_price,
@@ -634,8 +619,52 @@ class EventOrderGateway(OrderGatewayLike):
             slippage=0.0, is_maker=is_maker,
         )
 
+    def _preview_risk(self, value: Any):
+        intent = normalize_order_intent(value, symbol_fallback=self._symbol)
+        requested = self._resolved_quantity(intent)
+        lots = self._precision.quantity_to_lots(requested)
+        quantity = decimal_from_number(
+            self._precision.lots_to_decimal(lots) if lots > 0 else requested
+        )
+        reference = intent.price or self._risk_reference_price
+        has_reference = reference > 0
+        if not has_reference:
+            reference = 1.0
+        return self._risk_controller.preview(
+            engine_order_id="runtime-preview-l1",
+            symbol=self._symbol,
+            side=OrderSide(intent.side),
+            position_side=PositionSide(intent.position_side),
+            quantity=quantity,
+            reference_price=decimal_from_number(reference),
+            leverage=Decimal(1),
+            reduce_only=self._is_reducing(intent),
+            liquidity_quantity_limit=quantity,
+            trading_rules=self._risk_trading_rules(
+                enforce_min_notional=has_reference,
+            ),
+            facts=self._runtime_risk_facts(
+                now=self._now_ns // 1_000_000_000,
+                mark_price=float(reference),
+            ),
+        )
+
     def on_event(self, event: MarketEvent) -> MatchResult:
         self._now_ns = event.local_receive_ts_ns
+        if isinstance(event, BboUpdate):
+            self._risk_reference_price = float(
+                self._precision.ticks_to_decimal(
+                    (event.bid_price_ticks + event.ask_price_ticks) // 2
+                )
+            )
+        elif isinstance(event, (TradeTick, MarkPriceUpdate)):
+            self._risk_reference_price = float(
+                self._precision.ticks_to_decimal(event.price_ticks)
+            )
+        elif isinstance(event, BarClose):
+            self._risk_reference_price = float(
+                self._precision.ticks_to_decimal(event.close_ticks)
+            )
         commands = self._commands.drain(event.local_receive_ts_ns)
         self._state.execution_budget = self._event_execution_budget()
         try:

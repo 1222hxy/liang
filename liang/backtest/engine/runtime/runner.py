@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from decimal import Decimal
 from typing import Any, Callable
 
 from ..broker import Broker
@@ -40,8 +41,12 @@ from .latency import BarLatencyEngine
 from .matching import BarMatcher
 from .orders import BacktestOrderGateway
 from .providers import AccountProvider, DataProvider, PositionProvider
-from .risk import BacktestRiskEngine
-from .risk_gate import resolve_strategy_risk_settings
+from .risk_gate import (
+    RuntimeRiskLimits,
+    decimal_from_number,
+    positive_limit,
+    resolve_strategy_risk_settings,
+)
 
 
 @dataclass
@@ -53,6 +58,37 @@ class RuntimeEngineResult:
     order_fills: list[dict[str, Any]]
     custom_series: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     checkpoint: dict[str, Any] | None = None
+
+
+def _runtime_risk_limits(config: FuturesEngineConfig) -> RuntimeRiskLimits:
+    initial_equity = positive_limit(config.initial_capital)
+    symbol_cap = min(
+        positive_limit(config.risk_max_symbol_notional),
+        positive_limit(
+            initial_equity * decimal_from_number(config.max_position_fraction)
+        ),
+    )
+    account_cap = min(
+        positive_limit(config.risk_max_total_notional),
+        positive_limit(
+            initial_equity * decimal_from_number(config.max_total_exposure)
+        ),
+    )
+    return RuntimeRiskLimits(
+        max_leverage=positive_limit(config.risk_max_leverage),
+        max_open_orders=(
+            config.risk_max_open_orders
+            if config.risk_max_open_orders is not None
+            else 1_000_000
+        ),
+        max_order_notional=positive_limit(config.risk_max_order_notional),
+        max_symbol_notional=symbol_cap,
+        max_account_notional=account_cap,
+        max_margin_utilization=Decimal(1),
+        dynamic_account_budget=account_cap,
+        dynamic_strategy_budget=account_cap,
+        dynamic_symbol_budget=symbol_cap,
+    )
 
 
 def run_runtime_backtest(bars: list[dict[str, Any]] | dict[str, list[dict[str, Any]]],
@@ -122,14 +158,7 @@ def run_runtime_backtest(bars: list[dict[str, Any]] | dict[str, list[dict[str, A
         market_fill_policy=config.market_fill_policy,
     )
     latency = BarLatencyEngine(latency_bars=config.fill_latency_bars)
-    risk = BacktestRiskEngine(
-        max_leverage=config.risk_max_leverage,
-        max_open_orders=config.risk_max_open_orders,
-        max_order_notional=config.risk_max_order_notional,
-        max_symbol_notional=config.risk_max_symbol_notional,
-        max_total_notional=config.risk_max_total_notional,
-        allow_short=config.market_type == "futures",
-    )
+    risk_limits = _runtime_risk_limits(config)
     strategy_id, risk_mode, clip_policy = resolve_strategy_risk_settings(strategy)
     gateway = BacktestOrderGateway(
         symbol,
@@ -138,10 +167,13 @@ def run_runtime_backtest(bars: list[dict[str, Any]] | dict[str, list[dict[str, A
         broker=broker,
         matcher=matcher,
         latency=latency,
-        risk=risk,
+        risk_limits=risk_limits,
+        allow_short=config.market_type == "futures",
+        require_reference_price=True,
         strategy_id=strategy_id,
         risk_mode=risk_mode,
         clip_policy=clip_policy,
+        risk_strategies=tuple(getattr(strategy, "runtime_risk_specs", ())),
     )
     if checkpoint_state is not None:
         gateway.restore_state(checkpoint_state["orders"])
@@ -660,17 +692,13 @@ def _run_multi_runtime_backtest(
             market_fill_policy=config.market_fill_policy,
         ),
         latency=BarLatencyEngine(latency_bars=config.fill_latency_bars),
-        risk=BacktestRiskEngine(
-            max_leverage=config.risk_max_leverage,
-            max_open_orders=config.risk_max_open_orders,
-            max_order_notional=config.risk_max_order_notional,
-            max_symbol_notional=config.risk_max_symbol_notional,
-            max_total_notional=config.risk_max_total_notional,
-            allow_short=config.market_type == "futures",
-        ),
+        risk_limits=_runtime_risk_limits(config),
+        allow_short=config.market_type == "futures",
+        require_reference_price=True,
         strategy_id=strategy_id,
         risk_mode=risk_mode,
         clip_policy=clip_policy,
+        risk_strategies=tuple(getattr(strategy, "runtime_risk_specs", ())),
     )
     if checkpoint_state is not None:
         gateway.restore_state(checkpoint_state["orders"])

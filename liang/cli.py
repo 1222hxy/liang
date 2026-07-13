@@ -142,6 +142,11 @@ def cmd_account(args: argparse.Namespace) -> None:
 
 def cmd_balances(args: argparse.Namespace) -> None:
     mode = TradingMode.parse(None)
+    if mode is TradingMode.LIVE:
+        raise ConfigError(
+            "Live CLI opening orders require the canonical runtime Gate; "
+            "direct CLI submission is disabled."
+        )
     client = build_client(require_credentials=True)
     account = client.rest_api.get_account(omit_zero_balances=args.nonzero_only).data()
     balances = to_jsonable(account).get("balances", [])

@@ -5,7 +5,6 @@ types; only the provider backing (a ``FuturesExchangeAdapter``) differs.
 
 from __future__ import annotations
 
-from ..risk import LiveRiskEngine
 from .orders import LiveOrderGateway, intent_to_futures_payload
 from .providers import (
     LiveAccountProvider,
@@ -22,7 +21,6 @@ __all__ = [
     "LiveAccountProvider",
     "LivePositionProvider",
     "LiveOrderGateway",
-    "LiveRiskEngine",
     "intent_to_futures_payload",
     "account_view_from_dict",
     "position_view_from_dict",

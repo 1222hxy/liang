@@ -22,6 +22,7 @@ from liang.backtest.engine.runtime.live import (
     position_view_from_dict,
 )
 from liang.backtest.engine.runtime.types import OrderIntent, OrderStatus
+from liang.risk import ClipPolicy
 
 
 _UNSET = object()
@@ -769,6 +770,257 @@ def test_session_startup_venue_order_counts_toward_open_order_limit():
     assert adapter.placed == []
 
 
+def test_live_canonical_account_snapshot_includes_other_symbols():
+    gateway = LiveOrderGateway(
+        object(),
+        "BTCUSDT",
+        dry_run=True,
+        require_snapshot=True,
+        clip_policy=ClipPolicy.AUTO,
+    )
+    account = account_view_from_dict({
+        "totalMarginBalance": 1000,
+        "totalWalletBalance": 1000,
+        "availableBalance": 1000,
+    })
+    eth = position_view_from_dict({
+        "symbol": "ETHUSDT",
+        "positionAmt": 1,
+        "entryPrice": 500,
+        "markPrice": 500,
+        "leverage": 1,
+        "updateTime": 1,
+    })
+
+    gateway.update_risk_snapshot(
+        account,
+        [eth],
+        position_configs=[eth],
+        observed_at=1,
+    )
+
+    assert gateway.risk_context.snapshot().account.gross_notional_amount == 500
+
+
+def test_live_canonical_gate_rejects_stale_cached_account_snapshot():
+    gateway = LiveOrderGateway(
+        object(),
+        "BTCUSDT",
+        dry_run=True,
+        require_snapshot=True,
+        clip_policy=ClipPolicy.AUTO,
+    )
+    account = account_view_from_dict({
+        "totalMarginBalance": 1000,
+        "totalWalletBalance": 1000,
+        "availableBalance": 1000,
+    })
+    gateway.update_risk_snapshot(
+        account,
+        [],
+        position_configs=[],
+        observed_at=1,
+    )
+
+    ticket = gateway.place(
+        OrderIntent(
+            symbol="BTCUSDT",
+            side="BUY",
+            type="LIMIT",
+            quantity=1,
+            price=100,
+        ),
+        now=1000,
+        reference_price=100,
+    )
+
+    assert ticket.accepted is False
+    assert gateway.risk_context.snapshot().data_quality.account_data_age_ms == 999_000
+
+
+def test_venue_only_unknown_order_blocks_new_risk_after_restart():
+    gateway = LiveOrderGateway(
+        object(),
+        "BTCUSDT",
+        dry_run=True,
+        require_snapshot=True,
+        max_position_fraction=1,
+        max_total_exposure=1,
+        clip_policy=ClipPolicy.AUTO,
+    )
+    row = {
+        "orderId": 77,
+        "clientOrderId": "preexisting-order",
+        "symbol": "BTCUSDT",
+        "side": "BUY",
+        "type": "LIMIT",
+        "status": "NEW",
+        "price": 90,
+        "quantity": 0.1,
+        "executedQuantity": 0,
+        "positionSide": "BOTH",
+        "updateTime": 1,
+    }
+    gateway.reconcile(open_orders=[row], order_history=[], trades=[], now=1)
+    account = account_view_from_dict({
+        "totalMarginBalance": 1000,
+        "totalWalletBalance": 1000,
+        "availableBalance": 1000,
+    })
+    gateway.update_risk_snapshot(
+        account,
+        [],
+        position_configs=[],
+        observed_at=1,
+    )
+    gateway.reconcile(open_orders=[], order_history=[], trades=[], now=2)
+
+    ticket = gateway.place(
+        OrderIntent(
+            symbol="BTCUSDT",
+            side="BUY",
+            type="LIMIT",
+            quantity=0.1,
+            price=89,
+        ),
+        now=2,
+        reference_price=100,
+    )
+
+    assert gateway.get("preexisting-order").status is OrderStatus.UNKNOWN
+    assert ticket.accepted is False
+    assert any(
+        order.status.value == "UNKNOWN"
+        for order in gateway.risk_context.snapshot().orders
+    )
+
+
+def test_live_gateway_checkpoint_restore_locks_new_risk_until_reconciled():
+    original = LiveOrderGateway(object(), "BTCUSDT", dry_run=True)
+    accepted = original.place(
+        OrderIntent(
+            symbol="BTCUSDT",
+            side="BUY",
+            type="LIMIT",
+            quantity=0.1,
+            price=90,
+        ),
+        now=1,
+        reference_price=100,
+    )
+    checkpoint = original.snapshot_state()
+    restored = LiveOrderGateway(object(), "BTCUSDT", dry_run=True)
+
+    restored.restore_state(checkpoint)
+    blocked = restored.place(
+        OrderIntent(
+            symbol="BTCUSDT",
+            side="BUY",
+            type="LIMIT",
+            quantity=0.1,
+            price=89,
+        ),
+        now=2,
+        reference_price=100,
+    )
+    restored.mark_restart_reconciled()
+    resumed = restored.place(
+        OrderIntent(
+            symbol="BTCUSDT",
+            side="BUY",
+            type="LIMIT",
+            quantity=0.1,
+            price=88,
+        ),
+        now=3,
+        reference_price=100,
+    )
+
+    assert accepted.accepted is True
+    assert restored.get(accepted.client_order_id) is not None
+    assert blocked.accepted is False
+    assert blocked.reject_reason == "restart-reconcile-required"
+    assert resumed.accepted is True
+
+
+def test_live_session_kill_switch_blocks_new_risk_until_explicit_reset():
+    session = LiveRuntimeSession(
+        "BTCUSDT",
+        adapter=FakeAdapter(klines_rows=_bars(3)),
+        max_position_fraction=None,
+        max_total_exposure=None,
+    )
+
+    asyncio.run(session.engage_kill_switch("operator-test", cancel_orders=False))
+    blocked = session.order_gateway.place(
+        OrderIntent(symbol="BTCUSDT", side="BUY", quantity=0.1),
+        now=1,
+        reference_price=100,
+    )
+
+    assert session.kill_switch_active is True
+    assert blocked.accepted is False
+    assert blocked.reject_reason == "kill-switch-active"
+    with pytest.raises(ValueError, match="invalid live kill switch reset confirmation"):
+        session.reset_kill_switch("wrong")
+
+    session.reset_kill_switch("RESET LIANG LIVE KILL SWITCH")
+    resumed = session.order_gateway.place(
+        OrderIntent(symbol="BTCUSDT", side="BUY", quantity=0.1),
+        now=2,
+        reference_price=100,
+    )
+
+    assert session.kill_switch_active is False
+    assert resumed.accepted is True
+    assert [item["code"] for item in session.alerts] == [
+        "LIVE_KILL_SWITCH_ENGAGED",
+        "LIVE_KILL_SWITCH_RESET",
+    ]
+
+
+def test_live_session_checkpoint_restores_state_and_requires_first_sync(tmp_path):
+    _, original = _session()
+
+    class StatefulStrategy:
+        def initialize(self, ctx):
+            ctx.state.setdefault("bars", 0)
+
+        def on_bar(self, ctx):
+            ctx.state["bars"] += 1
+
+    first_strategy = StatefulStrategy()
+    asyncio.run(original.step(first_strategy))
+    checkpoint_path = original.save_checkpoint(
+        tmp_path / "live-checkpoint.json",
+        first_strategy,
+    )
+
+    adapter, restored = _session()
+    second_strategy = StatefulStrategy()
+    restored.load_checkpoint(checkpoint_path, second_strategy)
+    blocked = restored.order_gateway.place(
+        OrderIntent(symbol="BTCUSDT", side="BUY", quantity=0.1),
+        now=1,
+        reference_price=100.0,
+    )
+
+    assert restored.ctx.state["bars"] == 1
+    assert blocked.accepted is False
+    assert blocked.reject_reason == "restart-reconcile-required"
+    asyncio.run(restored.sync())
+    assert restored.order_gateway.restart_reconcile_required is False
+
+    from liang.futures_adapter import normalize_futures_kline_bar
+    adapter._bars.append(normalize_futures_kline_bar(_bars(6)[-1]))
+    asyncio.run(restored.step(second_strategy))
+    assert restored.ctx.state["bars"] == 2
+    assert any(
+        alert["code"] == "LIVE_RESTART_RECONCILED"
+        for alert in restored.alerts
+    )
+
+
 def test_session_sync_restores_flat_position_leverage_and_margin_mode():
     adapter = FakeAdapter(
         klines_rows=_bars(5),
@@ -924,6 +1176,101 @@ def test_order_enabled_session_requires_snapshot_and_enforces_total_exposure():
     assert too_large.accepted is False
     assert too_large.reject_reason == "max-position-fraction-exceeded"
     assert adapter.placed == []
+
+
+def test_unknown_order_threshold_engages_persistent_kill_switch():
+    adapter, session = _session(allow_orders=True)
+    asyncio.run(session.sync())
+    ticket = session.order_gateway.place(
+        OrderIntent(
+            symbol="BTCUSDT",
+            side="BUY",
+            type="LIMIT",
+            quantity=0.1,
+            price=90.0,
+        ),
+        now=1,
+        reference_price=100.0,
+    )
+    assert ticket.accepted
+
+    asyncio.run(session.sync())
+    blocked = session.order_gateway.place(
+        OrderIntent(symbol="BTCUSDT", side="BUY", quantity=0.1),
+        now=2,
+        reference_price=100.0,
+    )
+
+    assert session.kill_switch_active
+    assert session.order_gateway.get(ticket.client_order_id).status is OrderStatus.UNKNOWN
+    assert blocked.accepted is False
+    assert blocked.reject_reason == "kill-switch-active"
+    assert len(adapter.placed) == 1
+    assert any(
+        alert["code"] == "LIVE_UNKNOWN_ORDER_THRESHOLD"
+        and alert["severity"] == "CRITICAL"
+        for alert in session.alerts
+    )
+
+
+def test_operator_kill_switch_cancels_orders_and_survives_checkpoint():
+    adapter, session = _session(allow_orders=True)
+    asyncio.run(session.sync())
+    ticket = session.order_gateway.place(
+        OrderIntent(
+            symbol="BTCUSDT",
+            side="BUY",
+            type="LIMIT",
+            quantity=0.1,
+            price=90.0,
+        ),
+        now=1,
+        reference_price=100.0,
+    )
+    assert ticket.accepted
+
+    asyncio.run(session.engage_kill_switch("operator-test"))
+    checkpoint = session.checkpoint_state(object())
+    _, restored = _session(allow_orders=True)
+    restored.restore_state(checkpoint, object())
+
+    assert adapter.cancel_all_calls == [{"symbol": "BTCUSDT"}]
+    assert session.order_gateway.get(ticket.client_order_id).status is OrderStatus.CANCELED
+    assert restored.kill_switch_active
+    assert any(
+        alert["code"] == "LIVE_KILL_SWITCH_ENGAGED"
+        for alert in restored.alerts
+    )
+
+
+def test_protection_watchdog_locks_unprotected_position():
+    adapter, session = _session(
+        allow_orders=True,
+        protection_watchdog=True,
+    )
+    adapter._positions = [{
+        "symbol": "BTCUSDT",
+        "positionSide": "BOTH",
+        "positionAmt": "1",
+        "entryPrice": "100",
+        "markPrice": "100",
+        "notional": "100",
+        "unrealizedProfit": "0",
+        "leverage": "1",
+        "marginType": "cross",
+        "initialMargin": "100",
+        "maintMargin": "1",
+        "updateTime": 1,
+    }]
+
+    asyncio.run(session.sync())
+
+    assert session.kill_switch_active
+    assert any(
+        alert["code"] == "LIVE_PROTECTION_MISSING"
+        and alert["details"] == {"symbols": ["BTCUSDT"]}
+        for alert in session.alerts
+    )
 
 
 def test_session_step_dispatches_strategy_and_places_dry_run():

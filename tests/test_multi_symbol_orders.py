@@ -511,7 +511,7 @@ def test_runtime_max_total_exposure_rejects_second_cross_symbol_order():
     )
 
     assert [ticket.accepted for ticket in strategy.tickets] == [True, False]
-    assert strategy.tickets[1].reject_reason == "max-total-exposure-exceeded"
+    assert strategy.tickets[1].reject_reason == "max-total-notional-exceeded"
     assert max(point["value"] for point in runtime.result.exposure_series) <= 1.0
 
 

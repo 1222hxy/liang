@@ -168,9 +168,9 @@ def test_partial_reduces_reconstruct_full_close_pnl():
     assert abs(acc.wallet_balance - 10_300.0) < 1e-9    # conservation
 
 
-# --- gateway flip: close-then-open through zero -----------------------------
+# --- gateway reversal: canonical all-or-none boundary ----------------------
 
-def test_gateway_flip_through_zero():
+def test_gateway_rejects_single_order_flip_through_zero():
     acc = FuturesAccount(initial_capital=100_000, leverage=1,
                          max_position_fraction=1, max_total_exposure=1)
     gw = BacktestOrderGateway("BTCUSDT", acc, leverage=1)
@@ -184,14 +184,12 @@ def test_gateway_flip_through_zero():
     flip = gw.place(OrderIntent(symbol="BTCUSDT", side="SELL", type="MARKET", quantity=15.0),
                     now=b1["time"])
     gw.match(b2, broker, 2)
-    # flip = close 10 long, open 5 short
     assert acc.position is not None
-    assert abs(acc.position.quantity - (-5.0)) < 1e-9
-    assert acc.position.side == "SHORT"
-    assert len(acc.trades) == 1                          # the close leg booked one trade
-    filled = [e for e in gw.events
-              if e.client_order_id == flip.client_order_id and e.event_type == "FILLED"]
-    assert len(filled) == 1                              # one FILLED event for the flip order
+    assert acc.position.quantity == 10.0
+    assert acc.position.side == "LONG"
+    assert acc.trades == []
+    assert flip.accepted is False
+    assert flip.reject_reason == "risk.gate.all_or_none"
 
 
 # --- façade end-to-end: order_target_value open/reduce/add/flip/flat --------
@@ -211,8 +209,10 @@ def handle_data(context, data):
     elif n == 5:
         order_target_value("BTCUSDT", 8000)     # add
     elif n == 7:
-        order_target_value("BTCUSDT", -3000)    # flip to short
+        order_target_value("BTCUSDT", 0)        # flatten before reversing
     elif n == 9:
+        order_target_value("BTCUSDT", -3000)    # open short
+    elif n == 11:
         order_target_value("BTCUSDT", 0)        # flat
 """
 

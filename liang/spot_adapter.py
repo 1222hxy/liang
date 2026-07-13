@@ -9,6 +9,7 @@ from .binance_gateway import BinancePublicRestGateway, public_rest_gateway
 from .cli import build_client, response_payload
 from .exchange.modes import MarketType, TradingMode
 from .exchange.safety import LiveTradingSafety, reject_backtest_network_mode
+from .exchange.safety import LiveTradingDisabled
 
 
 @dataclass(slots=True)
@@ -54,13 +55,19 @@ class SpotExchangeAdapter:
         confirmation: str | None,
         order_notional: float | None = None,
         reduces_exposure: bool = False,
+        risk_approved: bool = False,
     ) -> None:
+        del risk_approved  # Boolean flags are not canonical authorization evidence.
         self.safety.validate_write(
             self.mode,
             confirmation=confirmation,
             order_notional=order_notional,
             reduces_exposure=reduces_exposure,
         )
+        if self.mode is TradingMode.LIVE and not reduces_exposure:
+            raise LiveTradingDisabled(
+                "Live opening order requires a canonical risk approval."
+            )
 
 
 __all__ = ["SpotExchangeAdapter"]

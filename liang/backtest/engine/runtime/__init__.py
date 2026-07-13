@@ -22,6 +22,7 @@ from .contracts import (
 )
 from .context import RuntimeContext, StrategyState
 from .dispatcher import RuntimeEventDispatcher
+from .multi_strategy import MultiStrategyRuntime, run_multi_strategy_backtest
 from .scheduler import RuntimeScheduler
 from .universe import RuntimeUniverse
 from .runner import RuntimeEngineResult, run_runtime_backtest
@@ -47,6 +48,8 @@ __all__ = [
     "RuntimeScheduler",
     "RuntimeUniverse",
     "RuntimeEventDispatcher",
+    "MultiStrategyRuntime",
+    "run_multi_strategy_backtest",
     "AccountRead",
     "DataRead",
     "PositionRead",

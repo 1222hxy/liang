@@ -15,8 +15,8 @@ order lifecycle transitions for the script-style ``order_target_*`` façade.
 
 from __future__ import annotations
 
-from collections.abc import Collection, Mapping
-from dataclasses import asdict, replace
+from collections.abc import Collection, Mapping, Sequence
+from dataclasses import asdict, dataclass, replace
 from decimal import Decimal
 from typing import Any
 
@@ -43,13 +43,13 @@ from .matching import (
     MatchOutcome,
     MatchingStrategy,
 )
-from .risk import BacktestRiskEngine, RiskDecision, RiskEngine
 from .risk_gate import (
     RuntimeRiskAccountFacts,
     RuntimeRiskFacts,
     RuntimeRiskGateController,
     RuntimeRiskLimits,
     RuntimeRiskPositionFacts,
+    RuntimeRiskStrategySpec,
     decimal_from_number,
     positive_limit,
 )
@@ -78,14 +78,30 @@ from .validation import (
 class _LiveOrder:
     """Mutable gateway record: the public view + the originating intent."""
 
-    __slots__ = ("view", "intent", "earliest_match_index", "accepted_at", "sequence_id")
+    __slots__ = (
+        "view",
+        "intent",
+        "strategy_id",
+        "earliest_match_index",
+        "accepted_at",
+        "sequence_id",
+    )
 
-    def __init__(self, view: OrderView, intent: OrderIntent) -> None:
+    def __init__(self, view: OrderView, intent: OrderIntent, strategy_id: str) -> None:
         self.view = view
         self.intent = intent
+        self.strategy_id = strategy_id
         self.earliest_match_index = 0  # first bar eligible for matching (latency)
         self.accepted_at = 0
         self.sequence_id = 0
+
+
+@dataclass(frozen=True, slots=True)
+class OrderAuthorization:
+    accepted: bool
+    reason: str = ""
+    approved_quantity: float | None = None
+    canonical_decision: object | None = None
 
 
 class BacktestOrderGateway(OrderGatewayLike):
@@ -95,11 +111,14 @@ class BacktestOrderGateway(OrderGatewayLike):
                  *, broker: Broker | Mapping[str, Broker] | None = None,
                  matcher: MatchingStrategy | None = None,
                  latency: LatencyEngine | None = None,
-                 risk: RiskEngine | None = None,
                  risk_controller: RuntimeRiskGateController | None = None,
+                 risk_limits: RuntimeRiskLimits | None = None,
+                 allow_short: bool = True,
+                 require_reference_price: bool = False,
                  strategy_id: str = "runtime-strategy",
                  risk_mode: RiskMode = RiskMode.GUARDRAIL_ONLY,
-                 clip_policy: ClipPolicy = ClipPolicy.ALL_OR_NONE) -> None:
+                 clip_policy: ClipPolicy = ClipPolicy.ALL_OR_NONE,
+                 risk_strategies: Sequence[RuntimeRiskStrategySpec] = ()) -> None:
         self._symbol = str(symbol).upper()
         self._account = account
         self._leverage = leverage if leverage > 0 else 1.0
@@ -112,57 +131,36 @@ class BacktestOrderGateway(OrderGatewayLike):
         self._active_symbols: frozenset[str] | None = None
         self._matcher = matcher if matcher is not None else BarMatcher()
         self._latency = latency if latency is not None else BarLatencyEngine()
-        configured_risk = risk if risk is not None else BacktestRiskEngine()
-        self._supplemental_risk = (
-            None if isinstance(configured_risk, BacktestRiskEngine) else configured_risk
-        )
-        static_risk = (
-            configured_risk
-            if isinstance(configured_risk, BacktestRiskEngine)
-            else BacktestRiskEngine()
-        )
-        self._static_risk = static_risk
+        self._allow_short = bool(allow_short)
+        self._require_reference_price = bool(require_reference_price)
         initial_equity = max(decimal_from_number(account.initial_capital), Decimal("0.00000001"))
-        symbol_cap = min(
-            positive_limit(static_risk.max_symbol_notional),
-            positive_limit(initial_equity * decimal_from_number(account.max_position_fraction)),
+        symbol_cap = positive_limit(
+            initial_equity * decimal_from_number(account.max_position_fraction)
         )
-        account_cap = min(
-            positive_limit(static_risk.max_total_notional),
-            positive_limit(initial_equity * decimal_from_number(account.max_total_exposure)),
+        account_cap = positive_limit(
+            initial_equity * decimal_from_number(account.max_total_exposure)
         )
-        canonical_limits = clip_policy is ClipPolicy.AUTO
-        self._compatibility_constraints_only = not canonical_limits
+        configured_limits = risk_limits or RuntimeRiskLimits(
+            max_leverage=Decimal("125"),
+            max_open_orders=1_000_000,
+            max_order_notional=positive_limit(None),
+            max_symbol_notional=symbol_cap,
+            max_account_notional=account_cap,
+            dynamic_account_budget=account_cap,
+            dynamic_strategy_budget=account_cap,
+            dynamic_symbol_budget=symbol_cap,
+        )
         self._risk_controller = risk_controller or RuntimeRiskGateController(
             backend=ExecutionBackend.BAR,
             symbols=tuple(sorted(self._allowed_symbols)),
             strategy_id=strategy_id,
             risk_mode=risk_mode,
             clip_policy=clip_policy,
-            limits=RuntimeRiskLimits(
-                max_leverage=(
-                    positive_limit(static_risk.max_leverage)
-                    if canonical_limits
-                    else Decimal("1000000")
-                ),
-                max_open_orders=(
-                    static_risk.max_open_orders
-                    if canonical_limits and static_risk.max_open_orders is not None
-                    else 1_000_000
-                ),
-                max_order_notional=(
-                    positive_limit(static_risk.max_order_notional)
-                    if canonical_limits
-                    else positive_limit(None)
-                ),
-                max_symbol_notional=(symbol_cap if canonical_limits else positive_limit(None)),
-                max_account_notional=(account_cap if canonical_limits else positive_limit(None)),
-                dynamic_account_budget=(account_cap if canonical_limits else positive_limit(None)),
-                dynamic_strategy_budget=(account_cap if canonical_limits else positive_limit(None)),
-                dynamic_symbol_budget=(symbol_cap if canonical_limits else positive_limit(None)),
-            ),
+            strategies=risk_strategies,
+            limits=configured_limits,
         )
-        self.risk_context = self._risk_controller.context
+        self._default_strategy_id = strategy_id
+        self.risk_context = self._risk_controller.context_for(strategy_id)
         self._eids = OrderIdGenerator("eng")           # engine ids (internal primary key)
         self._cids = OrderIdGenerator("rt")            # client-order-ids (sent to a venue)
         self._fids = OrderIdGenerator("fill")          # fill ids
@@ -180,6 +178,13 @@ class BacktestOrderGateway(OrderGatewayLike):
         self.markers: list[dict[str, Any]] = []
         self._executions: dict[str, BacktestExecutionEngine] = {}
         self._execution = self._execution_for(self._symbol)
+        for configured_strategy_id in self._risk_controller.strategy_specs:
+            self._risk_controller.context_for(configured_strategy_id).bind_preview(
+                lambda intent, selected=configured_strategy_id: self._preview_risk(
+                    intent,
+                    strategy_id=selected,
+                )
+            )
 
     def _execution_for(self, symbol: str) -> BacktestExecutionEngine:
         normalized = str(symbol).upper()
@@ -267,6 +272,7 @@ class BacktestOrderGateway(OrderGatewayLike):
         *,
         now: int,
         reference_price: float | None = None,
+        _strategy_id: str | None = None,
     ) -> OrderTicket:
         """Register a new order and return a tracking ticket (not a fill).
 
@@ -309,7 +315,9 @@ class BacktestOrderGateway(OrderGatewayLike):
             updated_at=now,
             tags=list(intent.tags),
         )
-        live = _LiveOrder(view, intent)
+        selected_strategy = self._default_strategy_id if _strategy_id is None else _strategy_id
+        self._risk_controller.context_for(selected_strategy)
+        live = _LiveOrder(view, intent, selected_strategy)
         if cid in self._cid_index:
             self._reject(live, now, "duplicate-client-order-id")
             return self._ticket(live)
@@ -346,13 +354,13 @@ class BacktestOrderGateway(OrderGatewayLike):
         intent: OrderIntent,
         reference_price: float | None,
         current: _LiveOrder,
-    ) -> RiskDecision:
+    ) -> OrderAuthorization:
         requested_symbol = str(intent.symbol or self._symbol).upper()
         if (
             self._account.multi_symbol_mode
             and requested_symbol not in self._allowed_symbols
         ):
-            return RiskDecision(False, "symbol-not-in-universe")
+            return OrderAuthorization(False, "symbol-not-in-universe")
         routed_symbol = (
             intent.symbol if self._account.multi_symbol_mode else self._symbol
         ) or self._symbol
@@ -362,60 +370,34 @@ class BacktestOrderGateway(OrderGatewayLike):
             capabilities=BAR_ORDER_CAPABILITIES,
         )
         if reason:
-            return RiskDecision(False, reason)
+            return OrderAuthorization(False, reason)
         if (
             intent.margin_mode is not None
             and intent.margin_mode.lower() != self._account.margin_mode
         ):
-            return RiskDecision(False, "margin-mode-mismatch")
+            return OrderAuthorization(False, "margin-mode-mismatch")
         if abs(float(intent.leverage) - self.leverage_for(routed_symbol)) > 1e-12:
-            return RiskDecision(False, "leverage-mismatch")
+            return OrderAuthorization(False, "leverage-mismatch")
         try:
-            pending_deltas = self._pending_position_deltas(
-                exclude_engine_id=current.view.engine_order_id
-            )
             if reference_price is not None:
                 self._mark_prices[str(routed_symbol).upper()] = float(reference_price)
-            current_marks = dict(self._mark_prices)
-            engine_constraint = self._static_risk.evaluate(
-                intent,
-                symbol=routed_symbol,
-                account=self._account,
-                open_order_count=max(0, self.open_order_count(routed_symbol) - 1),
-                reference_price=reference_price,
-                marks=current_marks or None,
-                pending_position_deltas=pending_deltas,
-                active_symbols=self._active_symbols,
-            )
-            blocking_reason = (
-                engine_constraint.reason or "risk-rejected"
-                if not engine_constraint.accepted
-                else ""
-            )
             gate_price = notional_reference_price(intent, reference_price)
             has_gate_price = is_positive_finite(gate_price)
             if not has_gate_price:
                 gate_price = 1.0
-                if not self._compatibility_constraints_only and not blocking_reason:
-                    blocking_reason = "reference-price-unavailable"
+            blocking_reason = self._runtime_blocking_reason(
+                intent,
+                symbol=str(routed_symbol).upper(),
+                reference_price=(float(gate_price) if has_gate_price else None),
+                exclude_engine_id=current.view.engine_order_id,
+            )
+            if (
+                not has_gate_price
+                and self._require_reference_price
+                and not blocking_reason
+            ):
+                blocking_reason = "reference-price-unavailable"
             runtime_facts = self._runtime_risk_facts(now=current.view.updated_at)
-            if self._compatibility_constraints_only:
-                runtime_facts = replace(
-                    runtime_facts,
-                    account=replace(
-                        runtime_facts.account,
-                        equity=positive_limit(None),
-                        wallet_balance=positive_limit(None),
-                        available_balance=positive_limit(None),
-                        initial_margin=Decimal(0),
-                        maintenance_margin=Decimal(0),
-                    ),
-                    positions=(
-                        runtime_facts.positions
-                        if intent.reduce_only or intent.close_position
-                        else ()
-                    ),
-                )
             controller_decision = self._risk_controller.authorize(
                 engine_order_id=current.view.engine_order_id,
                 client_order_id=current.view.client_order_id,
@@ -424,11 +406,7 @@ class BacktestOrderGateway(OrderGatewayLike):
                 position_side=PositionSide(intent.position_side),
                 quantity=decimal_from_number(intent.quantity),
                 reference_price=decimal_from_number(gate_price),
-                leverage=(
-                    Decimal("1000000")
-                    if self._compatibility_constraints_only
-                    else decimal_from_number(intent.leverage)
-                ),
+                leverage=decimal_from_number(intent.leverage),
                 reduce_only=bool(intent.reduce_only or intent.close_position),
                 liquidity_quantity_limit=decimal_from_number(intent.quantity),
                 trading_rules=self._risk_trading_rules(
@@ -438,46 +416,139 @@ class BacktestOrderGateway(OrderGatewayLike):
                 facts=runtime_facts,
                 audit_reason=(intent.tags[0] if intent.tags else "runtime-order"),
                 blocking_reason=blocking_reason,
+                strategy_id=current.strategy_id,
             )
-            decision = RiskDecision(
+            decision = OrderAuthorization(
                 controller_decision.accepted,
                 controller_decision.reason,
                 approved_quantity=float(controller_decision.approved_quantity),
                 canonical_decision=controller_decision.decision,
             )
-            if decision.accepted and self._supplemental_risk is not None:
-                supplemental = self._supplemental_risk.evaluate(
-                    intent,
-                    symbol=routed_symbol,
-                    account=self._account,
-                    open_order_count=max(0, self.open_order_count(routed_symbol) - 1),
-                    reference_price=reference_price,
-                    marks=current_marks or None,
-                    pending_position_deltas=pending_deltas,
-                    active_symbols=self._active_symbols,
-                )
-                if not isinstance(supplemental, RiskDecision):
-                    return RiskDecision(False, "risk-engine-invalid-decision")
-                if not supplemental.accepted:
-                    return supplemental
         except Exception as exc:
-            return RiskDecision(False, f"risk-engine-error:{type(exc).__name__}")
-        if not isinstance(decision, RiskDecision):
-            return RiskDecision(False, "risk-engine-invalid-decision")
+            return OrderAuthorization(False, f"risk-engine-error:{type(exc).__name__}")
         if decision.accepted:
             return decision
-        return RiskDecision(False, decision.reason or "risk-rejected")
+        return OrderAuthorization(False, decision.reason or "risk-rejected")
+
+    def _runtime_blocking_reason(
+        self,
+        intent: OrderIntent,
+        *,
+        symbol: str,
+        reference_price: float | None,
+        exclude_engine_id: str,
+    ) -> str:
+        pending = self._pending_position_deltas(exclude_engine_id=exclude_engine_id)
+        only_reduces = self._only_reduces_existing_exposure(
+            intent,
+            symbol=symbol,
+            pending_position_deltas=pending,
+        )
+        if (
+            self._active_symbols is not None
+            and symbol not in self._active_symbols
+            and not only_reduces
+        ):
+            return "symbol-not-active"
+        if not self._allow_short and intent.side == "SELL":
+            position = self._account.get_position(
+                symbol if self._account.multi_symbol_mode else None
+            )
+            available = float(position.quantity) if position is not None else 0.0
+            available += sum(
+                min(float(delta), 0.0)
+                for delta in pending.get(symbol, ())
+            )
+            if float(intent.quantity) > available + 1e-12:
+                return "spot-short-not-allowed"
+        if only_reduces or reference_price is None:
+            return ""
+        current = self._account.get_position(
+            symbol if self._account.multi_symbol_mode else None
+        )
+        baseline = float(current.quantity) if current is not None else 0.0
+        deltas = tuple(pending.get(symbol, ()))
+        candidate = float(intent.quantity) * (1.0 if intent.side == "BUY" else -1.0)
+        lower = baseline + sum(min(float(delta), 0.0) for delta in (*deltas, candidate))
+        upper = baseline + sum(max(float(delta), 0.0) for delta in (*deltas, candidate))
+        projected_notional = max(abs(lower), abs(upper)) * reference_price
+        if (
+            self._account.multi_symbol_mode
+            and self._account.maintenance_model_enabled
+            and not self._account.maintenance_brackets_for(symbol)
+        ):
+            return "maintenance-brackets-unavailable"
+        maximum_leverage = self._account.max_initial_leverage(
+            projected_notional,
+            symbol,
+        )
+        leverage = float(intent.leverage or self.leverage_for(symbol))
+        if maximum_leverage is not None and leverage > maximum_leverage + 1e-12:
+            return "leverage-bracket-exceeded"
+        return ""
+
+    def _only_reduces_existing_exposure(
+        self,
+        intent: OrderIntent,
+        *,
+        symbol: str,
+        pending_position_deltas: Mapping[str, Sequence[float]],
+    ) -> bool:
+        if intent.reduce_only or intent.close_position:
+            return True
+        position = self._account.get_position(
+            symbol if self._account.multi_symbol_mode else None
+        )
+        baseline = float(position.quantity) if position is not None else 0.0
+        baseline += sum(float(delta) for delta in pending_position_deltas.get(symbol, ()))
+        quantity = float(intent.quantity or 0.0)
+        delta = quantity if intent.side == "BUY" else -quantity
+        return (
+            abs(baseline) > 1e-12
+            and baseline * delta < 0
+            and abs(delta) <= abs(baseline) + 1e-12
+        )
+
+    def _preview_risk(self, value: Any, *, strategy_id: str):
+        intent = normalize_order_intent(value, symbol_fallback=self._symbol)
+        symbol = str(intent.symbol or self._symbol).upper()
+        quantity = decimal_from_number(intent.quantity)
+        leverage = decimal_from_number(
+            intent.leverage if intent.leverage is not None else self.leverage_for(symbol)
+        )
+        reference = notional_reference_price(intent, self._mark_prices.get(symbol))
+        has_reference = is_positive_finite(reference)
+        if not has_reference:
+            reference = 1.0
+        now_ms = (
+            self._risk_controller.latest_snapshot.generated_at_ms
+            if self._risk_controller.latest_snapshot is not None
+            else 0
+        )
+        return self._risk_controller.preview(
+            engine_order_id=f"runtime-preview-bar:{strategy_id}",
+            symbol=symbol,
+            side=OrderSide(intent.side),
+            position_side=PositionSide(intent.position_side),
+            quantity=quantity,
+            reference_price=decimal_from_number(reference),
+            leverage=leverage,
+            reduce_only=bool(intent.reduce_only or intent.close_position),
+            liquidity_quantity_limit=quantity,
+            trading_rules=self._risk_trading_rules(
+                symbol,
+                enforce_min_notional=has_reference,
+            ),
+            facts=self._runtime_risk_facts(now=now_ms),
+            strategy_id=strategy_id,
+        )
 
     def _runtime_risk_facts(self, *, now: int) -> RuntimeRiskFacts:
         now_ms = _risk_time_ms(now)
         marks = dict(self._mark_prices)
         positions: list[RuntimeRiskPositionFacts] = []
         for key, position in self._account.positions.items():
-            symbol = (
-                self._symbol
-                if key == "__PRIMARY__"
-                else str(key).upper()
-            )
+            symbol = self._symbol if key == "__PRIMARY__" else str(key).upper()
             mark = marks.get(symbol, position.entry_price)
             positions.append(
                 RuntimeRiskPositionFacts(
@@ -601,6 +672,7 @@ class BacktestOrderGateway(OrderGatewayLike):
                 {
                     "view": _snapshot_order_view_state(live.view),
                     "intent": asdict(live.intent),
+                    "strategyId": live.strategy_id,
                     "earliestMatchIndex": live.earliest_match_index,
                     "acceptedAt": live.accepted_at,
                     "sequenceId": live.sequence_id,
@@ -632,7 +704,12 @@ class BacktestOrderGateway(OrderGatewayLike):
             if not isinstance(row, Mapping):
                 raise ValueError("invalid checkpoint order row")
             view = _restore_order_view_state(row["view"])
-            live = _LiveOrder(view, OrderIntent(**dict(row["intent"])))
+            live = _LiveOrder(
+                view,
+                OrderIntent(**dict(row["intent"])),
+                str(row.get("strategyId") or self._default_strategy_id),
+            )
+            self._risk_controller.context_for(live.strategy_id)
             live.earliest_match_index = int(row.get("earliestMatchIndex", 0))
             live.accepted_at = int(row.get("acceptedAt", 0))
             live.sequence_id = int(row.get("sequenceId", 0))
@@ -727,6 +804,10 @@ class BacktestOrderGateway(OrderGatewayLike):
     def _live_by_cid(self, client_order_id: str) -> _LiveOrder | None:
         eid = self._cid_index.get(client_order_id)
         return self._orders.get(eid) if eid is not None else None
+
+    def for_strategy(self, strategy_id: str) -> "StrategyScopedOrderGateway":
+        self._risk_controller.context_for(strategy_id)
+        return StrategyScopedOrderGateway(self, strategy_id)
 
     def cancel(self, client_order_id: str, *, now: int) -> bool:
         live = self._live_by_cid(client_order_id)
@@ -1173,6 +1254,133 @@ class BacktestOrderGateway(OrderGatewayLike):
         if isinstance(self._broker, Mapping):
             return self._broker.get(str(symbol).upper())
         return self._broker
+
+
+class StrategyScopedOrderGateway(OrderGatewayLike):
+    """Restrict one shared order book to a stable strategy identity."""
+
+    def __init__(self, gateway: BacktestOrderGateway, strategy_id: str) -> None:
+        self._gateway = gateway
+        self.strategy_id = strategy_id
+        self.risk_context = gateway._risk_controller.context_for(strategy_id)
+
+    def next_client_order_id(self) -> str:
+        return self._gateway.next_client_order_id()
+
+    @property
+    def events(self) -> list[OrderEvent]:
+        owned_engine_ids = {
+            live.view.engine_order_id
+            for live in self._gateway._orders.values()
+            if live.strategy_id == self.strategy_id
+        }
+        return [
+            event for event in self._gateway.events
+            if event.engine_order_id in owned_engine_ids
+        ]
+
+    @property
+    def fill_records(self) -> list[FillView]:
+        return self.fills()
+
+    def place(
+        self,
+        intent: OrderIntent,
+        *,
+        now: int,
+        reference_price: float | None = None,
+    ) -> OrderTicket:
+        return self._gateway.place(
+            intent,
+            now=now,
+            reference_price=reference_price,
+            _strategy_id=self.strategy_id,
+        )
+
+    def _owned(self, client_order_id: str) -> _LiveOrder | None:
+        live = self._gateway._live_by_cid(client_order_id)
+        return live if live is not None and live.strategy_id == self.strategy_id else None
+
+    def cancel(self, client_order_id: str, *, now: int) -> bool:
+        return bool(
+            self._owned(client_order_id) is not None
+            and self._gateway.cancel(client_order_id, now=now)
+        )
+
+    def cancel_all(self, symbol: str | None = None, *, now: int) -> int:
+        target = str(symbol).upper() if symbol is not None else None
+        owned = [
+            live.view.client_order_id
+            for live in self._gateway._active_orders.values()
+            if live.strategy_id == self.strategy_id
+            and (target is None or live.view.symbol == target)
+        ]
+        return sum(self._gateway.cancel(client_id, now=now) for client_id in owned)
+
+    def open_orders(self, symbol: str | None = None) -> list[OrderView]:
+        target = str(symbol).upper() if symbol is not None else None
+        return sorted(
+            (
+                live.view
+                for live in self._gateway._active_orders.values()
+                if live.strategy_id == self.strategy_id
+                and (target is None or live.view.symbol == target)
+            ),
+            key=lambda view: (
+                view.symbol,
+                int(view.created_at or 0),
+                view.engine_order_id or "",
+            ),
+        )
+
+    def open_order_count(self, symbol: str | None = None) -> int:
+        return len(self.open_orders(symbol))
+
+    def get(self, client_order_id: str) -> OrderView | None:
+        live = self._owned(client_order_id)
+        return live.view if live is not None else None
+
+    def fills(self, client_order_id: str | None = None) -> list[FillView]:
+        if client_order_id is not None:
+            return (
+                self._gateway.fills(client_order_id)
+                if self._owned(client_order_id) is not None
+                else []
+            )
+        owned_engine_ids = {
+            live.view.engine_order_id
+            for live in self._gateway._orders.values()
+            if live.strategy_id == self.strategy_id
+        }
+        return [
+            fill for fill in self._gateway.fill_records
+            if fill.engine_order_id in owned_engine_ids
+        ]
+
+    def position_config(self, symbol: str) -> PositionConfigView:
+        return self._gateway.position_config(symbol)
+
+    def set_leverage(
+        self,
+        symbol: str,
+        leverage: float,
+        *,
+        now: int,
+    ) -> PositionConfigView:
+        return self._gateway.set_leverage(symbol, leverage, now=now)
+
+    def estimate(
+        self,
+        intent: OrderIntent,
+        reference_price: float,
+        *,
+        is_maker: bool = False,
+    ) -> OrderEstimate:
+        return self._gateway.estimate(
+            intent,
+            reference_price,
+            is_maker=is_maker,
+        )
 
 
 def _expires_without_capacity(live: _LiveOrder) -> bool:

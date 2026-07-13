@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from decimal import Decimal
 from types import MappingProxyType
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from liang.risk import (
     AccountRiskSnapshot,
@@ -16,6 +16,7 @@ from liang.risk import (
     DynamicRiskLevel,
     DynamicStateMultipliers,
     ExecutionBackend,
+    ExposurePath,
     GateDecision,
     HardRiskLimits,
     InstrumentRiskSnapshot,
@@ -115,6 +116,30 @@ class RuntimeRiskLimits:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class RuntimeRiskStrategySpec:
+    strategy_id: str
+    risk_mode: RiskMode = RiskMode.GUARDRAIL_ONLY
+    clip_policy: ClipPolicy = ClipPolicy.ALL_OR_NONE
+    dynamic_risk_budget: Decimal | None = None
+
+    def __post_init__(self) -> None:
+        if type(self.strategy_id) is not str or not self.strategy_id.strip():
+            raise ValueError("strategy_id must be a non-empty string")
+        if self.strategy_id != self.strategy_id.strip():
+            raise ValueError("strategy_id must be trimmed")
+        if not isinstance(self.risk_mode, RiskMode):
+            raise ValueError("risk_mode must be RiskMode")
+        if not isinstance(self.clip_policy, ClipPolicy):
+            raise ValueError("clip_policy must be ClipPolicy")
+        if self.dynamic_risk_budget is not None and (
+            not isinstance(self.dynamic_risk_budget, Decimal)
+            or not self.dynamic_risk_budget.is_finite()
+            or self.dynamic_risk_budget <= 0
+        ):
+            raise ValueError("dynamic_risk_budget must be positive when present")
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class RuntimeRiskAccountFacts:
     equity: Decimal
     wallet_balance: Decimal
@@ -189,6 +214,7 @@ class RuntimeGateAuthorization:
     approved_quantity: Decimal
     reason: str
     placement: RiskGatePlacement | None
+    intent: RiskOrderIntent | None = None
 
     @property
     def decision(self) -> RiskDecision | None:
@@ -198,10 +224,15 @@ class RuntimeGateAuthorization:
 class RuntimeRiskContext:
     """Read-only strategy view; the real place path always re-evaluates."""
 
-    __slots__ = ("_controller", "_preview")
+    __slots__ = ("_controller", "_preview", "_strategy_id")
 
-    def __init__(self, controller: "RuntimeRiskGateController") -> None:
+    def __init__(
+        self,
+        controller: "RuntimeRiskGateController",
+        strategy_id: str,
+    ) -> None:
         self._controller = controller
+        self._strategy_id = strategy_id
         self._preview: Callable[[Any], RiskPreflight] | None = None
 
     def bind_preview(self, callback: Callable[[Any], RiskPreflight]) -> None:
@@ -213,7 +244,7 @@ class RuntimeRiskContext:
         return self._controller.latest_snapshot
 
     def read(self) -> RiskContextRead | None:
-        return self._controller.read()
+        return self._controller.read(self._strategy_id)
 
     def preview(self, intent: Any) -> RiskPreflight:
         if self._preview is None:
@@ -222,7 +253,7 @@ class RuntimeRiskContext:
 
     @property
     def limits(self) -> Mapping[str, Any]:
-        return MappingProxyType(self._controller.limit_view())
+        return MappingProxyType(self._controller.limit_view(self._strategy_id))
 
     @property
     def is_trading_allowed(self) -> bool:
@@ -263,6 +294,7 @@ class RuntimeRiskGateController:
         policy_id: str = "runtime-risk-policy",
         policy_version: str = "runtime-risk-v1",
         model_version: str = "risk-kernel-r1",
+        strategies: Sequence[RuntimeRiskStrategySpec] = (),
     ) -> None:
         if not isinstance(backend, ExecutionBackend):
             raise ValueError("backend must be ExecutionBackend")
@@ -275,17 +307,40 @@ class RuntimeRiskGateController:
             raise ValueError("risk mode and clip policy must be risk enums")
         if not isinstance(limits, RuntimeRiskLimits):
             raise ValueError("limits must be RuntimeRiskLimits")
+        configured_strategies = tuple(strategies) or (
+            RuntimeRiskStrategySpec(
+                strategy_id=strategy_id,
+                risk_mode=risk_mode,
+                clip_policy=clip_policy,
+            ),
+        )
+        if any(not isinstance(item, RuntimeRiskStrategySpec) for item in configured_strategies):
+            raise ValueError("strategies must contain RuntimeRiskStrategySpec values")
+        strategy_ids = tuple(item.strategy_id for item in configured_strategies)
+        if len(set(strategy_ids)) != len(strategy_ids):
+            raise ValueError("strategy ids must be unique")
+        if strategy_id not in strategy_ids:
+            raise ValueError("default strategy_id must be present in strategies")
+        default_spec = next(
+            item for item in configured_strategies if item.strategy_id == strategy_id
+        )
+        if default_spec.risk_mode is not risk_mode or default_spec.clip_policy is not clip_policy:
+            raise ValueError("default strategy settings differ from controller settings")
         self.backend = backend
         self.symbols = canonical_symbols
         self.strategy_id = strategy_id
         self.risk_mode = risk_mode
         self.clip_policy = clip_policy
+        self.strategy_specs = MappingProxyType(
+            {item.strategy_id: item for item in configured_strategies}
+        )
         self.limits_config = limits
         self.account_id = account_id
         self.run_id = run_id
         self._policy = policy
         self._policy_identity = (policy_id, policy_version, model_version)
         self._profile: StrategyRiskProfile | None = None
+        self._profiles: dict[str, StrategyRiskProfile] = {}
         self._reconciler: VenueRiskReconciler | None = None
         self._state: RiskState | None = None
         self._latest_snapshot: RiskSnapshot | None = None
@@ -297,8 +352,13 @@ class RuntimeRiskGateController:
         self._cumulative_fills: dict[str, Decimal] = {}
         self._reservation_by_engine: dict[str, str] = {}
         self._order_metadata: dict[str, tuple[str, OrderSide]] = {}
+        self._external_orders: dict[str, OrderRiskSnapshot] = {}
         self.journal = RiskDecisionJournal()
-        self.context = RuntimeRiskContext(self)
+        self._contexts = {
+            item.strategy_id: RuntimeRiskContext(self, item.strategy_id)
+            for item in configured_strategies
+        }
+        self.context = self._contexts[self.strategy_id]
 
     @property
     def policy(self) -> RiskPolicy:
@@ -315,6 +375,19 @@ class RuntimeRiskGateController:
     @property
     def latest_snapshot(self) -> RiskSnapshot | None:
         return self._latest_snapshot
+
+    def context_for(self, strategy_id: str) -> RuntimeRiskContext:
+        try:
+            return self._contexts[strategy_id]
+        except KeyError as exc:
+            raise KeyError(f"unknown runtime risk strategy {strategy_id!r}") from exc
+
+    def _strategy_spec(self, strategy_id: str | None) -> RuntimeRiskStrategySpec:
+        selected = self.strategy_id if strategy_id is None else strategy_id
+        try:
+            return self.strategy_specs[selected]
+        except KeyError as exc:
+            raise ValueError(f"unknown runtime risk strategy {selected!r}") from exc
 
     def authorize(
         self,
@@ -334,7 +407,9 @@ class RuntimeRiskGateController:
         protection_plan: ProtectionPlan | None = None,
         audit_reason: str = "runtime-order",
         blocking_reason: str = "",
+        strategy_id: str | None = None,
     ) -> RuntimeGateAuthorization:
+        strategy = self._strategy_spec(strategy_id)
         self._ensure_initialized(facts)
         snapshot = self._build_snapshot(facts)
         self._latest_facts = facts
@@ -347,7 +422,7 @@ class RuntimeRiskGateController:
             engine_order_id=engine_order_id,
             reservation_id=reservation_id,
             account_id=self.account_id,
-            strategy_id=self.strategy_id,
+            strategy_id=strategy.strategy_id,
             symbol=symbol,
             side=side,
             position_side=position_side,
@@ -355,8 +430,8 @@ class RuntimeRiskGateController:
             reference_price=reference_price,
             leverage_multiple=leverage,
             reduce_only=reduce_only,
-            risk_mode=self.risk_mode,
-            clip_policy=self.clip_policy,
+            risk_mode=strategy.risk_mode,
+            clip_policy=strategy.clip_policy,
             liquidity_quantity_limit=liquidity_quantity_limit,
             protection_plan=protection_plan,
             audit_reason=audit_reason,
@@ -407,6 +482,7 @@ class RuntimeRiskGateController:
                 else (blocking_reason or _runtime_reason(placement.decision.reason_codes))
             ),
             placement=placement,
+            intent=intent,
         )
 
     def preview(
@@ -424,7 +500,9 @@ class RuntimeRiskGateController:
         trading_rules: InstrumentTradingRules,
         facts: RuntimeRiskFacts,
         protection_plan: ProtectionPlan | None = None,
+        strategy_id: str | None = None,
     ) -> RiskPreflight:
+        strategy = self._strategy_spec(strategy_id)
         self._ensure_initialized(facts)
         snapshot = self._build_snapshot(facts, commit=False)
         evaluation = evaluate_risk(self.policy, snapshot)
@@ -433,7 +511,7 @@ class RuntimeRiskGateController:
             engine_order_id=engine_order_id,
             reservation_id=f"runtime-preview-reservation:{self._decision_sequence + 1}",
             account_id=self.account_id,
-            strategy_id=self.strategy_id,
+            strategy_id=strategy.strategy_id,
             symbol=symbol,
             side=side,
             position_side=position_side,
@@ -441,8 +519,8 @@ class RuntimeRiskGateController:
             reference_price=reference_price,
             leverage_multiple=leverage,
             reduce_only=reduce_only,
-            risk_mode=self.risk_mode,
-            clip_policy=self.clip_policy,
+            risk_mode=strategy.risk_mode,
+            clip_policy=strategy.clip_policy,
             liquidity_quantity_limit=liquidity_quantity_limit,
             protection_plan=protection_plan,
             audit_reason="runtime-preview",
@@ -473,6 +551,38 @@ class RuntimeRiskGateController:
             return
         reservation_id = self._reservation_by_engine.get(engine_order_id)
         if reservation_id is None:
+            external = self._external_orders.get(engine_order_id)
+            if external is not None:
+                filled = min(
+                    max(cumulative_filled_quantity, external.filled_quantity),
+                    external.approved_quantity,
+                )
+                terminal = status in {
+                    OrderLifecycleStatus.FILLED,
+                    OrderLifecycleStatus.CANCELED,
+                    OrderLifecycleStatus.REJECTED,
+                    OrderLifecycleStatus.EXPIRED,
+                }
+                remaining = (
+                    Decimal(0)
+                    if terminal
+                    else external.approved_quantity - filled
+                )
+                self._external_orders[engine_order_id] = replace(
+                    external,
+                    venue_order_id=venue_order_id or external.venue_order_id,
+                    status=status,
+                    filled_quantity=filled,
+                    remaining_quantity=remaining,
+                    released_quantity=(
+                        external.approved_quantity - filled
+                        if terminal
+                        else Decimal(0)
+                    ),
+                    reconciliation_required=status is OrderLifecycleStatus.UNKNOWN,
+                    order_version=f"runtime-external-order:{occurred_at_ms}",
+                    updated_at_ms=occurred_at_ms,
+                )
             return
         prior = self._cumulative_fills.get(engine_order_id, Decimal(0))
         if cumulative_filled_quantity > prior:
@@ -504,6 +614,52 @@ class RuntimeRiskGateController:
             )
         )
 
+    def register_external_order(
+        self,
+        *,
+        engine_order_id: str,
+        client_order_id: str,
+        venue_order_id: str | None,
+        symbol: str,
+        side: OrderSide,
+        status: OrderLifecycleStatus,
+        quantity: Decimal,
+        filled_quantity: Decimal,
+        reduce_only: bool,
+        occurred_at_ms: int,
+    ) -> None:
+        """Register a venue order that has no Liang reservation."""
+        approved = max(quantity, Decimal("0.00000001"))
+        filled = min(max(filled_quantity, Decimal(0)), approved)
+        terminal = status in {
+            OrderLifecycleStatus.FILLED,
+            OrderLifecycleStatus.CANCELED,
+            OrderLifecycleStatus.REJECTED,
+            OrderLifecycleStatus.EXPIRED,
+        }
+        self._external_orders[engine_order_id] = OrderRiskSnapshot(
+            engine_order_id=engine_order_id,
+            client_order_id=client_order_id,
+            venue_order_id=venue_order_id,
+            strategy_id=self.strategy_id,
+            symbol=str(symbol).upper(),
+            side=side,
+            status=status,
+            exposure_path=(
+                ExposurePath.REDUCING if reduce_only else ExposurePath.UNPROTECTED
+            ),
+            requested_quantity=approved,
+            approved_quantity=approved,
+            filled_quantity=filled,
+            remaining_quantity=(Decimal(0) if terminal else approved - filled),
+            released_quantity=(approved - filled if terminal else Decimal(0)),
+            protection_plan_id=None,
+            reservation_id=None,
+            reconciliation_required=status is OrderLifecycleStatus.UNKNOWN,
+            order_version=f"runtime-external-order:{occurred_at_ms}",
+            updated_at_ms=occurred_at_ms,
+        )
+
     def reconcile_positions(
         self,
         facts: RuntimeRiskFacts,
@@ -520,9 +676,11 @@ class RuntimeRiskGateController:
         )
         updates = _position_updates_for_runtime(
             self.account_id,
+            tuple(self._profiles),
             self.strategy_id,
             self.symbols,
             facts.positions,
+            self.reconciler.ledger.budget_snapshots(),
         )
         self.reconciler.ingest(
             VenuePositionFact(
@@ -542,13 +700,20 @@ class RuntimeRiskGateController:
         self._latest_facts = facts
         self._latest_snapshot = self._build_snapshot(facts)
 
-    def read(self) -> RiskContextRead | None:
+    def read(self, strategy_id: str | None = None) -> RiskContextRead | None:
         snapshot = self._latest_snapshot
-        profile = self._profile
+        selected = self.strategy_id if strategy_id is None else strategy_id
+        profile = self._profiles.get(selected)
         if snapshot is None or profile is None:
             return None
         evaluation = evaluate_risk(self.policy, snapshot)
         budgets = self.reconciler.ledger.budget_snapshots()
+        if self._latest_facts is not None:
+            budgets = _budgets_with_account_gross(
+                budgets,
+                registered_symbols=self.symbols,
+                positions=self._latest_facts.positions,
+            )
         limits = __import__(
             "liang.risk.strategy_api",
             fromlist=["_limits_view"],
@@ -561,7 +726,8 @@ class RuntimeRiskGateController:
             limits=limits,
         )
 
-    def limit_view(self) -> dict[str, Any]:
+    def limit_view(self, strategy_id: str | None = None) -> dict[str, Any]:
+        strategy = self._strategy_spec(strategy_id)
         return {
             "policyId": self.policy.policy_id if self._policy is not None else "",
             "policyVersion": self.policy.policy_version if self._policy is not None else "",
@@ -570,8 +736,9 @@ class RuntimeRiskGateController:
             "maxSymbolNotional": str(self.limits_config.max_symbol_notional),
             "maxAccountNotional": str(self.limits_config.max_account_notional),
             "maxOpenOrders": self.limits_config.max_open_orders,
-            "riskMode": self.risk_mode.value,
-            "clipPolicy": self.clip_policy.value,
+            "strategyId": strategy.strategy_id,
+            "riskMode": strategy.risk_mode.value,
+            "clipPolicy": strategy.clip_policy.value,
         }
 
     def checkpoint_state(self) -> dict[str, Any]:
@@ -585,6 +752,7 @@ class RuntimeRiskGateController:
                 "strategyId": self.strategy_id,
                 "riskMode": self.risk_mode.value,
                 "clipPolicy": self.clip_policy.value,
+                "strategies": _strategy_specs_to_dict(self.strategy_specs.values()),
             }
         assert self._profile is not None and self._state is not None
         return {
@@ -595,6 +763,7 @@ class RuntimeRiskGateController:
             "strategyId": self.strategy_id,
             "riskMode": self.risk_mode.value,
             "clipPolicy": self.clip_policy.value,
+            "strategies": _strategy_specs_to_dict(self.strategy_specs.values()),
             "policy": contract_to_dict(self.policy),
             "state": contract_to_dict(self._state),
             "latestSnapshot": (
@@ -643,6 +812,11 @@ class RuntimeRiskGateController:
         )
         if actual != expected:
             raise ValueError("runtime risk checkpoint identity differs from this session")
+        checkpoint_strategies = state.get("strategies")
+        if checkpoint_strategies is not None and checkpoint_strategies != _strategy_specs_to_dict(
+            self.strategy_specs.values()
+        ):
+            raise ValueError("runtime risk checkpoint strategy set differs from this session")
         if not state.get("initialized"):
             return
         policy = contract_from_dict(state["policy"], RiskPolicy)
@@ -658,18 +832,18 @@ class RuntimeRiskGateController:
         reconciler = VenueRiskReconciler.restore(str(state["venueCheckpoint"]))
         if reconciler.source_snapshot.backend is not self.backend:
             raise ValueError("runtime risk checkpoint backend mismatch")
-        profile = next(
-            (
-                item
-                for item in reconciler.source_snapshot.strategies
-                if item.strategy_id == self.strategy_id
-            ),
-            None,
-        )
+        profiles = {
+            item.strategy_id: item
+            for item in reconciler.source_snapshot.strategies
+        }
+        profile = profiles.get(self.strategy_id)
         if profile is None:
             raise ValueError("runtime risk checkpoint is missing its strategy profile")
+        if set(profiles) != set(self.strategy_specs):
+            raise ValueError("runtime risk checkpoint strategy profiles differ")
         self._policy = policy
         self._profile = profile
+        self._profiles = profiles
         self._state = risk_state
         self._latest_snapshot = latest
         self._latest_facts = (
@@ -697,6 +871,11 @@ class RuntimeRiskGateController:
             )
             for key, item in dict(state["orderMetadata"]).items()
         }
+        self._external_orders = {
+            item.engine_order_id: item
+            for item in (latest.orders if latest is not None else ())
+            if item.reservation_id is None
+        }
 
     def _ensure_initialized(self, facts: RuntimeRiskFacts) -> None:
         if self._reconciler is not None:
@@ -712,35 +891,40 @@ class RuntimeRiskGateController:
                 risk_mode=self.risk_mode,
                 clip_policy=self.clip_policy,
             )
-        dynamic_budget = (
-            self.limits_config.dynamic_strategy_budget
-            or self.policy.budgets.default_strategy_risk_budget_amount
-        )
-        self._profile = StrategyRiskProfile(
-            strategy_id=self.strategy_id,
-            policy_id=self.policy.policy_id,
-            policy_version=self.policy.policy_version,
-            risk_mode=self.risk_mode,
-            clip_policy=self.clip_policy,
-            dynamic_risk_budget_amount=(
-                dynamic_budget if self.risk_mode is RiskMode.DYNAMIC else None
-            ),
-        )
+        self._profiles = {
+            spec.strategy_id: StrategyRiskProfile(
+                strategy_id=spec.strategy_id,
+                policy_id=self.policy.policy_id,
+                policy_version=self.policy.policy_version,
+                risk_mode=spec.risk_mode,
+                clip_policy=spec.clip_policy,
+                dynamic_risk_budget_amount=(
+                    spec.dynamic_risk_budget
+                    or self.limits_config.dynamic_strategy_budget
+                    or self.policy.budgets.default_strategy_risk_budget_amount
+                    if spec.risk_mode is RiskMode.DYNAMIC
+                    else None
+                ),
+            )
+            for spec in self.strategy_specs.values()
+        }
+        self._profile = self._profiles[self.strategy_id]
         self._state = _initial_state(facts.account.equity, now)
         source = self._snapshot_from_facts(
             facts,
             budgets=_initial_budgets(
                 account_id=self.account_id,
-                strategy_id=self.strategy_id,
+                profiles=tuple(self._profiles.values()),
+                default_strategy_id=self.strategy_id,
                 symbols=self.symbols,
                 positions=facts.positions,
                 policy=self.policy,
-                mode=self.risk_mode,
                 occurred_at_ms=now,
             ),
-            orders=(),
+            orders=tuple(self._external_orders.values()),
             snapshot_id="runtime-risk-source",
             generated_at_ms=now,
+            snapshot_sequence=0,
         )
         self._reconciler = VenueRiskReconciler(
             source,
@@ -755,7 +939,9 @@ class RuntimeRiskGateController:
         *,
         commit: bool = True,
     ) -> RiskSnapshot:
-        self._snapshot_sequence += 1
+        sequence = self._snapshot_sequence + 1
+        if commit:
+            self._snapshot_sequence = sequence
         budgets = self.reconciler.ledger.budget_snapshots()
         orders = self._order_snapshots()
         generated_at_ms = max(
@@ -768,8 +954,9 @@ class RuntimeRiskGateController:
             facts,
             budgets=budgets,
             orders=orders,
-            snapshot_id=f"runtime-risk-snapshot:{self._snapshot_sequence}",
+            snapshot_id=f"runtime-risk-snapshot:{sequence}",
             generated_at_ms=generated_at_ms,
+            snapshot_sequence=sequence,
         )
         if commit:
             self._latest_snapshot = snapshot
@@ -783,10 +970,14 @@ class RuntimeRiskGateController:
         orders: tuple[OrderRiskSnapshot, ...],
         snapshot_id: str,
         generated_at_ms: int,
+        snapshot_sequence: int,
     ) -> RiskSnapshot:
         gross_by_symbol = _gross_by_symbol(self.symbols, facts.positions)
-        quantities = _quantities_by_symbol(self.symbols, facts.positions)
-        gross = sum(gross_by_symbol.values(), Decimal(0))
+        long_quantities, short_quantities = _directional_quantities_by_symbol(
+            self.symbols,
+            facts.positions,
+        )
+        gross = _account_gross(facts.positions)
         account = facts.account
         data_age = max(0, generated_at_ms - min(account.updated_at_ms, generated_at_ms))
         state = self._state or _initial_state(account.equity, generated_at_ms)
@@ -826,11 +1017,13 @@ class RuntimeRiskGateController:
                 price_source=(
                     PriceSource.MARK if _mark_for(symbol, facts.positions) is not None else None
                 ),
-                long_quantity=max(quantities[symbol], Decimal(0)),
-                short_quantity=max(-quantities[symbol], Decimal(0)),
-                unprotected_quantity=abs(quantities[symbol]),
+                long_quantity=long_quantities[symbol],
+                short_quantity=short_quantities[symbol],
+                unprotected_quantity=(
+                    long_quantities[symbol] + short_quantities[symbol]
+                ),
                 gross_notional_amount=gross_by_symbol[symbol],
-                market_version=f"runtime-market:{self._snapshot_sequence}:{symbol}",
+                market_version=f"runtime-market:{snapshot_sequence}:{symbol}",
                 data_quality=facts.data_quality,
                 updated_at_ms=generated_at_ms,
             )
@@ -844,7 +1037,7 @@ class RuntimeRiskGateController:
             model_version=self.policy.model_version,
             account=AccountRiskSnapshot(
                 account_id=self.account_id,
-                account_version=f"runtime-account:{self._snapshot_sequence}",
+                account_version=f"runtime-account:{snapshot_sequence}",
                 equity_amount=account.equity,
                 wallet_balance_amount=account.wallet_balance,
                 available_balance_amount=account.available_balance,
@@ -860,7 +1053,9 @@ class RuntimeRiskGateController:
                     )
                 ),
             ),
-            strategies=(self._profile,),
+            strategies=tuple(
+                self._profiles[key] for key in sorted(self._profiles)
+            ),
             instruments=instruments,
             budgets=budgets,
             orders=orders,
@@ -870,7 +1065,7 @@ class RuntimeRiskGateController:
                 account_data_age_ms=data_age,
                 order_data_age_ms=0,
                 reason_codes=facts.data_quality_reasons,
-                source_version=f"runtime-quality:{self._snapshot_sequence}",
+                source_version=f"runtime-quality:{snapshot_sequence}",
                 as_of_ms=generated_at_ms,
             ),
             state=replace(state, evaluated_at_ms=generated_at_ms),
@@ -928,6 +1123,7 @@ class RuntimeRiskGateController:
                     updated_at_ms=reservation.updated_at_ms,
                 )
             )
+        values.extend(self._external_orders.values())
         return tuple(sorted(values, key=lambda item: item.engine_order_id))
 
 
@@ -1016,16 +1212,16 @@ def _initial_state(equity: Decimal, now: int) -> RiskState:
 def _initial_budgets(
     *,
     account_id: str,
-    strategy_id: str,
+    profiles: tuple[StrategyRiskProfile, ...],
+    default_strategy_id: str,
     symbols: tuple[str, ...],
     positions: tuple[RuntimeRiskPositionFacts, ...],
     policy: RiskPolicy,
-    mode: RiskMode,
     occurred_at_ms: int,
 ) -> tuple[RiskBudgetSnapshot, ...]:
     gross_by_symbol = _gross_by_symbol(symbols, positions)
-    total = sum(gross_by_symbol.values(), Decimal(0))
-    dynamic = mode is RiskMode.DYNAMIC
+    strategy_total = sum(gross_by_symbol.values(), Decimal(0))
+    any_dynamic = any(item.risk_mode is RiskMode.DYNAMIC for item in profiles)
     values = [
         RiskBudgetSnapshot(
             scope=RiskScope.ACCOUNT,
@@ -1033,99 +1229,147 @@ def _initial_budgets(
             strategy_id=None,
             symbol=None,
             order_id=None,
-            position_risk_amount=total,
+            position_risk_amount=strategy_total,
             reserved_risk_amount=Decimal(0),
-            unprotected_risk_amount=total,
-            gross_notional_amount=total,
+            unprotected_risk_amount=strategy_total,
+            gross_notional_amount=strategy_total,
             dynamic_risk_limit_amount=(
-                policy.budgets.account_risk_budget_amount if dynamic else None
+                policy.budgets.account_risk_budget_amount if any_dynamic else None
             ),
             hard_notional_limit_amount=policy.hard_limits.max_account_gross_notional_amount,
             data_version="runtime-budget:account:0",
             updated_at_ms=occurred_at_ms,
         ),
-        RiskBudgetSnapshot(
-            scope=RiskScope.STRATEGY,
-            account_id=account_id,
-            strategy_id=strategy_id,
-            symbol=None,
-            order_id=None,
-            position_risk_amount=total,
-            reserved_risk_amount=Decimal(0),
-            unprotected_risk_amount=total,
-            gross_notional_amount=total,
-            dynamic_risk_limit_amount=(
-                policy.budgets.default_strategy_risk_budget_amount if dynamic else None
-            ),
-            hard_notional_limit_amount=policy.hard_limits.max_account_gross_notional_amount,
-            data_version="runtime-budget:strategy:0",
-            updated_at_ms=occurred_at_ms,
-        ),
     ]
-    for symbol in symbols:
-        gross = gross_by_symbol[symbol]
+    for profile in profiles:
+        profile_total = (
+            strategy_total if profile.strategy_id == default_strategy_id else Decimal(0)
+        )
         values.append(
             RiskBudgetSnapshot(
-                scope=RiskScope.SYMBOL,
+                scope=RiskScope.STRATEGY,
                 account_id=account_id,
-                strategy_id=strategy_id,
-                symbol=symbol,
+                strategy_id=profile.strategy_id,
+                symbol=None,
                 order_id=None,
-                position_risk_amount=gross,
+                position_risk_amount=profile_total,
                 reserved_risk_amount=Decimal(0),
-                unprotected_risk_amount=gross,
-                gross_notional_amount=gross,
-                dynamic_risk_limit_amount=(
-                    policy.budgets.default_symbol_risk_budget_amount if dynamic else None
-                ),
-                hard_notional_limit_amount=policy.hard_limits.max_symbol_gross_notional_amount,
-                data_version=f"runtime-budget:symbol:{symbol}:0",
+                unprotected_risk_amount=profile_total,
+                gross_notional_amount=profile_total,
+                dynamic_risk_limit_amount=profile.dynamic_risk_budget_amount,
+                hard_notional_limit_amount=policy.hard_limits.max_account_gross_notional_amount,
+                data_version=f"runtime-budget:strategy:{profile.strategy_id}:0",
                 updated_at_ms=occurred_at_ms,
             )
         )
+        for symbol in symbols:
+            gross = (
+                gross_by_symbol[symbol]
+                if profile.strategy_id == default_strategy_id
+                else Decimal(0)
+            )
+            values.append(
+                RiskBudgetSnapshot(
+                    scope=RiskScope.SYMBOL,
+                    account_id=account_id,
+                    strategy_id=profile.strategy_id,
+                    symbol=symbol,
+                    order_id=None,
+                    position_risk_amount=gross,
+                    reserved_risk_amount=Decimal(0),
+                    unprotected_risk_amount=gross,
+                    gross_notional_amount=gross,
+                    dynamic_risk_limit_amount=(
+                        policy.budgets.default_symbol_risk_budget_amount
+                        if profile.risk_mode is RiskMode.DYNAMIC
+                        else None
+                    ),
+                    hard_notional_limit_amount=policy.hard_limits.max_symbol_gross_notional_amount,
+                    data_version=(
+                        f"runtime-budget:symbol:{profile.strategy_id}:{symbol}:0"
+                    ),
+                    updated_at_ms=occurred_at_ms,
+                )
+            )
     return tuple(values)
 
 
 def _position_updates_for_runtime(
     account_id: str,
-    strategy_id: str,
+    strategy_ids: tuple[str, ...],
+    default_strategy_id: str,
     symbols: tuple[str, ...],
     positions: tuple[RuntimeRiskPositionFacts, ...],
+    budgets: tuple[RiskBudgetSnapshot, ...],
 ) -> tuple[PositionRiskUpdate, ...]:
     gross_by_symbol = _gross_by_symbol(symbols, positions)
-    total = sum(gross_by_symbol.values(), Decimal(0))
+    registered_total = sum(gross_by_symbol.values(), Decimal(0))
+    budget_by_strategy_symbol = {
+        (item.strategy_id, item.symbol): item
+        for item in budgets
+        if item.scope is RiskScope.SYMBOL and item.strategy_id is not None
+    }
+    allocated = {
+        strategy_id: {symbol: Decimal(0) for symbol in symbols}
+        for strategy_id in strategy_ids
+    }
+    for symbol in symbols:
+        actual = gross_by_symbol[symbol]
+        weights: dict[str, Decimal] = {}
+        for strategy_id in strategy_ids:
+            budget = budget_by_strategy_symbol.get((strategy_id, symbol))
+            weights[strategy_id] = (
+                max(budget.position_risk_amount, Decimal(0))
+                if budget is not None
+                else Decimal(0)
+            )
+        weight_total = sum(weights.values(), Decimal(0))
+        if weight_total == 0:
+            allocated[default_strategy_id][symbol] = actual
+            continue
+        remaining = actual
+        weighted_ids = [key for key in sorted(strategy_ids) if weights[key] > 0]
+        for strategy_id in weighted_ids[:-1]:
+            share = actual * weights[strategy_id] / weight_total
+            allocated[strategy_id][symbol] = share
+            remaining -= share
+        allocated[weighted_ids[-1]][symbol] = remaining
     values = [
         PositionRiskUpdate(
             scope=RiskScope.ACCOUNT,
             account_id=account_id,
             strategy_id=None,
             symbol=None,
-            position_risk_amount=total,
-            unprotected_position_risk_amount=total,
-            gross_position_notional_amount=total,
-        ),
-        PositionRiskUpdate(
-            scope=RiskScope.STRATEGY,
-            account_id=account_id,
-            strategy_id=strategy_id,
-            symbol=None,
-            position_risk_amount=total,
-            unprotected_position_risk_amount=total,
-            gross_position_notional_amount=total,
+            position_risk_amount=registered_total,
+            unprotected_position_risk_amount=registered_total,
+            gross_position_notional_amount=registered_total,
         ),
     ]
-    values.extend(
-        PositionRiskUpdate(
-            scope=RiskScope.SYMBOL,
-            account_id=account_id,
-            strategy_id=strategy_id,
-            symbol=symbol,
-            position_risk_amount=gross_by_symbol[symbol],
-            unprotected_position_risk_amount=gross_by_symbol[symbol],
-            gross_position_notional_amount=gross_by_symbol[symbol],
+    for strategy_id in strategy_ids:
+        strategy_total = sum(allocated[strategy_id].values(), Decimal(0))
+        values.append(
+            PositionRiskUpdate(
+                scope=RiskScope.STRATEGY,
+                account_id=account_id,
+                strategy_id=strategy_id,
+                symbol=None,
+                position_risk_amount=strategy_total,
+                unprotected_position_risk_amount=strategy_total,
+                gross_position_notional_amount=strategy_total,
+            )
         )
-        for symbol in symbols
-    )
+        values.extend(
+            PositionRiskUpdate(
+                scope=RiskScope.SYMBOL,
+                account_id=account_id,
+                strategy_id=strategy_id,
+                symbol=symbol,
+                position_risk_amount=allocated[strategy_id][symbol],
+                unprotected_position_risk_amount=allocated[strategy_id][symbol],
+                gross_position_notional_amount=allocated[strategy_id][symbol],
+            )
+            for symbol in symbols
+        )
     return tuple(values)
 
 
@@ -1140,15 +1384,55 @@ def _gross_by_symbol(
     return result
 
 
-def _quantities_by_symbol(
+def _account_gross(
+    positions: tuple[RuntimeRiskPositionFacts, ...],
+) -> Decimal:
+    return sum(
+        (abs(item.quantity) * item.mark_price for item in positions),
+        Decimal(0),
+    )
+
+
+def _budgets_with_account_gross(
+    budgets: tuple[RiskBudgetSnapshot, ...],
+    *,
+    registered_symbols: tuple[str, ...],
+    positions: tuple[RuntimeRiskPositionFacts, ...],
+) -> tuple[RiskBudgetSnapshot, ...]:
+    registered = sum(
+        _gross_by_symbol(registered_symbols, positions).values(),
+        Decimal(0),
+    )
+    external = max(_account_gross(positions) - registered, Decimal(0))
+    if external == 0:
+        return budgets
+    return tuple(
+        replace(
+            item,
+            position_risk_amount=item.position_risk_amount + external,
+            unprotected_risk_amount=item.unprotected_risk_amount + external,
+            gross_notional_amount=item.gross_notional_amount + external,
+        )
+        if item.scope is RiskScope.ACCOUNT
+        else item
+        for item in budgets
+    )
+
+
+def _directional_quantities_by_symbol(
     symbols: tuple[str, ...],
     positions: tuple[RuntimeRiskPositionFacts, ...],
-) -> dict[str, Decimal]:
-    result = {symbol: Decimal(0) for symbol in symbols}
+) -> tuple[dict[str, Decimal], dict[str, Decimal]]:
+    long = {symbol: Decimal(0) for symbol in symbols}
+    short = {symbol: Decimal(0) for symbol in symbols}
     for item in positions:
-        if item.symbol in result:
-            result[item.symbol] += item.quantity
-    return result
+        if item.symbol not in long:
+            continue
+        if item.quantity >= 0:
+            long[item.symbol] += item.quantity
+        else:
+            short[item.symbol] += abs(item.quantity)
+    return long, short
 
 
 def _mark_for(
@@ -1162,7 +1446,11 @@ def _mark_for(
 def _runtime_reason(reason_codes: tuple[str, ...]) -> str:
     if not reason_codes:
         return "risk-rejected"
-    return _REASON_MAP.get(reason_codes[0], reason_codes[0])
+    specific = next(
+        (code for code in reason_codes if code != "risk.gate.all_or_none"),
+        reason_codes[0],
+    )
+    return _REASON_MAP.get(specific, specific)
 
 
 def _runtime_facts_to_dict(value: RuntimeRiskFacts) -> dict[str, Any]:
@@ -1263,6 +1551,24 @@ def resolve_strategy_risk_settings(
     return strategy_id, modes[raw_mode], clips[raw_clip]
 
 
+def _strategy_specs_to_dict(
+    values: Iterable[RuntimeRiskStrategySpec],
+) -> list[dict[str, Any]]:
+    return [
+        {
+            "strategyId": item.strategy_id,
+            "riskMode": item.risk_mode.value,
+            "clipPolicy": item.clip_policy.value,
+            "dynamicRiskBudget": (
+                str(item.dynamic_risk_budget)
+                if item.dynamic_risk_budget is not None
+                else None
+            ),
+        }
+        for item in sorted(values, key=lambda value: value.strategy_id)
+    ]
+
+
 __all__ = [
     "RuntimeGateAuthorization",
     "RuntimeRiskAccountFacts",
@@ -1271,6 +1577,7 @@ __all__ = [
     "RuntimeRiskGateController",
     "RuntimeRiskLimits",
     "RuntimeRiskPositionFacts",
+    "RuntimeRiskStrategySpec",
     "decimal_from_number",
     "positive_limit",
     "resolve_strategy_risk_settings",
