@@ -1,16 +1,21 @@
 # 02 · 回测、验证与报告
 
-最后核对：2026-07-12
+最后核对：2026-07-13
 
 策略运行时所有权以 [`runtime-boundaries.md`](../runtime-boundaries.md) 为准；本文说明
 活跃回测产品链路。报告字段的实际定义以 `liang/backtest/analysis.py`、前端 Zod schema
 和测试为准。
 
+> 转型说明：项目已选择 NautilusTrader 作为目标交易运行时，但尚未接入。以下内容仍
+> 准确描述当前实现；`engine/runtime/` 已冻结通用能力扩展，只用于兼容、缺陷修复和
+> 迁移对照。目标架构和 T0-T8 迁移门见
+> [运行时平台转型](./14-runtime-platform-transition.md)。
+
 ## 1. 三类执行路径
 
 | 路径 | 状态 | 用途 |
 |---|---|---|
-| `engine/runtime/` | 标准 | 原生 `ctx.*` 与脚本 façade，新策略能力只加这里 |
+| `engine/runtime/` | 当前 legacy 标准，冻结扩展 | 原生 `ctx.*` 与脚本 façade，供当前调用、兼容和迁移 oracle |
 | `engine/runner.py` | 冻结兼容 | 既有 declarative Spot presets 和回归基线 |
 | `engine/futures/runner.py` | 冻结兼容 | 既有 declarative Futures presets 和回归基线 |
 | `microstructure/hftbacktest/` | 归档冻结 | 历史研究源码，无活跃 CLI/API 运行入口 |

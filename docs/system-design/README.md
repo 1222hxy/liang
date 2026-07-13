@@ -1,6 +1,6 @@
 # Liang 系统设计索引
 
-最后核对：2026-07-12
+最后核对：2026-07-13
 
 本目录包含当前架构说明，也保留了已经结束的方案和页面逆向。项目级文档分类、
 真相优先级和维护规则以 [`docs/README.md`](../README.md) 为准。
@@ -10,6 +10,11 @@
 Liang 是自动化量化研究工作台。活跃产品前端是 React 19，覆盖策略、数据、实验、
 任务、验证和报告；不提供人工现货或合约交易终端。Python 后端提供 FastAPI、CLI、
 交易所 adapter、标准策略 runtime、回测和报告；Go 层负责桌面与终端进程编排。
+
+项目已决定进行运行时平台转型：目标由 NautilusTrader 承载通用交易内核，Liang
+保留产品、策略、验证、风险政策、编排和审计层。当前尚未接入，上述自研 runtime
+仍是现行路径但已冻结扩展。目标边界和迁移门以
+[14-runtime-platform-transition.md](./14-runtime-platform-transition.md) 为准。
 
 交易所通过 `venue + market + mode` 解析，模式为 `backtest`、`demo`、`live`，默认
 `demo`。Binance 是首个 adapter，不是上层固定依赖。Live 默认关闭，必须同时满足
@@ -30,10 +35,12 @@ Liang 是自动化量化研究工作台。活跃产品前端是 React 19，覆�
 | [11-multi-symbol-runtime.md](./11-multi-symbol-runtime.md) | 交付记录 | 多标的 runtime 阶段 G–L 的验收记录 |
 | [12-quant-console-frontend.md](./12-quant-console-frontend.md) | 交付记录 | 当前 React Quant Console 的设计结果 |
 | [13-risk-system-target-architecture.md](./13-risk-system-target-architecture.md) | 目标规范 | 完整风险系统的最终分层、契约、不变量和端到端证据 |
+| [14-runtime-platform-transition.md](./14-runtime-platform-transition.md) | 决策规范 | NautilusTrader 目标所有权、legacy 冻结、风险重新分层和 T0-T8 迁移门 |
 
 更细的策略契约从 [`docs/ctx/README.md`](../ctx/README.md) 进入；后端能力状态以
 [`backend-capability-inventory.md`](../backend-capability-inventory.md) 为日期快照；
-标准运行时所有权以 [`runtime-boundaries.md`](../runtime-boundaries.md) 为规范来源。
+当前标准运行时所有权以 [`runtime-boundaries.md`](../runtime-boundaries.md) 为规范来源；
+目标所有权以 [运行时平台转型](./14-runtime-platform-transition.md) 为规范来源。
 
 ## 历史材料
 

@@ -6,6 +6,12 @@
 > 目标：将 Agent 新写策略统一迁移为一个策略一个目录的 Strategy Bundle，并以
 > 原生 `ctx-v1`、不可变代码快照和完整风险 Gate 作为最终产品入口
 
+> **运行时转型说明（2026-07-13）：** Bundle 的身份、manifest、冻结、hash、测试和
+> 产品工作流继续有效；“`ctx-v1` 是最终运行时接口”这一目标已暂停。当前 Bundle 仍由
+> legacy runtime 运行，目标 NautilusTrader 接口将在 T1/T2 spike 后单独版本化，不能
+> 静默改变已有 `ctx-v1` 语义。见
+> [运行时平台转型](../system-design/14-runtime-platform-transition.md#7-strategy-bundle-的去留)。
+
 本文冻结 Strategy Bundle v1 的契约和 A-I 实施顺序。A-G 已实现发现、冻结、loader、
 产品工作流、前端和 legacy 迁移，I 已发布 Agent Skill。H 已完成 manifest 到目标风险
 类型的严格配接，但按照风险路线图的一次性切换原则，在 R7 前仍写

@@ -1,6 +1,6 @@
 # 05 · 工程约束与约定
 
-最后核对：2026-07-12
+最后核对：2026-07-13
 
 `AGENTS.md` 优先于本文。本文把当前仓库约定展开为实施检查项。
 
@@ -35,7 +35,9 @@ Demo 与 live 凭证使用独立环境变量，不能自动回退、复用或迁
 - 使用完整类型注解和 PEP 585 泛型；边界对象优先 dataclass/Pydantic/Protocol。
 - 捕获具体异常；API 错误走统一转换，不能用裸 `except` 吞掉问题。
 - JSON 必须拒绝 NaN/Infinity 和不可序列化对象；路径输入必须限定在允许根目录。
-- 新策略生命周期、订单、撮合、风险和执行功能只进入 `engine/runtime/`。
+- `engine/runtime/` 已冻结通用功能扩展，只接受安全、正确性、复现和迁移支持修复。
+- 新运行时能力只能进入 `RuntimeProvider` 边界后的目标 provider；上层不得直接 import
+  NautilusTrader，具体规则见 [运行时平台转型](./14-runtime-platform-transition.md)。
 
 ## 4. API 与 adapter
 
@@ -43,6 +45,8 @@ Demo 与 live 凭证使用独立环境变量，不能自动回退、复用或迁
 - 不向浏览器暴露 Binance SDK 对象、原始异常、密钥值或本机绝对路径。
 - HTTP 路由、前端 endpoint、Zod schema、领域类型和测试必须同步修改。
 - Adapter 实现可以知道 Binance endpoint/字段；runtime、策略和产品 UI 不可以。
+- NautilusTrader venue client 也属于 adapter 私有实现，不能绕过 Liang 的 mode、Live
+  safety 和 provider 配置边界。
 - 公共行情读取与 signed account/order write 是不同权限边界，文档必须明确区分。
 
 ## 5. React 前端
@@ -65,6 +69,7 @@ Demo 与 live 凭证使用独立环境变量，不能自动回退、复用或迁
 
 - `data/` 和 `reports/` 是本地产物；API 只能返回受控的客户端相对标识。
 - 报告契约是规范化 `BacktestAnalysisReport`，不是任一引擎的原始输出。
+- Provider、引擎、adapter、Bundle、数据和风险政策版本必须进入运行 provenance。
 - L1 结果只能声明 L1 可观察能力，不能暗示 L2 扫档、隐藏量或真实队列位置。
 - Runtime checkpoint 是严格 JSON 数据快照，不等于任务持久化或 Live 恢复已经完成。
 - 设计中、有限可用、兼容冻结和当前可用必须在代码注释/文档中明确区分。

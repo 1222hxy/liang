@@ -3,16 +3,24 @@
 > 文档总入口见 [`docs/README.md`](docs/README.md)。遇到实现、路线图和历史材料
 > 相互冲突时，按该页的真相优先级判断。
 
+> **Runtime transition (2026-07-13):** Liang is moving from a self-built trading
+> engine to a strategy research, risk-policy, orchestration, and audit product
+> layer on top of NautilusTrader. The direction is accepted, but integration has
+> not started and `nautilus_trader` is not yet a project dependency. See the
+> [runtime platform transition](docs/system-design/14-runtime-platform-transition.md).
+
 Automated quantitative research workbench for data preparation, strategy
 experiments, backtests, validation, scheduled tasks, risk monitoring, and
 report audit. The active web frontend is intentionally not a manual spot or
 futures trading terminal. Exchange connectivity defaults to simulated/demo
 trading and remains behind the backend adapter and safety boundaries.
 
-`liang.backtest.engine.runtime` is the only standard strategy runtime. The old
-Spot/Futures runners are frozen compatibility baselines, and HftBacktest is
-archived and frozen outside the active product path. See
-[`docs/runtime-boundaries.md`](docs/runtime-boundaries.md).
+The current implementation still uses `liang.backtest.engine.runtime` as its
+standard strategy runtime. It is now frozen for feature expansion and becomes a
+legacy compatibility/migration baseline. The old Spot/Futures runners and
+HftBacktest remain frozen as before. Current ownership is documented in
+[`docs/runtime-boundaries.md`](docs/runtime-boundaries.md); target ownership and
+migration gates are defined by the transition document above.
 
 Exchange access is resolved by `venue + market + mode` through a swappable
 adapter registry. Binance is the first adapter. Supported modes are `backtest`,
