@@ -27,10 +27,10 @@ ACTIVE_DOCS = (
     Path("docs/system-design/04-orchestration.md"),
     Path("docs/system-design/05-conventions.md"),
     Path("docs/system-design/06-playbooks.md"),
-    Path("docs/system-design/14-runtime-platform-transition.md"),
 )
 
 LINK_DOCS = ACTIVE_DOCS + (
+    Path("docs/system-design/14-runtime-platform-transition.md"),
     Path("docs/backend-capability-inventory.md"),
     Path("docs/binance_interface_coverage.md"),
     Path("docs/l1-observed-data-and-matching.md"),
@@ -64,6 +64,7 @@ LINK_DOCS = ACTIVE_DOCS + (
 )
 
 HISTORICAL_DOCS = (
+    Path("docs/system-design/14-runtime-platform-transition.md"),
     Path("docs/backtest-backend-hardening.md"),
     Path("docs/backtest-ui-architecture.md"),
     Path("docs/strategy-engine-implementation-plan.md"),

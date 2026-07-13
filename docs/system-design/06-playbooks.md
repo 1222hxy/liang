@@ -18,29 +18,24 @@
 
 ## B. 新增 exchange adapter 能力
 
-1. 先读 [运行时平台转型](./14-runtime-platform-transition.md)，确认目标 NautilusTrader
-   adapter 是否已有该能力；不要默认扩建自研 transport。
-2. 在 venue-neutral provider capability/DTO 定义产品真正需要的最小能力。
-3. 在 provider 私有实现中映射 NautilusTrader adapter，保留原始字段只在边界内。
-4. 明确 Spot/USD-M 与 backtest/demo/live 的 capability difference。
-5. 在构造 client 和提交前做 mode/capability 校验；Live 写再做 per-write safety 校验。
-6. 用 fake provider 测上层，用集成测试锁定上游版本和 Binance 映射。
+1. 先在 venue-neutral Protocol/DTO 定义最小能力。
+2. 在 Binance adapter 实现首个映射，保留原始字段只在 adapter 内。
+3. 明确 Spot/USD-M 与 backtest/demo/live 的 capability difference。
+4. 在提交前做 mode 和 capability 校验；live 写再做 per-write safety 校验。
+5. 用 fake adapter 测上层，用 adapter 单元测试锁定 Binance 映射。
 
 验收：替换 venue 不需要修改策略/runtime/产品 UI；backtest 不创建网络客户端。
 
 ## C. 新增或修改策略 API
 
-1. 先读 [运行时平台转型](./14-runtime-platform-transition.md)、
-   `docs/runtime-boundaries.md` 和 `docs/ctx/README.md`。
-2. 先判断是 legacy 缺陷/迁移支持，还是目标 provider 的新策略能力；前者不得扩大公共面。
-3. 目标能力优先采用固定版本的 NautilusTrader Strategy API；只为稳定的产品价值增加
-   极薄 Liang helper，不重新仿制完整 `ctx`。
-4. 明确 provider、Bar/tick/book、Demo/Live 的 capability；不支持时前置拒绝。
-5. 增加因果性、事件映射、风险裁决、停止/恢复和多策略回归测试。
-6. 更新 Bundle interface、provider capability 和迁移 golden fixture。
+1. 先读 `docs/runtime-boundaries.md` 和 `docs/ctx/README.md`。
+2. 所有新能力放在 `liang/backtest/engine/runtime/`，必要时扩 Protocol 与 read-only view。
+3. 原生 `ctx` 先落地，脚本 façade 只做薄适配。
+4. 明确 Bar、L1、Demo/Live 各 backend 是否支持；不支持时前置拒绝。
+5. 增加因果性、订单状态、账户账务、风险拒绝、checkpoint 和多标的回归测试。
+6. 更新 `ctx` 专题页与 runtime capability matrix。
 
-验收：legacy runtime/runner 没有新增通用功能，策略看不到可变账本、exchange SDK 或
-未包装的 NautilusTrader client。
+验收：旧兼容 runner 没有新增功能，策略看不到可变账本或 exchange SDK。
 
 ## D. 修改回测报告
 
@@ -79,15 +74,13 @@
 
 验收：backend/collector/frontend 默认仍为 `8000/8010/7584`，没有第二套漂移默认值。
 
-## G. 修改 L1 采集或 legacy 撮合
+## G. 修改 L1 采集或撮合
 
 1. 先读 `docs/l1-observed-data-and-matching.md`。
 2. 保持 diff-depth sequence、snapshot/resync、BBO 真源、aggTrade 去重和 mark heartbeat。
 3. 文件先完整写入再原子切换 manifest；replay 只读 manifest 引用且校验 checksum。
 4. 不用 BBO 缩量虚构 maker fill，不用 L1 数据扫多档或声称真实 queue position。
-5. legacy 撮合只允许正确性和迁移修复；新模型先映射到目标 provider 的原生数据/回测
-   能力，不再扩建自研 matcher。
-6. 增补断线、gap、重复冲突、部分写、checksum、队列和重放确定性测试。
+5. 增补断线、gap、重复冲突、部分写、checksum、队列和重放确定性测试。
 
 验收：坏数据 fail closed，撮合结论不超出观察数据能力。
 

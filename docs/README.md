@@ -24,9 +24,8 @@
 | 文档 | 状态 | 用途 |
 |---|---|---|
 | [根 README](../README.md) | 现行 | 安装、启动、常用命令、安全门和产品入口 |
-| [运行时平台转型](./system-design/14-runtime-platform-transition.md) | 决策规范 | 采用 NautilusTrader 的目标边界、冻结范围、风险归属和迁移验收门 |
 | [系统设计索引](./system-design/README.md) | 现行 | 架构分层、专题地图和历史材料目录 |
-| [运行时边界](./runtime-boundaries.md) | 现行实现规范 | 转型期间的 legacy runtime、兼容 runner 与冻结 HftBacktest 所有权 |
+| [运行时边界](./runtime-boundaries.md) | 规范 | 标准 runtime、兼容 runner 与冻结 HftBacktest 的所有权 |
 | [`ctx` 接口](./ctx/README.md) | 现行 | 策略作者可依赖的接口、状态和限制 |
 | [后端能力清单](./backend-capability-inventory.md) | 日期快照 | 原子能力、限制、证据和后续工作包 |
 | [React 前端](./system-design/03-frontend.md) | 现行 | 当前工作台路由、数据访问和产品边界 |
@@ -36,7 +35,6 @@
 
 | 任务 | 入口 |
 |---|---|
-| 项目转型、NautilusTrader、runtime provider | [运行时平台转型](./system-design/14-runtime-platform-transition.md)、[当前运行时边界](./runtime-boundaries.md) |
 | 策略生命周期、数据、账户、订单、调度 | [`docs/ctx/`](./ctx/README.md) |
 | 撮合、订单能力和 checkpoint | [运行时边界](./runtime-boundaries.md)、[撮合架构](./runtime-matching-engine.md) |
 | 回测任务、报告与验证 | [回测与报告](./system-design/02-backtest.md)、[验证套件](./system-design/08-backtest-validation-suite.md) |
@@ -44,7 +42,7 @@
 | Strategy Bundle 目标与迁移 | [Bundle 契约与 A-I 路线图](./ctx/21-strategy-bundle-contract-and-roadmap.md) |
 | L1 采集、质量和回放 | [L1 数据与撮合](./l1-observed-data-and-matching.md)、[能力路线图](./l1-realtime-trading-capability-roadmap.md) |
 | Exchange adapter、账户和订单 API | [后端能力清单](./backend-capability-inventory.md)、[Binance 覆盖](./binance_interface_coverage.md) |
-| 风险系统目标、路线与当前差距 | [转型后的风险归属](./system-design/14-runtime-platform-transition.md#8-风险系统重新分层)、[目标架构](./system-design/13-risk-system-target-architecture.md)、[收敛路线图](./ctx/17-risk-system-convergence-roadmap.md)、[R0 契约](./ctx/18-risk-contract-r0.md)、[R1 纯内核](./ctx/19-risk-kernel-r1.md)、[R2 预占账本](./ctx/20-risk-ledger-r2.md)、[对抗审计](./risk-r2-r3-adversarial-audit.md)、[后端能力清单](./backend-capability-inventory.md) |
+| 风险系统目标、路线与当前差距 | [目标架构](./system-design/13-risk-system-target-architecture.md)、[收敛路线图](./ctx/17-risk-system-convergence-roadmap.md)、[R0 契约](./ctx/18-risk-contract-r0.md)、[R1 纯内核](./ctx/19-risk-kernel-r1.md)、[R2 预占账本](./ctx/20-risk-ledger-r2.md)、[对抗审计](./risk-r2-r3-adversarial-audit.md)、[后端能力清单](./backend-capability-inventory.md) |
 | 前端页面和交互 | [React 前端](./system-design/03-frontend.md)、[Quant Console 设计记录](./system-design/12-quant-console-frontend.md) |
 | 启动、端口和进程管理 | [根 README](../README.md)、[进程编排](./system-design/04-orchestration.md) |
 
@@ -52,8 +50,6 @@
 
 ### 现行规范
 
-- `system-design/14-runtime-platform-transition.md`：项目转型方向、目标所有权、冻结范围
-  和迁移验收门；它不证明 NautilusTrader 已经接入。
 - `runtime-boundaries.md`：策略执行所有权和后端能力差异。
 - `runtime-matching-engine.md`：runtime 内部撮合职责。
 - `ctx/01` 至 `ctx/08`：按主题拆分的策略接口说明。
@@ -74,9 +70,9 @@
   当成已实现功能清单。
 - `ctx/17-risk-system-convergence-roadmap.md` 持续记录完整风险系统的交付顺序和证据；
   `system-design/13-risk-system-target-architecture.md` 是最终目标规范，但两者都不证明
-  目标能力已经实现。R0-R5 资产继续保留，R6-R8 的 legacy runtime 装配计划已暂停，
-  后续按运行时平台转型的 T4 风险 provider 集成重新规划。当前可用能力仍以 runtime
-  代码、测试和后端能力清单为准。
+  目标能力已经实现。R0-R5 已完成独立能力和 staged 产品证据，R6-R8 继续按 Liang
+  标准 runtime 的后端一致性、统一 Gate 切换和 Demo/Live 验收推进。当前可用能力仍以
+  runtime 代码、测试和后端能力清单为准。
 - `ctx/21-strategy-bundle-contract-and-roadmap.md` 是每策略一个 Bundle 的当前契约；
   新建策略使用 `ctx-v1` 文件包，顶层 `strategies/*.py` 只保留兼容。统一风险 Gate
   在 R7 前仍明确为 `declared-only`。
@@ -85,6 +81,8 @@
 
 以下内容保留用于决策追溯，不是当前实现规格：
 
+- `system-design/14-runtime-platform-transition.md` 是已冻结的 NautilusTrader 备选底座
+  架构、迁移成本和测试参考；不属于当前路线图，不授权安装或迁移。
 - `system-design/07-futures-strategy-framework.md` 和
   `system-design/09-strategy-engine-gap-roadmap.md` 的早期 runtime 方案。
 - `system-design/09-futures-*`、`09-spot-*`、`09-gap-analysis.md`、

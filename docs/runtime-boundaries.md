@@ -3,18 +3,11 @@
 This document is the normative source for strategy execution ownership. Older
 design documents are historical context when they disagree with this file.
 
-> **Transition status (2026-07-13):** The project has accepted NautilusTrader as
-> the target trading runtime. The implementation has not switched yet. This file
-> remains the source of truth for current execution paths, while
-> [the runtime platform transition](./system-design/14-runtime-platform-transition.md)
-> owns target boundaries and migration gates. The self-built runtime is frozen
-> for feature expansion from this date.
-
 ## Current roles
 
 | Component | Status | Responsibility |
 |---|---|---|
-| `liang/backtest/engine/runtime/` | Current legacy standard; frozen expansion | Current `ctx.*`, lifecycle, orders, risk, matching and execution; compatibility and migration oracle only |
+| `liang/backtest/engine/runtime/` | Standard | The only standard strategy runtime: `ctx.*`, lifecycle, orders, risk, matching, execution orchestration |
 | `liang/backtest/microstructure/hftbacktest/` | Archived and frozen | Retained HftBacktest research code; not installed or exposed for new runs |
 | `liang/backtest/engine/runner.py` | Frozen compatibility | Existing declarative Spot presets and regression baselines only |
 | `liang/backtest/engine/futures/runner.py` | Frozen compatibility | Existing declarative Futures presets and regression baselines only |
@@ -25,46 +18,26 @@ or execution feature may be added to either compatibility runner.
 
 ## Dependency rules
 
-1. No new generic matching, order lifecycle, account, position, venue, recovery,
-   or execution feature is added under `engine/runtime/`.
-2. Security, correctness, historical reproducibility, and migration-support
-   defects may still be fixed in the current runtime.
-3. New target runtime work starts only behind the planned `RuntimeProvider`
-   boundary; upper layers must not import NautilusTrader directly.
-4. Runtime may use shared broker, account, metric, and result infrastructure but
+1. Standard strategy features are implemented under `engine/runtime/`.
+2. Runtime may use shared broker, account, metric, and result infrastructure but
    must not import either compatibility runner.
-5. Runtime must not import `microstructure/` or HftBacktest.
-6. HftBacktest has no active run entry point or default dependency. Its source
+3. Runtime must not import `microstructure/` or HftBacktest.
+4. HftBacktest has no active run entry point or default dependency. Its source
    is retained only as an archived research reference and must not own the
    standard strategy contract.
-7. Application reports may normalize outputs from multiple providers, but shared report
+5. Application reports may normalize outputs from both paths, but shared report
    shape does not imply a shared event loop or ledger.
 
 ## Migration state
 
 The analysis dispatcher still routes existing declarative Spot and Futures
 presets to the frozen runners. Runtime and script strategies already use the
-current legacy standard runtime. The previous plan to consolidate every strategy
-onto this self-built runtime is superseded. New migration proceeds through the
-provider stages in the platform transition document: first establish a boundary,
-then migrate one strategy at a time with golden data, events, and reports. No
-caller moves silently and no legacy route is removed before its exit gates pass.
+standard runtime. Preset migration is a separate, incremental task: migrate one
+strategy at a time, compare reports with golden tests, then remove the legacy
+route only after all callers have moved.
 
 The shared futures config/result finalizer lives in
 `engine/futures/common.py`. This is infrastructure, not a third runner.
-
-## Target direction
-
-The target provider set is:
-
-| Provider | Target status | Purpose |
-|---|---|---|
-| `NautilusRuntimeProvider` | Planned target default | NautilusTrader backtest, Demo and eventually explicitly enabled Live execution |
-| `LegacyLiangRuntimeProvider` | Planned compatibility adapter | Existing `ctx-v1`, historical reproduction and migration comparisons |
-
-Neither provider exists yet. Until T1 is implemented, current API and CLI calls
-continue to use the paths documented below. A target statement must never be
-reported as an installed or available capability.
 
 ## Universe contract
 

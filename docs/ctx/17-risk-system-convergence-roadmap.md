@@ -5,12 +5,6 @@
 > 目标规范：[完整风险系统目标架构](../system-design/13-risk-system-target-architecture.md)
 > 当前事实：[后端能力清单](../backend-capability-inventory.md)、[订单与风险](./05-orders-and-risk.md)
 
-> **运行时转型说明（2026-07-13）：** R0-R5 的契约、内核、账本、Gate 和产品证据继续
-> 保留；原 R6-R8 向自研 runtime 装配的路径暂停。后续把 R6-R8 改写为 NautilusTrader
-> provider 的风险所有权、事件适配、Demo 对账和 Live 验收，不得继续扩大 legacy
-> runtime。转型分层和 T4 门槛见
-> [运行时平台转型](../system-design/14-runtime-platform-transition.md#8-风险系统重新分层)。
-
 本文只管理从当前实现到目标架构的交付顺序和验收门槛。目标语义以目标架构为准；
 本文的“完成”必须附代码、测试、报告或运行证据，不能用文档勾选代替实现。
 

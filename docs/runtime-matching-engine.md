@@ -3,12 +3,7 @@
 > 运行时归属、HftBacktest 隔离和旧 runner 冻结规则以
 > [`runtime-boundaries.md`](./runtime-boundaries.md) 为准。
 
-> **转型状态（2026-07-13）：** 本文只记录 legacy runtime 的当前实现和迁移 oracle，
-> 不再指导新增撮合能力。目标撮合、订单和账户机制由 NautilusTrader 拥有，见
-> [运行时平台转型](./system-design/14-runtime-platform-transition.md)。
-
-本文记录 `liang/backtest/engine/runtime/` 里订单撮合链路的当前边界，用于缺陷修复、
-历史复现和迁移比较。不得据此继续扩建撮合、延迟、风控或订单状态机。
+本文记录 `liang/backtest/engine/runtime/` 里订单撮合链路的当前边界。目标是让后续扩展撮合、延迟、风控、事件日志时不再把所有逻辑塞回 `orders.py`。
 
 ## 1. 当前职责划分
 

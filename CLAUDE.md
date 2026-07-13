@@ -1,8 +1,7 @@
 # CLAUDE.md
 
 > 新会话快速入口。安全与工程约束以 `AGENTS.md` 为最高优先级；详细文档从
-> `docs/README.md` 进入。项目已决定进行运行时平台转型，先读
-> `docs/system-design/14-runtime-platform-transition.md`，不要把历史路线图当作当前契约。
+> `docs/README.md` 进入，不要把历史路线图当作当前契约。
 
 ## 项目定位
 
@@ -10,12 +9,9 @@ Liang 是单机、单用户的自动化量化研究工作台，主链路包括�
 回测与验证、任务运行、风险监控和报告审计。活跃前端是 React 19，不是人工现货
 或合约交易终端；旧 Vue 前端已冻结在 `archive/frontend-vue-legacy-20260712/`。
 
-目标产品不再自研完整交易内核：NautilusTrader 将承载事件循环、回测/Live 执行、
-订单/账户状态和 venue adapter；Liang 保留 Strategy Bundle、验证、产品级风险政策、
-任务编排、报告和 UI。当前代码尚未接入 NautilusTrader，现行标准运行时仍是
-`liang/backtest/engine/runtime/`，但已冻结功能扩展，只作为兼容和迁移基线。当前事实
-看 `docs/runtime-boundaries.md`，目标和迁移门看
-`docs/system-design/14-runtime-platform-transition.md`。
+策略执行的唯一标准运行时是 `liang/backtest/engine/runtime/`。旧 Spot/Futures
+runner 只保留兼容性，HftBacktest 源码已归档冻结且没有活跃运行入口。边界以
+`docs/runtime-boundaries.md` 为准。
 
 ## 不可违反的边界
 
@@ -71,8 +67,7 @@ npm run build
 
 | 任务 | 先读 |
 |---|---|
-| 全局架构或查文档 | `docs/README.md`、`docs/system-design/14-runtime-platform-transition.md`、`docs/system-design/00-overview.md` |
-| 运行时转型或 NautilusTrader | `docs/system-design/14-runtime-platform-transition.md`、`docs/runtime-boundaries.md` |
+| 全局架构或查文档 | `docs/README.md`、`docs/system-design/00-overview.md` |
 | 后端/API/adapter | `docs/backend-capability-inventory.md`、`docs/system-design/01-backend.md` |
 | 策略与 `ctx` | `docs/ctx/README.md`、`docs/runtime-boundaries.md` |
 | 回测、报告、验证 | `docs/system-design/02-backtest.md`、`docs/system-design/08-backtest-validation-suite.md` |
