@@ -126,13 +126,14 @@ class EventDataProvider(DataProvider):
         self._current_event: MarketEvent | None = None
         self._bbo: BboUpdate | None = None
         self._last_trade: TradeTick | None = None
+        self._explicit_mark_seen = False
 
     def ingest(self, event: MarketEvent) -> None:
         self._current_event = event
         self._now_ns = event.local_receive_ts_ns
         if isinstance(event, BboUpdate):
             self._bbo = event
-            if self._mark_price == 0:
+            if not self._explicit_mark_seen:
                 self._mark_price = float(
                     self._precision.ticks_to_decimal(
                         (event.bid_price_ticks + event.ask_price_ticks) // 2
@@ -140,7 +141,12 @@ class EventDataProvider(DataProvider):
                 )
         elif isinstance(event, TradeTick):
             self._last_trade = event
+            if not self._explicit_mark_seen and self._bbo is None:
+                self._mark_price = float(
+                    self._precision.ticks_to_decimal(event.price_ticks)
+                )
         elif isinstance(event, MarkPriceUpdate):
+            self._explicit_mark_seen = True
             self._mark_price = float(self._precision.ticks_to_decimal(event.price_ticks))
         elif isinstance(event, BarClose):
             self._bars.append({
@@ -153,6 +159,14 @@ class EventDataProvider(DataProvider):
                 "interval": event.interval,
             })
             self._index = len(self._bars) - 1
+            if (
+                not self._explicit_mark_seen
+                and self._bbo is None
+                and self._last_trade is None
+            ):
+                self._mark_price = float(
+                    self._precision.ticks_to_decimal(event.close_ticks)
+                )
 
     @property
     def now(self) -> int:
@@ -782,12 +796,11 @@ def run_l1_backtest(
     symbol: str,
     on_progress: Callable[[int, int], None] | None = None,
 ) -> L1RuntimeResult:
-    rows = list(events)
+    rows = _canonical_l1_events(events)
     if not rows:
         raise ValueError("L1 replay requires at least one market event")
     if any(event.symbol != symbol for event in rows):
         raise ValueError("L1 replay is single-symbol; dataset contains another symbol")
-    rows.sort(key=lambda event: (event.local_receive_ts_ns, event.receive_seq))
     precision = InstrumentPrecision.from_values(config.rules.tick_size, config.rules.step_size)
     account = ObservedFuturesAccount(
         config.initial_capital,
@@ -834,12 +847,7 @@ def run_l1_backtest(
         data.ingest(event)
         gateway.advance_time(event.local_receive_ts_ns)
         gateway.on_event(event)
-        if isinstance(event, MarkPriceUpdate):
-            last_mark = float(precision.ticks_to_decimal(event.price_ticks))
-        elif isinstance(event, BboUpdate) and last_mark <= 0:
-            last_mark = float(precision.ticks_to_decimal(
-                (event.bid_price_ticks + event.ask_price_ticks) // 2
-            ))
+        last_mark = data.mark_price()
         account_provider.advance(last_mark)
         position_provider.advance(last_mark, data.now)
         orders._advance(data.now, last_mark)
@@ -886,6 +894,92 @@ def run_l1_backtest(
             for position in account.positions.values()
         ],
         events=list(ctx.runtime_events),
+    )
+
+
+def _canonical_l1_events(events: Iterable[MarketEvent]) -> list[MarketEvent]:
+    """Deduplicate stable identities and reject ambiguous replay ordering."""
+    rows: list[MarketEvent] = []
+    by_event_id: dict[str, MarketEvent] = {}
+    by_receive_seq: dict[int, MarketEvent] = {}
+    stable: dict[tuple[Any, ...], tuple[Any, ...]] = {}
+    for event in events:
+        if not isinstance(event, MarketEvent):
+            raise TypeError("L1 replay events must be MarketEvent instances")
+        if not str(event.event_id).strip():
+            raise ValueError("L1 replay event_id cannot be empty")
+
+        previous = by_event_id.get(event.event_id)
+        if previous is not None:
+            if previous == event:
+                continue
+            raise ValueError(
+                f"L1 replay contains conflicting event_id {event.event_id!r}"
+            )
+        previous = by_receive_seq.get(event.receive_seq)
+        if previous is not None:
+            if previous == event:
+                continue
+            raise ValueError(
+                "L1 replay contains conflicting receive_seq "
+                f"{event.receive_seq}"
+            )
+
+        identity, fingerprint = _stable_market_identity(event)
+        previous_fingerprint = stable.get(identity)
+        if previous_fingerprint is not None:
+            if previous_fingerprint == fingerprint:
+                by_event_id[event.event_id] = event
+                by_receive_seq[event.receive_seq] = event
+                continue
+            raise ValueError(
+                f"L1 replay contains conflicting stable identity {identity!r}"
+            )
+
+        by_event_id[event.event_id] = event
+        by_receive_seq[event.receive_seq] = event
+        stable[identity] = fingerprint
+        rows.append(event)
+    rows.sort(key=lambda event: (event.local_receive_ts_ns, event.receive_seq))
+    return rows
+
+
+def _stable_market_identity(
+    event: MarketEvent,
+) -> tuple[tuple[Any, ...], tuple[Any, ...]]:
+    if isinstance(event, BboUpdate):
+        return (
+            (event.symbol, "bbo", event.update_id),
+            (
+                event.bid_price_ticks,
+                event.bid_quantity_lots,
+                event.ask_price_ticks,
+                event.ask_quantity_lots,
+            ),
+        )
+    if isinstance(event, TradeTick):
+        return (
+            (event.symbol, "trade", event.trade_id),
+            (
+                event.price_ticks,
+                event.quantity_lots,
+                event.aggressor_side.upper(),
+            ),
+        )
+    if isinstance(event, BarClose):
+        return (
+            (event.symbol, "bar_close", event.interval, event.exchange_ts_ns),
+            (
+                event.open_ticks,
+                event.high_ticks,
+                event.low_ticks,
+                event.close_ticks,
+                event.volume_lots,
+            ),
+        )
+    return (
+        (event.symbol, event.event_type, event.event_id),
+        (event.exchange_ts_ns, event.local_receive_ts_ns, event.receive_seq),
     )
 
 

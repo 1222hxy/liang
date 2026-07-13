@@ -91,6 +91,7 @@ class FuturesAccount:
     maintenance_brackets_by_symbol: dict[str, list[dict[str, Any]]] = field(
         default_factory=dict
     )
+    required_maintenance_symbols: set[str] = field(default_factory=set)
     leverage_by_symbol: dict[str, float] = field(default_factory=dict)
     max_leverage_used: float = field(default=0.0, init=False)
     _legacy_symbol: str = field(default="", init=False, repr=False)
@@ -163,12 +164,17 @@ class FuturesAccount:
         if not 1.0 <= value <= 125.0:
             raise ValueError("leverage must be between 1 and 125")
         key = self._position_key(symbol, create=True)
-        self.leverage_by_symbol[key] = value
         position = self.positions.get(key)
         if position is not None:
-            position.leverage = value
             margin_price = float(mark_price or position.entry_price)
+            self.validate_initial_leverage(
+                value,
+                position.notional(margin_price),
+                symbol=key,
+            )
+            position.leverage = value
             position.initial_margin = position.notional(margin_price) / value
+        self.leverage_by_symbol[key] = value
         return value
 
     def _position_key(self, symbol: str | None, *, create: bool = False) -> str:
@@ -233,11 +239,88 @@ class FuturesAccount:
         """Effective leverage = notional / equity (0 when flat)."""
         return self.exposure(mark_price)
 
-    def maintenance_bracket(self, mark_price: float, symbol: str | None = None) -> dict[str, Any]:
+    def maintenance_brackets_for(
+        self, symbol: str | None = None
+    ) -> list[dict[str, Any]]:
         key = self._position_key(symbol)
-        brackets_for_symbol = self.maintenance_brackets_by_symbol.get(
+        if self.multi_symbol_mode:
+            if key in self.maintenance_brackets_by_symbol:
+                return self.maintenance_brackets_by_symbol[key]
+            if self.maintenance_brackets_by_symbol:
+                return []
+            return self.maintenance_brackets
+        return self.maintenance_brackets_by_symbol.get(
             key, self.maintenance_brackets
         )
+
+    @property
+    def maintenance_model_enabled(self) -> bool:
+        if self.multi_symbol_mode:
+            return bool(self.maintenance_brackets) or any(
+                self.maintenance_brackets_by_symbol.values()
+            )
+        return bool(self.maintenance_brackets)
+
+    @property
+    def liquidation_modelled(self) -> bool:
+        if self.multi_symbol_mode:
+            required = {
+                str(symbol).upper()
+                for symbol in self.required_maintenance_symbols
+            }
+            if required:
+                if not self.maintenance_brackets_by_symbol:
+                    return bool(self.maintenance_brackets)
+                return all(
+                    bool(self.maintenance_brackets_by_symbol.get(symbol))
+                    for symbol in required
+                )
+            return (
+                bool(self.maintenance_brackets_by_symbol)
+                and all(self.maintenance_brackets_by_symbol.values())
+            )
+        return bool(self.maintenance_brackets)
+
+    def max_initial_leverage(
+        self, notional: float, symbol: str | None = None
+    ) -> float | None:
+        brackets = sorted(
+            self.maintenance_brackets_for(symbol),
+            key=lambda item: float(item.get("notionalFloor", 0.0)),
+        )
+        for bracket in brackets:
+            cap = float(bracket.get("notionalCap", float("inf")))
+            if float(notional) <= cap:
+                value = bracket.get("initialLeverage")
+                return None if value is None else float(value)
+        if not brackets:
+            return None
+        value = brackets[-1].get("initialLeverage")
+        return None if value is None else float(value)
+
+    def validate_initial_leverage(
+        self,
+        leverage: float,
+        notional: float,
+        *,
+        symbol: str | None = None,
+    ) -> None:
+        if (
+            self.multi_symbol_mode
+            and self.maintenance_model_enabled
+            and not self.maintenance_brackets_for(symbol)
+        ):
+            key = self._position_key(symbol)
+            raise ValueError(
+                f"maintenance-margin brackets are unavailable for {key}"
+            )
+        maximum = self.max_initial_leverage(notional, symbol)
+        if maximum is not None and float(leverage) > maximum + 1e-12:
+            raise ValueError("leverage exceeds maintenance bracket initialLeverage")
+
+    def maintenance_bracket(self, mark_price: float, symbol: str | None = None) -> dict[str, Any]:
+        key = self._position_key(symbol)
+        brackets_for_symbol = self.maintenance_brackets_for(key)
         if not brackets_for_symbol:
             raise ValueError("maintenance-margin brackets are unavailable")
         pos = self.positions.get(key)
@@ -262,7 +345,11 @@ class FuturesAccount:
             pos = self.positions.get(key)
             if pos is None:
                 continue
-            if not self.maintenance_brackets_by_symbol.get(key, self.maintenance_brackets):
+            if not self.maintenance_brackets_for(key):
+                if self.multi_symbol_mode and self.maintenance_model_enabled:
+                    raise ValueError(
+                        f"maintenance-margin brackets are unavailable for {key}"
+                    )
                 continue
             mark = self._mark(mark_price, key)
             bracket = self.maintenance_bracket(mark, key)
@@ -283,10 +370,14 @@ class FuturesAccount:
     ) -> float | None:
         key = self._position_key(symbol)
         pos = self.positions.get(key)
-        brackets_for_symbol = self.maintenance_brackets_by_symbol.get(
-            key, self.maintenance_brackets
-        )
-        if pos is None or pos.quantity == 0 or not brackets_for_symbol:
+        brackets_for_symbol = self.maintenance_brackets_for(key)
+        if pos is None or pos.quantity == 0:
+            return None
+        if not brackets_for_symbol:
+            if self.multi_symbol_mode and self.maintenance_model_enabled:
+                raise ValueError(
+                    f"maintenance-margin brackets are unavailable for {key}"
+                )
             return None
         if self.multi_symbol_mode and len(self.positions) > 1 and marks is None:
             return None
@@ -482,6 +573,12 @@ class FuturesAccount:
         key = self._position_key(symbol, create=True)
         if key in self.positions:
             raise RuntimeError("cannot open a new futures position before closing the existing position")
+        if not self.is_spot:
+            self.validate_initial_leverage(
+                leverage,
+                fill.fill_price * fill.quantity,
+                symbol=key,
+            )
         self.wallet_balance -= fill.notional + fill.fee if self.is_spot else fill.fee
         self.total_fees += fill.fee
         self.total_slippage += fill.slippage_cost
@@ -513,6 +610,8 @@ class FuturesAccount:
         pos = self.positions.get(key)
         if pos is None or fill.quantity <= 0:
             return None
+        pos.highest_price = max(pos.highest_price, fill.fill_price)
+        pos.lowest_price = min(pos.lowest_price, fill.fill_price)
         if self.is_spot:
             self.wallet_balance += fill.notional - fill.fee
         else:
@@ -606,6 +705,12 @@ class FuturesAccount:
             raise ValueError("spot accounts cannot add to short positions")
         if self.is_spot and fill.notional + fill.fee > self.wallet_balance + 1e-9:
             raise ValueError("insufficient spot balance")
+        if not self.is_spot:
+            self.validate_initial_leverage(
+                leverage,
+                fill.fill_price * (abs(pos.quantity) + fill.quantity),
+                symbol=key,
+            )
         self.wallet_balance -= fill.notional + fill.fee if self.is_spot else fill.fee
         self.total_fees += fill.fee
         self.total_slippage += fill.slippage_cost
@@ -641,6 +746,8 @@ class FuturesAccount:
         pos = self.positions.get(key)
         if pos is None or fill.quantity <= 0:
             return None
+        pos.highest_price = max(pos.highest_price, fill.fill_price)
+        pos.lowest_price = min(pos.lowest_price, fill.fill_price)
         closed_abs = fill.quantity
         pos_abs = abs(pos.quantity)
         if closed_abs >= pos_abs:

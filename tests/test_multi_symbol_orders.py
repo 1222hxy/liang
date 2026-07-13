@@ -549,3 +549,48 @@ def test_multi_symbol_report_metadata_uses_per_symbol_risk_inputs():
     assert summary["bracketSource"] == "per-symbol"
     assert summary["markPriceSource"] == "per-symbol"
     assert summary["markPriceFallback"] is False
+
+
+def test_partial_bracket_config_rejects_unmodelled_symbol_and_reports_false():
+    brackets = [{
+        "bracket": 1,
+        "initialLeverage": 125,
+        "notionalFloor": 0.0,
+        "notionalCap": float("inf"),
+        "maintMarginRatio": 0.004,
+        "cum": 0.0,
+    }]
+
+    class PlaceUnmodelledSymbol:
+        params = {}
+
+        def __init__(self) -> None:
+            self.ticket = None
+
+        def prepare(self, bars):
+            pass
+
+        def on_bar(self, ctx):
+            if self.ticket is None:
+                self.ticket = ctx.orders.place(OrderIntent(
+                    symbol="ETHUSDT", side="BUY", quantity=1.0,
+                ))
+
+    strategy = PlaceUnmodelledSymbol()
+    runtime = run_runtime_backtest(
+        {
+            "BTCUSDT": _bars("BTCUSDT", [100.0, 100.0, 100.0]),
+            "ETHUSDT": _bars("ETHUSDT", [10.0, 10.0, 10.0]),
+        },
+        strategy,
+        _config(
+            maintenance_brackets=[],
+            maintenance_brackets_by_symbol={"BTCUSDT": brackets},
+        ),
+        symbol="BTCUSDT",
+    )
+
+    assert strategy.ticket.accepted is False
+    assert strategy.ticket.reject_reason == "maintenance-brackets-unavailable"
+    assert runtime.order_fills == []
+    assert runtime.result.futures["liquidationModelled"] is False

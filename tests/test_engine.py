@@ -13,7 +13,17 @@ import math
 from liang.backtest.engine import EngineConfig, run_backtest
 from liang.backtest.engine.broker import Broker, CostModel, ExchangeRules
 from liang.backtest.engine import indicators
+from liang.backtest.engine.metrics import calmar_ratio
 from liang.backtest.engine.strategy import Decision, Strategy
+
+
+def test_calmar_ratio_stays_finite_for_extreme_short_period_returns():
+    positive = calmar_ratio(9.0, 1 / 24, 0.5)
+    wiped_out = calmar_ratio(-2.0, 1 / 24, 0.5)
+
+    assert math.isfinite(positive)
+    assert positive > 0
+    assert wiped_out == -2.0
 
 
 def _bars(closes, *, start=1_700_000_000, step=3600, spread=0.5, volume=1000.0):

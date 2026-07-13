@@ -33,7 +33,11 @@ def normalize_brackets(rows: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
     normalized = [
         {
             "bracket": int(row.get("bracket", index + 1)),
-            "initialLeverage": int(row.get("initialLeverage", 1)),
+            "initialLeverage": (
+                None
+                if row.get("initialLeverage") is None
+                else int(row["initialLeverage"])
+            ),
             "notionalFloor": float(row.get("notionalFloor", 0.0)),
             "notionalCap": float(row.get("notionalCap", float("inf"))),
             "maintMarginRatio": float(row.get("maintMarginRatio", 0.0)),
@@ -55,7 +59,10 @@ def normalize_brackets(rows: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
             raise ValueError("bracket notionalCap must be greater than notionalFloor")
         if not math.isfinite(ratio) or not 0 <= ratio < 1:
             raise ValueError("bracket maintMarginRatio must be finite and less than 1")
-        if row["initialLeverage"] <= 0:
+        if (
+            row["initialLeverage"] is not None
+            and row["initialLeverage"] <= 0
+        ):
             raise ValueError("bracket initialLeverage must be positive")
         if not math.isfinite(row["cum"]) or row["cum"] < 0:
             raise ValueError("bracket cum must be finite and non-negative")

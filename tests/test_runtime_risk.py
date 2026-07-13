@@ -151,6 +151,206 @@ def test_rejects_order_above_notional_limit():
     )
 
 
+def test_sell_limit_cannot_value_order_below_current_market():
+    _, gateway = _gateway(
+        risk=BacktestRiskEngine(max_order_notional=1_000.0),
+    )
+    ticket = gateway.place(
+        OrderIntent(
+            symbol="BTCUSDT",
+            side="SELL",
+            type="LIMIT",
+            quantity=20.0,
+            price=50.0,
+        ),
+        now=1,
+        reference_price=100.0,
+    )
+
+    assert ticket.accepted is False
+    assert ticket.reject_reason == "max-order-notional-exceeded"
+
+
+def test_upward_stop_uses_trigger_price_for_notional_limit():
+    _, gateway = _gateway(
+        risk=BacktestRiskEngine(max_order_notional=1_500.0),
+    )
+    ticket = gateway.place(
+        OrderIntent(
+            symbol="BTCUSDT",
+            side="BUY",
+            type="STOP_MARKET",
+            quantity=10.0,
+            trigger_price=200.0,
+        ),
+        now=1,
+        reference_price=100.0,
+    )
+
+    assert ticket.accepted is False
+    assert ticket.reject_reason == "max-order-notional-exceeded"
+
+
+def _tiered_leverage_gateway():
+    brackets = [
+        {
+            "bracket": 1,
+            "initialLeverage": 125,
+            "notionalFloor": 0.0,
+            "notionalCap": 250_000.0,
+            "maintMarginRatio": 0.004,
+            "cum": 0.0,
+        },
+        {
+            "bracket": 2,
+            "initialLeverage": 50,
+            "notionalFloor": 250_000.0,
+            "notionalCap": float("inf"),
+            "maintMarginRatio": 0.01,
+            "cum": 1_500.0,
+        },
+    ]
+    account = FuturesAccount(
+        initial_capital=1_000_000.0,
+        leverage=125.0,
+        max_position_fraction=125.0,
+        max_total_exposure=125.0,
+        maintenance_brackets=brackets,
+    )
+    broker = Broker(
+        ExchangeRules(0.0001, 0.00001, 0.0),
+        CostModel(0.0, 0.0, "percent", 0.0),
+    )
+    gateway = BacktestOrderGateway(
+        "BTCUSDT",
+        account,
+        leverage=125.0,
+        broker=broker,
+        risk=BacktestRiskEngine(),
+    )
+    return account, gateway, broker
+
+
+def test_notional_tier_rejects_leverage_above_bracket_maximum():
+    account, gateway, _ = _tiered_leverage_gateway()
+
+    ticket = gateway.place(
+        OrderIntent(symbol="BTCUSDT", side="BUY", quantity=3_000.0),
+        now=1,
+        reference_price=100.0,
+    )
+
+    assert ticket.accepted is False
+    assert ticket.reject_reason == "leverage-bracket-exceeded"
+    assert account.position is None
+
+
+def test_gap_across_notional_tier_rejects_fill_without_mutating_account():
+    account, gateway, broker = _tiered_leverage_gateway()
+    ticket = gateway.place(
+        OrderIntent(symbol="BTCUSDT", side="BUY", quantity=2_400.0),
+        now=1,
+        reference_price=100.0,
+    )
+    assert ticket.accepted is True
+
+    gateway.match(
+        {
+            "time": 2,
+            "open": 110.0,
+            "high": 110.0,
+            "low": 110.0,
+            "close": 110.0,
+            "volume": 1_000_000.0,
+        },
+        broker,
+        1,
+    )
+
+    view = gateway.get(ticket.client_order_id)
+    assert view is not None and view.status == OrderStatus.REJECTED
+    assert view.reject_reason == "leverage-bracket-exceeded"
+    assert account.position is None
+    assert account.wallet_balance == 1_000_000.0
+
+
+def test_initial_margin_is_enforced_when_exposure_caps_exceed_leverage():
+    account = FuturesAccount(
+        initial_capital=1_000.0,
+        leverage=2.0,
+        max_position_fraction=10.0,
+        max_total_exposure=10.0,
+        maintenance_brackets=[],
+    )
+    broker = Broker(
+        ExchangeRules(0.0001, 0.00001, 0.0),
+        CostModel(0.0, 0.0, "percent", 0.0),
+    )
+    gateway = BacktestOrderGateway(
+        "BTCUSDT",
+        account,
+        leverage=2.0,
+        broker=broker,
+        risk=BacktestRiskEngine(),
+    )
+
+    ticket = gateway.place(
+        OrderIntent(symbol="BTCUSDT", side="BUY", quantity=30.0),
+        now=1,
+        reference_price=100.0,
+    )
+
+    assert ticket.accepted is False
+    assert ticket.reject_reason == "insufficient-initial-margin"
+    assert account.position is None
+
+
+def test_open_gap_cannot_turn_accepted_order_into_margin_deficit():
+    account = FuturesAccount(
+        initial_capital=1_000.0,
+        leverage=2.0,
+        max_position_fraction=10.0,
+        max_total_exposure=10.0,
+        maintenance_brackets=[],
+    )
+    broker = Broker(
+        ExchangeRules(0.0001, 0.00001, 0.0),
+        CostModel(0.0, 0.0, "percent", 0.0),
+    )
+    gateway = BacktestOrderGateway(
+        "BTCUSDT",
+        account,
+        leverage=2.0,
+        broker=broker,
+        risk=BacktestRiskEngine(),
+    )
+    ticket = gateway.place(
+        OrderIntent(symbol="BTCUSDT", side="BUY", quantity=20.0),
+        now=1,
+        reference_price=100.0,
+    )
+    assert ticket.accepted is True
+
+    gateway.match(
+        {
+            "time": 2,
+            "open": 110.0,
+            "high": 110.0,
+            "low": 110.0,
+            "close": 110.0,
+            "volume": 1_000_000.0,
+        },
+        broker,
+        1,
+    )
+
+    view = gateway.get(ticket.client_order_id)
+    assert view is not None and view.status is OrderStatus.REJECTED
+    assert view.reject_reason == "insufficient-initial-margin"
+    assert account.position is None
+    assert account.wallet_balance == 1_000.0
+
+
 def test_market_order_without_reference_price_is_rejected():
     _assert_rejected(
         OrderIntent(symbol="BTCUSDT", side="BUY", type="MARKET", quantity=1.0),

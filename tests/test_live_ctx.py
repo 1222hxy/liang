@@ -260,6 +260,65 @@ def test_gateway_allow_orders_submits_once():
     }
 
 
+def test_immediate_fill_blocks_followup_until_position_snapshot_absorbs_it():
+    adapter = FakeAdapter(
+        klines_rows=_bars(3),
+        place_response={
+            "orderId": 999,
+            "status": "FILLED",
+            "quantity": 10.0,
+            "executedQuantity": 10.0,
+            "updateTime": 2,
+        },
+    )
+    gateway = LiveOrderGateway(adapter, "BTCUSDT", dry_run=False)
+    account = account_view_from_dict({
+        "totalMarginBalance": "1000",
+        "totalWalletBalance": "1000",
+        "availableBalance": "1000",
+    })
+    gateway.update_risk_snapshot(account, [], position_configs=[])
+
+    first = gateway.place(
+        OrderIntent(symbol="BTCUSDT", side="BUY", quantity=10.0),
+        now=1,
+        reference_price=100.0,
+    )
+    blocked = gateway.place(
+        OrderIntent(symbol="BTCUSDT", side="BUY", quantity=1.0),
+        now=1,
+        reference_price=100.0,
+    )
+
+    assert first.status is OrderStatus.FILLED
+    assert blocked.accepted is False
+    assert blocked.reject_reason == "position-snapshot-stale-after-fill"
+    assert len(adapter.placed) == 1
+
+    position = position_view_from_dict({
+        "symbol": "BTCUSDT",
+        "positionSide": "BOTH",
+        "positionAmt": "10",
+        "entryPrice": "100",
+        "markPrice": "100",
+        "notional": "1000",
+        "unrealizedProfit": "0",
+        "leverage": "1",
+        "marginType": "cross",
+        "updateTime": 3,
+    })
+    gateway.update_risk_snapshot(account, [position], position_configs=[position])
+    adapter._place_response = {"orderId": 1000, "status": "NEW"}
+    reducing = gateway.place(
+        OrderIntent(symbol="BTCUSDT", side="SELL", quantity=1.0),
+        now=3,
+        reference_price=100.0,
+    )
+
+    assert reducing.accepted is True
+    assert len(adapter.placed) == 2
+
+
 def test_gateway_rejects_bad_intent_without_submitting():
     adapter = FakeAdapter(klines_rows=_bars(3))
     gw = LiveOrderGateway(adapter, "BTCUSDT", dry_run=False)
@@ -720,6 +779,63 @@ def test_order_enabled_session_sync_reconciles_orders_and_trades():
     assert view.status is OrderStatus.PARTIALLY_FILLED
     assert view.executed_qty == 0.1
     assert len(session.order_gateway.fills(ticket.client_order_id)) == 1
+
+
+def test_sync_keeps_fill_watermark_when_order_history_leads_positions():
+    adapter, session = _session(allow_orders=True)
+    asyncio.run(session.sync())
+    first = session.order_gateway.place(
+        OrderIntent(symbol="BTCUSDT", side="BUY", quantity=10.0),
+        now=1,
+        reference_price=100.0,
+    )
+    assert first.accepted is True
+
+    adapter._open_orders = []
+    adapter._order_history = [{
+        "orderId": 999,
+        "clientOrderId": first.client_order_id,
+        "status": "FILLED",
+        "quantity": 10.0,
+        "executedQuantity": 10.0,
+        "updateTime": 2,
+    }]
+    adapter._positions = []
+    asyncio.run(session.sync())
+
+    blocked = session.order_gateway.place(
+        OrderIntent(symbol="BTCUSDT", side="BUY", quantity=1.0),
+        now=2,
+        reference_price=100.0,
+    )
+    assert blocked.accepted is False
+    assert blocked.reject_reason == "position-snapshot-stale-after-fill"
+    assert len(adapter.placed) == 1
+
+    adapter._positions = [{
+        "symbol": "BTCUSDT",
+        "positionSide": "BOTH",
+        "positionAmt": "10",
+        "entryPrice": "100",
+        "markPrice": "100",
+        "notional": "1000",
+        "unrealizedProfit": "0",
+        "leverage": "1",
+        "marginType": "cross",
+        "initialMargin": "1000",
+        "maintMargin": "4",
+        "updateTime": 3,
+    }]
+    asyncio.run(session.sync())
+    adapter._place_response = {"orderId": 1000, "status": "NEW"}
+    reducing = session.order_gateway.place(
+        OrderIntent(symbol="BTCUSDT", side="SELL", quantity=1.0),
+        now=3,
+        reference_price=100.0,
+    )
+
+    assert reducing.accepted is True
+    assert len(adapter.placed) == 2
 
 
 def test_order_enabled_session_requires_snapshot_and_enforces_total_exposure():

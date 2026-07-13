@@ -185,11 +185,6 @@ class LiveRuntimeSession:
         self._data.refresh(klines, mark.get("markPrice", 0.0), mark.get("lastFundingRate", 0.0))
         self._account.refresh(account)
         self._positions.refresh(positions)
-        self._gateway.update_risk_snapshot(
-            self._account.snapshot(),
-            self._positions.list(),
-            position_configs=[position_view_from_dict(item) for item in positions],
-        )
         snapshot_now = (
             int(klines[-1].get("time") or 0)
             if klines
@@ -202,6 +197,11 @@ class LiveRuntimeSession:
                 trades=list(snapshot[7]),
                 now=snapshot_now,
             )
+        self._gateway.update_risk_snapshot(
+            self._account.snapshot(),
+            self._positions.list(),
+            position_configs=[position_view_from_dict(item) for item in positions],
+        )
         if not klines:
             return None
         close = self._data.value("close") or float(mark.get("markPrice") or 0.0)

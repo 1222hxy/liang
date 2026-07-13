@@ -308,6 +308,49 @@ def test_runtime_strategy_trades_through_ctx():
     assert res.exposure_series[-1]["value"] == 0.0
 
 
+def test_runtime_trade_excursions_follow_bars_held_from_the_open():
+    class BuyOnce:
+        params = {}
+
+        def prepare(self, bars):
+            pass
+
+        def on_bar(self, ctx):
+            if ctx.index == 0:
+                ctx.orders.place(OrderIntent(
+                    symbol=ctx.symbol,
+                    side="BUY",
+                    type="MARKET",
+                    quantity=1.0,
+                ))
+
+    bars = [
+        {"time": 0, "open": 100.0, "high": 100.0, "low": 100.0,
+         "close": 100.0, "volume": 1_000.0, "interval": "1h"},
+        {"time": 3600, "open": 100.0, "high": 120.0, "low": 90.0,
+         "close": 110.0, "volume": 1_000.0, "interval": "1h"},
+        {"time": 7200, "open": 110.0, "high": 115.0, "low": 100.0,
+         "close": 110.0, "volume": 1_000.0, "interval": "1h"},
+    ]
+    runtime = run_runtime_backtest(
+        bars,
+        BuyOnce(),
+        FuturesEngineConfig(
+            initial_capital=10_000.0,
+            rules=ExchangeRules(0.0001, 0.00001, 0.0),
+            cost=CostModel(0.0, 0.0, "percent", 0.0),
+            leverage=1.0,
+            max_position_fraction=1.0,
+            max_total_exposure=1.0,
+        ),
+        symbol="BTCUSDT",
+    )
+
+    trade = runtime.result.trades[0]
+    assert trade["mfePct"] == 0.2
+    assert trade["maePct"] == -0.1
+
+
 def test_runtime_forwards_mark_bars_to_trailing_orders_end_to_end():
     class PlaceTrailingOnce:
         params = {}

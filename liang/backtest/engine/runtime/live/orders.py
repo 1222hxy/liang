@@ -104,6 +104,8 @@ class LiveOrderGateway(OrderGatewayLike):
         self._risk = risk if risk is not None else LiveRiskEngine()
         self._risk_account: AccountView | None = None
         self._risk_positions: list[PositionView] = []
+        self._risk_snapshot_quantities: dict[str, float] = {}
+        self._unabsorbed_execution_endpoints: dict[str, float] = {}
         self._eids = OrderIdGenerator("eng")
         self._cids = OrderIdGenerator("rt")
         self._fids = OrderIdGenerator("fill-live")
@@ -137,11 +139,25 @@ class LiveOrderGateway(OrderGatewayLike):
         """Install the latest atomic venue snapshot used by pre-trade risk."""
         self._risk_account = account
         self._risk_positions = list(positions)
-        for position in position_configs if position_configs is not None else positions:
+        configs = position_configs if position_configs is not None else positions
+        snapshot_quantities: dict[str, float] = {}
+        for position in configs:
+            symbol = str(position.symbol).upper()
+            snapshot_quantities[symbol] = (
+                snapshot_quantities.get(symbol, 0.0) + float(position.qty)
+            )
             if position.symbol == self._symbol and position.leverage > 0:
                 self._leverage_by_symbol[self._symbol] = float(position.leverage)
                 self._margin_mode_by_symbol[self._symbol] = str(position.margin_mode)
                 self._config_updated_at[self._symbol] = int(position.updated_at)
+        for symbol, expected in list(
+            self._unabsorbed_execution_endpoints.items()
+        ):
+            observed = snapshot_quantities.get(symbol, 0.0)
+            tolerance = max(1e-12, abs(expected) * 1e-9)
+            if abs(observed - expected) <= tolerance:
+                self._unabsorbed_execution_endpoints.pop(symbol, None)
+        self._risk_snapshot_quantities = snapshot_quantities
 
     def position_config(self, symbol: str) -> PositionConfigView:
         target = str(symbol).upper()
@@ -219,6 +235,14 @@ class LiveOrderGateway(OrderGatewayLike):
                 and str(intent.margin_mode).lower() != position_config.margin_mode.lower()
             ):
                 decision = RiskDecision(False, "margin-mode-mismatch")
+            elif (
+                self._symbol in self._unabsorbed_execution_endpoints
+                and not (intent.reduce_only or intent.close_position)
+            ):
+                decision = RiskDecision(
+                    False,
+                    "position-snapshot-stale-after-fill",
+                )
             else:
                 decision = self._risk.evaluate(
                     intent,
@@ -287,6 +311,7 @@ class LiveOrderGateway(OrderGatewayLike):
                 quantity_anomaly = self._apply_response_quantities(
                     view,
                     response_data,
+                    filled=response_status is OrderStatus.FILLED,
                 )
                 self._remember_venue_update_time(view, response_data)
                 view.reject_reason = ""
@@ -353,6 +378,7 @@ class LiveOrderGateway(OrderGatewayLike):
             quantity_anomaly = self._apply_response_quantities(
                 view,
                 response_data,
+                filled=status is OrderStatus.FILLED,
             )
             self._remember_venue_update_time(view, response_data)
             view.status = status
@@ -549,6 +575,8 @@ class LiveOrderGateway(OrderGatewayLike):
         self,
         view: OrderView,
         data: dict[str, Any],
+        *,
+        filled: bool = False,
     ) -> bool:
         orig = _dict_float(data, "quantity", "origQty", "orig_qty")
         executed = _dict_float(
@@ -560,7 +588,7 @@ class LiveOrderGateway(OrderGatewayLike):
         if orig is not None and orig > 0:
             view.orig_qty = orig
         if executed is None:
-            executed = view.executed_qty
+            executed = view.orig_qty if filled else view.executed_qty
         return self._apply_executed_quantity(view, executed)
 
     def _apply_executed_quantity(
@@ -568,6 +596,7 @@ class LiveOrderGateway(OrderGatewayLike):
         view: OrderView,
         candidate: float,
     ) -> bool:
+        previous = view.executed_qty
         candidate = max(view.executed_qty, float(candidate), 0.0)
         anomaly = False
         if view.orig_qty > 0:
@@ -575,7 +604,23 @@ class LiveOrderGateway(OrderGatewayLike):
             anomaly = candidate > view.orig_qty + tolerance
             candidate = min(candidate, view.orig_qty)
         view.executed_qty = candidate
+        executed_delta = candidate - previous
+        if executed_delta > 1e-12:
+            self._record_execution_delta(view, executed_delta)
         return anomaly
+
+    def _record_execution_delta(
+        self,
+        view: OrderView,
+        quantity: float,
+    ) -> None:
+        symbol = str(view.symbol).upper()
+        endpoint = self._unabsorbed_execution_endpoints.get(
+            symbol,
+            self._risk_snapshot_quantities.get(symbol, 0.0),
+        )
+        signed = float(quantity) if view.side == "BUY" else -float(quantity)
+        self._unabsorbed_execution_endpoints[symbol] = endpoint + signed
 
     def _emit_quantity_anomaly(self, view: OrderView, now: int) -> None:
         reason = "venue-executed-qty-exceeds-orig"
@@ -615,8 +660,12 @@ class LiveOrderGateway(OrderGatewayLike):
         if venue_id is not None:
             view.venue_order_id = str(venue_id)
             self._venue_to_client[str(venue_id)] = view.client_order_id
-        quantity_anomaly = self._apply_response_quantities(view, row)
         mapped = _map_venue_status(_dict_value(row, "status"))
+        quantity_anomaly = self._apply_response_quantities(
+            view,
+            row,
+            filled=mapped is OrderStatus.FILLED,
+        )
         if mapped is not None and _status_can_advance(view.status, mapped):
             view.status = mapped
             view.reject_reason = ""

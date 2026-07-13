@@ -646,6 +646,103 @@ def test_l1_runtime_runs_tick_strategy_and_fills_on_next_event():
     assert result.order_events[0]["eventType"] == "SUBMITTED"
 
 
+def test_l1_runtime_deduplicates_identical_event_before_matching():
+    class Strategy:
+        params = {}
+
+        def on_market_event(self, ctx, event):
+            if not hasattr(self, "ticket"):
+                self.ticket = ctx.orders.place(OrderIntent(
+                    symbol="BTCUSDT", side="BUY", type="MARKET", quantity=10,
+                ))
+
+    event = _bbo(seq=1, ask_qty=20)
+    result = run_l1_backtest(
+        [event, event],
+        Strategy(),
+        L1EngineConfig(rules=ExchangeRules(1.0, 1.0, 0.0)),
+        symbol="BTCUSDT",
+    )
+
+    assert result.fills == []
+    assert result.positions == []
+
+
+def test_l1_runtime_rejects_conflicting_event_identity_and_receive_sequence():
+    first = _bbo(seq=1, ask_qty=20)
+    conflicting_id = BboUpdate(
+        event_id=first.event_id,
+        symbol=first.symbol,
+        exchange_ts_ns=first.exchange_ts_ns,
+        local_receive_ts_ns=first.local_receive_ts_ns + 1,
+        receive_seq=2,
+        bid_price_ticks=first.bid_price_ticks,
+        bid_quantity_lots=first.bid_quantity_lots,
+        ask_price_ticks=first.ask_price_ticks,
+        ask_quantity_lots=21,
+        update_id=2,
+    )
+    with pytest.raises(ValueError, match="conflicting event_id"):
+        run_l1_backtest(
+            [first, conflicting_id],
+            object(),
+            L1EngineConfig(rules=ExchangeRules(1.0, 1.0, 0.0)),
+            symbol="BTCUSDT",
+        )
+
+    conflicting_sequence = _bbo(seq=2, ask_qty=20)
+    conflicting_sequence = BboUpdate(
+        event_id=conflicting_sequence.event_id,
+        symbol=conflicting_sequence.symbol,
+        exchange_ts_ns=conflicting_sequence.exchange_ts_ns,
+        local_receive_ts_ns=conflicting_sequence.local_receive_ts_ns,
+        receive_seq=first.receive_seq,
+        bid_price_ticks=conflicting_sequence.bid_price_ticks,
+        bid_quantity_lots=conflicting_sequence.bid_quantity_lots,
+        ask_price_ticks=conflicting_sequence.ask_price_ticks,
+        ask_quantity_lots=conflicting_sequence.ask_quantity_lots,
+        update_id=conflicting_sequence.update_id,
+    )
+    with pytest.raises(ValueError, match="conflicting receive_seq"):
+        run_l1_backtest(
+            [first, conflicting_sequence],
+            object(),
+            L1EngineConfig(rules=ExchangeRules(1.0, 1.0, 0.0)),
+            symbol="BTCUSDT",
+        )
+
+
+def test_l1_runtime_revalues_open_position_from_each_bbo_without_mark_feed():
+    class Strategy:
+        params = {}
+
+        def on_market_event(self, ctx, event):
+            if not hasattr(self, "ticket"):
+                self.ticket = ctx.orders.place(OrderIntent(
+                    symbol="BTCUSDT", side="BUY", type="MARKET", quantity=10,
+                ))
+
+    events = [
+        _bbo(seq=1, bid=99, ask=101, ask_qty=20),
+        _bbo(seq=2, bid=100, ask=102, ask_qty=20),
+        _bbo(seq=3, bid=199, ask=201, ask_qty=20),
+    ]
+    result = run_l1_backtest(
+        events,
+        Strategy(),
+        L1EngineConfig(
+            initial_capital=10_000.0,
+            rules=ExchangeRules(1.0, 1.0, 0.0),
+            cost=CostModel(0.0, 0.0, "percent", 0.0),
+        ),
+        symbol="BTCUSDT",
+    )
+
+    assert result.fills[0]["price"] == 102.0
+    assert result.final_capital == 10_980.0
+    assert result.equity_series[-1]["value"] == 10_980.0
+
+
 def test_l1_runtime_keeps_bar_and_tick_callbacks_separate():
     class Strategy:
         params = {}

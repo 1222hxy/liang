@@ -20,6 +20,7 @@ from liang.backtest.engine.runtime.matching import (
     MatchOutcome,
 )
 from liang.backtest.engine.runtime.orders import BacktestOrderGateway
+from liang.backtest.engine.runtime.risk import BacktestRiskEngine
 from liang.backtest.engine.runtime.types import OrderIntent, OrderStatus
 
 
@@ -127,6 +128,38 @@ def test_stop_market_gaps_fill_at_open_for_both_sides():
         assert acc.position is not None
 
 
+def test_open_and_intrabar_phases_share_one_bar_liquidity_budget():
+    acc, gateway, broker = _gw()
+    bar = _raw_bars(
+        [(100.0, 101.0, 90.0, 95.0)],
+        volume=10.0,
+    )[0]
+    gateway.place(
+        OrderIntent(symbol="BTCUSDT", side="BUY", type="MARKET", quantity=6.0),
+        now=bar["time"] - 1,
+    )
+    intrabar = gateway.place(
+        OrderIntent(
+            symbol="BTCUSDT", side="BUY", type="LIMIT", quantity=6.0, price=95.0,
+        ),
+        now=bar["time"] - 1,
+    )
+
+    budget = gateway.match(bar, broker, 1, phase="open")
+    gateway.match(
+        bar,
+        broker,
+        1,
+        phase="intrabar",
+        liquidity_budget=budget,
+    )
+
+    assert acc.position is not None
+    assert acc.position.quantity == 10.0
+    assert gateway.get(intrabar.client_order_id).status == OrderStatus.PARTIALLY_FILLED
+    assert gateway.get(intrabar.client_order_id).executed_qty == 4.0
+
+
 # --- TAKE_PROFIT_MARKET ---------------------------------------------------
 
 def test_take_profit_market_closes_long():
@@ -196,6 +229,79 @@ def test_reduce_only_close_bypasses_min_notional_but_open_does_not():
     assert gateway.get(closed.client_order_id).status == OrderStatus.FILLED
     assert account.position is None
     assert account.trades[0]["exitPrice"] == 90.0
+
+
+def test_competing_spot_sells_cannot_mutate_account_into_a_short():
+    broker = _broker()
+    account = FuturesAccount(
+        initial_capital=1_000.0,
+        market_type="spot",
+        max_position_fraction=1.0,
+        max_total_exposure=1.0,
+    )
+    seed = broker.build_fill(
+        side="BUY",
+        reference_price=10.0,
+        requested_quantity=10.0,
+        bar_volume=1_000.0,
+    )
+    account.open(
+        seed,
+        side_sign=1,
+        time=0,
+        index=0,
+        reason="seed",
+        leverage=1.0,
+        mark_price=10.0,
+        stop=None,
+        take=None,
+        trail=None,
+    )
+    gateway = BacktestOrderGateway(
+        "BTCUSDT",
+        account,
+        leverage=1.0,
+        broker=broker,
+        risk=BacktestRiskEngine(allow_short=False),
+    )
+    reduce_order = gateway.place(
+        OrderIntent(
+            symbol="BTCUSDT",
+            side="SELL",
+            type="MARKET",
+            quantity=10.0,
+            reduce_only=True,
+        ),
+        now=1,
+        reference_price=10.0,
+    )
+    ordinary_sell = gateway.place(
+        OrderIntent(
+            symbol="BTCUSDT", side="SELL", type="MARKET", quantity=10.0,
+        ),
+        now=1,
+        reference_price=10.0,
+    )
+
+    gateway.match(
+        {
+            "time": 2,
+            "open": 10.0,
+            "high": 10.0,
+            "low": 10.0,
+            "close": 10.0,
+            "volume": 1_000.0,
+        },
+        broker,
+        1,
+    )
+
+    assert gateway.get(reduce_order.client_order_id).status == OrderStatus.FILLED
+    rejected = gateway.get(ordinary_sell.client_order_id)
+    assert rejected.status == OrderStatus.REJECTED
+    assert rejected.reject_reason == "spot-short-not-allowed"
+    assert account.position is None
+    assert account.wallet_balance == 1_000.0
 
 
 # --- TRAILING_STOP_MARKET ------------------------------------------------
@@ -571,7 +677,10 @@ def test_marketable_limit_is_taker_but_resting_limit_remains_maker():
 
 def test_partial_fill_over_multiple_bars():
     """max_participation caps each bar's fill; order bleeds into the book."""
-    acc, gw, broker = _gw(matcher=BarMatcher(max_participation=0.1))
+    acc, gw, broker = _gw(
+        capital=100_000,
+        matcher=BarMatcher(max_participation=0.1),
+    )
     bars = _bars([100, 94, 94, 94, 94, 94], volume=1000.0)
     cid = gw.place(OrderIntent(symbol="BTCUSDT", side="BUY", type="LIMIT",
                                price=95.0, quantity=500.0),
@@ -970,6 +1079,99 @@ def test_fok_fills_fully_when_capacity_is_sufficient():
     assert view.status == OrderStatus.FILLED
     assert view.executed_qty == 500.0
     assert sum(fill.quantity for fill in gw.fills(cid)) == 500.0
+
+
+def test_fok_quantity_is_canonicalized_before_all_or_none_check():
+    broker = Broker(
+        ExchangeRules(tick_size=0.01, step_size=1.0, min_notional=0.0),
+        CostModel(0.0, 0.0, "percent", 0.0),
+    )
+    account = FuturesAccount(
+        initial_capital=1_000_000,
+        leverage=1,
+        max_position_fraction=1,
+        max_total_exposure=1,
+    )
+    gw = BacktestOrderGateway(
+        "BTCUSDT",
+        account,
+        leverage=1,
+        broker=broker,
+        matcher=BarMatcher(),
+    )
+    bars = _raw_bars([
+        (100, 101, 99, 100),
+        (100, 101, 99, 100),
+    ])
+    cid = gw.place(
+        OrderIntent(
+            symbol="BTCUSDT",
+            side="BUY",
+            type="LIMIT",
+            price=101.0,
+            quantity=1.9,
+            time_in_force="FOK",
+        ),
+        now=bars[0]["time"],
+    ).client_order_id
+
+    gw.match(bars[1], broker, 1)
+
+    view = gw.get(cid)
+    assert view.orig_qty == 1.0
+    assert view.executed_qty == 1.0
+    assert view.status == OrderStatus.FILLED
+
+
+def test_fok_flip_is_atomic_when_open_leg_fails_min_notional():
+    broker = Broker(
+        ExchangeRules(tick_size=0.01, step_size=0.01, min_notional=10.0),
+        CostModel(0.0, 0.0, "percent", 0.0),
+    )
+    account = FuturesAccount(
+        initial_capital=1_000_000,
+        leverage=1,
+        max_position_fraction=1,
+        max_total_exposure=1,
+    )
+    gw = BacktestOrderGateway(
+        "BTCUSDT",
+        account,
+        leverage=1,
+        broker=broker,
+        matcher=BarMatcher(),
+    )
+    bars = _raw_bars([
+        (100, 101, 99, 100),
+        (100, 101, 99, 100),
+        (100, 101, 99, 100),
+    ])
+    gw.place(
+        OrderIntent(symbol="BTCUSDT", side="BUY", type="MARKET", quantity=1.0),
+        now=bars[0]["time"],
+    )
+    gw.match(bars[1], broker, 1)
+    cid = gw.place(
+        OrderIntent(
+            symbol="BTCUSDT",
+            side="SELL",
+            type="LIMIT",
+            price=99.0,
+            quantity=1.05,
+            time_in_force="FOK",
+        ),
+        now=bars[1]["time"],
+    ).client_order_id
+
+    gw.match(bars[2], broker, 2)
+
+    view = gw.get(cid)
+    assert view.status == OrderStatus.EXPIRED
+    assert view.executed_qty == 0.0
+    assert gw.fills(cid) == []
+    assert account.position is not None
+    assert account.position.quantity == 1.0
+    assert account.trades == []
 
 
 def test_ioc_partially_fills_then_expires_remainder_on_same_bar():

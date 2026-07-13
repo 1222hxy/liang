@@ -1,3 +1,4 @@
+import asyncio
 import json
 import time
 import zipfile
@@ -13,8 +14,10 @@ from liang.api import (
     BacktestCreateRequest,
     FuturesOrderRequest,
     _apply_snapshot_strategy_params,
+    _emit_backtest_event,
     _futures_order_payload,
     app,
+    backtest_stream,
     build_futures_stream_names,
     build_market_stream_names,
     normalize_depth_event,
@@ -37,6 +40,50 @@ from liang.futures_adapter import (
     normalize_futures_trade,
 )
 from liang.network import ensure_binance_no_proxy
+
+
+def test_backtest_stream_broadcasts_terminal_event_to_every_subscriber():
+    class ConnectedRequest:
+        async def is_disconnected(self) -> bool:
+            return False
+
+    async def scenario() -> None:
+        task_id = "bt_broadcast_test"
+        task = {
+            "status": "running",
+            "events": [],
+            "subscribers": set(),
+        }
+        BACKTEST_TASKS[task_id] = task
+        first = await backtest_stream(task_id, ConnectedRequest())
+        second = await backtest_stream(task_id, ConnectedRequest())
+        readers = [
+            asyncio.create_task(anext(first.body_iterator)),
+            asyncio.create_task(anext(second.body_iterator)),
+        ]
+        try:
+            for _attempt in range(10):
+                await asyncio.sleep(0)
+                if len(task["subscribers"]) == 2:
+                    break
+            assert len(task["subscribers"]) == 2
+
+            task["status"] = "completed"
+            _emit_backtest_event(task, task_id, "completed", reportPath="report.json")
+            lines = await asyncio.wait_for(asyncio.gather(*readers), timeout=1.0)
+
+            assert lines == ["event: completed\n", "event: completed\n"]
+        finally:
+            for reader in readers:
+                if not reader.done():
+                    reader.cancel()
+            await first.body_iterator.aclose()
+            await second.body_iterator.aclose()
+            BACKTEST_TASKS.pop(task_id, None)
+
+        assert task["subscribers"] == set()
+
+    asyncio.run(scenario())
 
 
 def test_snapshot_market_defaults_script_execution_market():

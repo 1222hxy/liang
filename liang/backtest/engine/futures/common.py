@@ -178,11 +178,15 @@ def finalize_futures_result(
         mark_fallback_count
         or configured_mark_fallback
     )
-    liquidation_modelled = (
-        symbol_brackets_modelled
-        if config.maintenance_brackets_by_symbol
-        else bool(config.maintenance_brackets)
-    )
+    liquidation_modelled = bool(getattr(
+        account,
+        "liquidation_modelled",
+        (
+            symbol_brackets_modelled
+            if config.maintenance_brackets_by_symbol
+            else bool(config.maintenance_brackets)
+        ),
+    ))
     futures = {
         "market": "futures",
         "leverage": round(config.leverage, 4),

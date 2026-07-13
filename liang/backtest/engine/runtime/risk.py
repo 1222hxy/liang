@@ -139,8 +139,11 @@ class BacktestRiskEngine:
             str(item).upper(): float(mark)
             for item, mark in (marks or {}).items()
         }
-        if normalized_symbol not in current_marks:
-            current_marks[normalized_symbol] = float(reference_price or price)
+        current_marks[normalized_symbol] = max(
+            current_marks.get(normalized_symbol, 0.0),
+            float(reference_price or 0.0),
+            float(price),
+        )
 
         signed_order_quantity = float(intent.quantity) * (
             1.0 if intent.side == "BUY" else -1.0
@@ -190,6 +193,23 @@ class BacktestRiskEngine:
         total_risk_increased = (
             final_total_notional > baseline_total_notional + tolerance
         )
+        if symbol_risk_increased:
+            brackets = account.maintenance_brackets_for(normalized_symbol)
+            if (
+                account.multi_symbol_mode
+                and account.maintenance_model_enabled
+                and not brackets
+            ):
+                return RiskDecision(False, "maintenance-brackets-unavailable")
+            maximum_leverage = account.max_initial_leverage(
+                final_symbol_notional,
+                normalized_symbol,
+            )
+            if (
+                maximum_leverage is not None
+                and float(leverage) > maximum_leverage + tolerance
+            ):
+                return RiskDecision(False, "leverage-bracket-exceeded")
         if has_mark_snapshot and (symbol_risk_increased or total_risk_increased):
             try:
                 equity = account.equity(current_marks)
@@ -210,6 +230,19 @@ class BacktestRiskEngine:
             )
             if total_risk_increased and final_total_notional > exposure_limit + tolerance:
                 return RiskDecision(False, "max-total-exposure-exceeded")
+            if not account.is_spot:
+                required_initial_margin = 0.0
+                for item, item_notional in final_notionals.items():
+                    item_leverage = (
+                        float(leverage)
+                        if item == normalized_symbol
+                        else float(account.leverage_for(item))
+                    )
+                    if not is_positive_finite(item_leverage):
+                        return RiskDecision(False, "invalid-leverage")
+                    required_initial_margin += item_notional / item_leverage
+                if required_initial_margin > max(float(equity), 0.0) + tolerance:
+                    return RiskDecision(False, "insufficient-initial-margin")
 
         return RiskDecision(True)
 
@@ -294,7 +327,11 @@ class LiveRiskEngine:
             if is_positive_finite(position.mark_price)
         }
         normalized_symbol = str(symbol).upper()
-        marks[normalized_symbol] = float(price)
+        marks[normalized_symbol] = max(
+            marks.get(normalized_symbol, 0.0),
+            float(reference_price or 0.0),
+            float(price),
+        )
         pending: dict[str, list[float]] = {}
         for order in open_orders:
             if order.reduce_only or order.close_position:

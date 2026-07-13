@@ -201,6 +201,16 @@ class BacktestOrderGateway(OrderGatewayLike):
         backtest).
         """
         intent = normalize_order_intent(intent, symbol_fallback=self._symbol)
+        if intent.quantity is not None:
+            broker = self._broker_for(intent.symbol or self._symbol)
+            if broker is not None:
+                intent = replace(
+                    intent,
+                    quantity=max(
+                        broker.rules.floor_quantity(float(intent.quantity)),
+                        0.0,
+                    ),
+                )
         if intent.leverage is None:
             intent = replace(intent, leverage=self.leverage_for(intent.symbol))
         eid = self._eids.next()
@@ -582,7 +592,9 @@ class BacktestOrderGateway(OrderGatewayLike):
         *,
         position_index: int | None = None,
         mark_bar: dict[str, Any] | None = None,
-    ) -> None:
+        phase: str | None = None,
+        liquidity_budget: BarLiquidityBudget | None = None,
+    ) -> BarLiquidityBudget:
         """Evaluate active orders while keeping clock and ledger indices distinct.
 
         ``index`` is the merged runtime clock used by latency and matching.
@@ -590,7 +602,11 @@ class BacktestOrderGateway(OrderGatewayLike):
         position/trade ledger.  They are identical in single-symbol runs.
         ``mark_bar`` is an optional mark-price OHLC used only by order types
         whose trigger contract explicitly requires it (currently trailing).
+        ``phase`` lets the runner process open fills before bar-range events.
+        Non-fill lifecycle outcomes are finalized during the intrabar phase.
         """
+        if phase not in {None, "open", "intrabar"}:
+            raise ValueError("match phase must be 'open', 'intrabar', or None")
         self._bar_index = index
         ledger_index = index if position_index is None else position_index
         now = int(bar["time"])
@@ -609,6 +625,17 @@ class BacktestOrderGateway(OrderGatewayLike):
                 bar_index=index,
                 mark_bar=mark_bar,
             )
+            if phase is not None:
+                decision_phase = (
+                    decision.fill_phase
+                    if decision.outcome == MatchOutcome.FILL
+                    else "intrabar"
+                )
+                # Custom matchers predate phase metadata. Treat their fills as
+                # intrabar so an unclassified fill cannot bypass liquidation.
+                decision_phase = decision_phase or "intrabar"
+                if decision_phase != phase:
+                    continue
             if decision.trailing_activated is not None:
                 live.view.trailing_activated = bool(decision.trailing_activated)
             if decision.trailing_watermark is not None:
@@ -617,7 +644,7 @@ class BacktestOrderGateway(OrderGatewayLike):
                 live.view.triggered = True
             candidates.append((live, decision))
 
-        budget = (
+        budget = liquidity_budget or (
             self._matcher.new_budget(bar)
             if isinstance(self._matcher, BarMatcher)
             else BarLiquidityBudget(float("inf"), float("inf"))
@@ -655,6 +682,26 @@ class BacktestOrderGateway(OrderGatewayLike):
                         reason="FOK-liquidity-exhausted",
                     )
                     continue
+                if tif == "FOK" and not self._execution_for(
+                    live.view.symbol
+                ).can_execute_fully(
+                    live.view,
+                    broker,
+                    reference_price=float(decision.fill_price),
+                    quantity=remaining,
+                    volume=volume,
+                    is_maker=decision.is_maker,
+                ):
+                    if not bypasses_budget:
+                        budget.refund(available)
+                    self._transition(
+                        live,
+                        OrderStatus.EXPIRED,
+                        "EXPIRED",
+                        now,
+                        reason="FOK-execution-unavailable",
+                    )
+                    continue
                 if available <= 0:
                     if _expires_without_capacity(live):
                         self._transition(
@@ -688,6 +735,7 @@ class BacktestOrderGateway(OrderGatewayLike):
                 self._transition(live, OrderStatus.EXPIRED, "EXPIRED", now,
                                  reason=decision.reject_reason)
                 continue
+        return budget
 
     def expire_all(self, *, now: int, reason: str = "end-of-range") -> None:
         """Cancel every still-active order (end of backtest range)."""
@@ -876,6 +924,11 @@ class BacktestOrderGateway(OrderGatewayLike):
         if intent.quantity is not None:
             return max(float(intent.quantity), 0.0)
         return 0.0
+
+    def _broker_for(self, symbol: str) -> Broker | None:
+        if isinstance(self._broker, Mapping):
+            return self._broker.get(str(symbol).upper())
+        return self._broker
 
 
 def _expires_without_capacity(live: _LiveOrder) -> bool:

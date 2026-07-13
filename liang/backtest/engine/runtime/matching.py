@@ -61,6 +61,7 @@ class MatchDecision:
     trailing_activated: bool | None = None
     trailing_watermark: float | None = None
     reject_reason: str = ""
+    fill_phase: str | None = None
 
 
 @dataclass
@@ -200,7 +201,12 @@ class BarMatcher:
         volume = float(bar.get("volume", 0.0))
 
         if otype == "MARKET":
-            return MatchDecision(MatchOutcome.FILL, fill_price=open_price, is_maker=False)
+            return MatchDecision(
+                MatchOutcome.FILL,
+                fill_price=open_price,
+                is_maker=False,
+                fill_phase="open",
+            )
 
         if otype in _LIMIT_TYPES:
             return self._eval_limit(view, intent, open_price, high, low, volume)
@@ -209,6 +215,13 @@ class BarMatcher:
             # Market-variant conditionals never rest: trigger then fill fully.
             if _triggered(otype, view.side, intent.trigger_price, high, low):
                 trigger = float(intent.trigger_price)
+                gap_triggered = _triggered(
+                    otype,
+                    view.side,
+                    intent.trigger_price,
+                    open_price,
+                    open_price,
+                )
                 return MatchDecision(
                     MatchOutcome.FILL,
                     fill_price=_conditional_market_fill_price(
@@ -218,6 +231,7 @@ class BarMatcher:
                         open_price,
                     ),
                     is_maker=False,
+                    fill_phase="open" if gap_triggered else "intrabar",
                 )
             return MatchDecision(MatchOutcome.SKIP)
 
@@ -256,6 +270,7 @@ class BarMatcher:
                 MatchOutcome.FILL,
                 fill_price=execution_open,
                 is_maker=False,
+                fill_phase="open",
                 triggered=True,
                 trailing_activated=True,
                 trailing_watermark=view.trailing_watermark,
@@ -311,6 +326,7 @@ class BarMatcher:
                 MatchOutcome.FILL,
                 fill_price=execution_open if gap_triggered else trigger_price,
                 is_maker=False,
+                fill_phase="open" if gap_triggered else "intrabar",
                 triggered=True,
                 trailing_activated=True,
                 trailing_watermark=watermark,
@@ -355,6 +371,7 @@ class BarMatcher:
             reference_price,
             volume,
             is_maker=not is_taker,
+            fill_phase="open" if marketable else "intrabar",
         )
 
     def _eval_conditional_limit(
@@ -393,12 +410,22 @@ class BarMatcher:
                 reject_reason="post-only-would-take",
             )
         if marketable or _crosses_intrabar(view.side, price, high, low):
+            gap_triggered = _triggered(
+                otype,
+                view.side,
+                intent.trigger_price,
+                open_price,
+                open_price,
+            )
             decision = self._limited_fill(
                 view,
                 intent,
                 activation_price if marketable else price,
                 volume,
                 is_maker=not marketable,
+                fill_phase=(
+                    "open" if gap_triggered and marketable else "intrabar"
+                ),
             )
             decision.triggered = True
             return decision
@@ -419,6 +446,7 @@ class BarMatcher:
         volume: float,
         *,
         is_maker: bool = True,
+        fill_phase: str,
     ) -> MatchDecision:
         remaining = max(view.orig_qty - view.executed_qty, 0.0)
         qty = self._partial_qty(view, volume)
@@ -434,6 +462,7 @@ class BarMatcher:
             fill_price=price,
             fill_quantity=qty,
             is_maker=is_maker,
+            fill_phase=fill_phase,
         )
 
     def _partial_qty(self, view: OrderView, volume: float) -> float | None:

@@ -215,9 +215,13 @@ def run_runtime_backtest(bars: list[dict[str, Any]] | dict[str, list[dict[str, A
         before_open, at_open = funding.crossed(previous_time, time)
 
         settle_funding_points(account, before_open, mark_price=mark_bar["open"])
+        opening_mark = {
+            key: float(mark_bar["open"])
+            for key in ("open", "high", "low", "close")
+        }
         liquidation = (
             liquidate_if_needed(
-                account, mark_bar, time=time, index=index, cost=config.cost,
+                account, opening_mark, time=time, index=index, cost=config.cost,
                 insurance_fee_rate=config.liquidation_insurance_fee,
             )
             if config.market_type == "futures" else None
@@ -234,10 +238,23 @@ def run_runtime_backtest(bars: list[dict[str, Any]] | dict[str, list[dict[str, A
                     volume, index,
                 )
 
-        # 1) Match orders queued on the PREVIOUS close, at THIS bar's open/range.
+        # 1) Match only fills causally executable at this bar's open.
+        liquidity_budget = None
         if liquidation is None:
-            gateway.match(bar, broker, index, mark_bar=mark_bar)
+            liquidity_budget = gateway.match(
+                bar,
+                broker,
+                index,
+                mark_bar=mark_bar,
+                phase="open",
+            )
+
+        # Funding at the exact open observes the portfolio after open-phase
+        # orders, but cannot charge a conditional that triggers later in-bar.
         settle_funding_points(account, at_open, mark_price=mark_bar["open"])
+        range_position_ids = (
+            {id(account.position)} if account.position is not None else set()
+        )
         liquidation = (
             liquidate_if_needed(
                 account, mark_bar, time=time, index=index, cost=config.cost,
@@ -249,18 +266,39 @@ def run_runtime_backtest(bars: list[dict[str, Any]] | dict[str, list[dict[str, A
             gateway.expire_all(now=time, reason="liquidation")
             gateway.markers.append(_liquidation_marker(liquidation, account.liquidation_count))
 
-        # 2) Time-based exit (engine-initiated, before the strategy speaks).
+        # 2) Range liquidation has priority over orders touched later in the
+        # bar. Positions first opened intrabar are therefore evaluated from the
+        # next bar, instead of against an extreme that may predate their entry.
+        if liquidation is None and not risk_stopped:
+            gateway.match(
+                bar,
+                broker,
+                index,
+                mark_bar=mark_bar,
+                phase="intrabar",
+                liquidity_budget=liquidity_budget,
+            )
+        if (
+            account.position is not None
+            and id(account.position) in range_position_ids
+        ):
+            account.update_excursions(
+                float(bar["high"]),
+                float(bar["low"]),
+            )
+
+        # 3) Time-based exit (engine-initiated, before the strategy speaks).
         if account.position is not None and config.max_hold_bars is not None:
             if index - account.position.entry_index >= config.max_hold_bars:
                 gateway.force_close(bar, broker, close, "time-exit", volume, index)
 
-        # 3) Advance the read-only context to this close (mark price = close).
+        # 4) Advance the read-only context to this close (mark price = close).
         data._advance(index, mark_bar["close"], funding.rate_at(time))
         account_prov._advance(mark_bar["close"], gateway.reserved_margin())
         pos_prov._advance(mark_bar["close"], time)
         orders_facade._advance(time, mark_bar["close"], symbol)
 
-        # 4) Strategy decides on THIS close (orders queued for next open); the
+        # 5) Strategy decides on THIS close (orders queued for next open); the
         #    final bar liquidates so equity reflects a flat book.
         is_last = index == len(bars) - 1
         if is_last:
@@ -277,7 +315,7 @@ def run_runtime_backtest(bars: list[dict[str, Any]] | dict[str, list[dict[str, A
             ctx.scheduler.advance(previous_time, time, ctx)
             strategy.on_bar(ctx)
 
-        # 5) Mark-to-market on this close.
+        # 6) Mark-to-market on this close.
         equity = account.equity(mark_bar["close"])
         peak_equity = max(peak_equity, equity)
         equity_series.append({"time": time, "value": round(equity, 6)})
@@ -591,6 +629,7 @@ def _run_multi_runtime_backtest(
         max_position_fraction=config.max_position_fraction,
         max_total_exposure=config.max_total_exposure,
         maintenance_brackets=[], multi_symbol_mode=True,
+        required_maintenance_symbols=set(symbols),
     )
     for item in symbols:
         rows = config.maintenance_brackets_by_symbol.get(item)
@@ -747,7 +786,7 @@ def _run_multi_runtime_backtest(
         liquidated = (
             _liquidate_multi_if_needed(
                 account, last_marks, gateway, time, clock_index, config,
-                mark_bars={item: value[1] for item, value in fresh.items()},
+                mark_bars={},
                 source_indices={
                     item: alignment.visible_indices[item][clock_index]
                     for item in account.positions
@@ -769,14 +808,16 @@ def _run_multi_runtime_backtest(
                     now=int(time), position_index=source_index,
                 )
 
+        liquidity_budgets: dict[str, Any] = {}
         if not liquidated and not risk_stopped:
             for item in symbols:
                 if item not in fresh:
                     continue
-                gateway.match(
+                liquidity_budgets[item] = gateway.match(
                     fresh[item][0], brokers[item], clock_index,
                     position_index=alignment.visible_indices[item][clock_index],
                     mark_bar=fresh[item][1],
+                    phase="open",
                 )
 
         for item in symbols:
@@ -787,8 +828,12 @@ def _run_multi_runtime_backtest(
                 account, crossed[item][1], mark_price=mark_bar["open"], symbol=item
             )
             previous_symbol_time[item] = int(time)
-        if config.market_type == "futures":
-            _liquidate_multi_if_needed(
+        range_position_ids = {
+            item: id(position)
+            for item, position in account.positions.items()
+        }
+        if config.market_type == "futures" and not liquidated:
+            liquidated = _liquidate_multi_if_needed(
                 account, last_marks, gateway, time, clock_index, config,
                 mark_bars={item: value[1] for item, value in fresh.items()},
                 source_indices={
@@ -796,6 +841,30 @@ def _run_multi_runtime_backtest(
                     for item in account.positions
                 },
             )
+
+        if not liquidated and not risk_stopped:
+            for item in symbols:
+                if item not in fresh:
+                    continue
+                gateway.match(
+                    fresh[item][0], brokers[item], clock_index,
+                    position_index=alignment.visible_indices[item][clock_index],
+                    mark_bar=fresh[item][1],
+                    phase="intrabar",
+                    liquidity_budget=liquidity_budgets.get(item),
+                )
+
+        for item, (bar, _) in fresh.items():
+            position = account.get_position(item)
+            if (
+                position is not None
+                and id(position) == range_position_ids.get(item)
+            ):
+                account.update_excursions(
+                    float(bar["high"]),
+                    float(bar["low"]),
+                    symbol=item,
+                )
 
         for item, (_, mark_bar) in fresh.items():
             last_marks[item] = float(mark_bar["close"])

@@ -241,6 +241,85 @@ def test_runtime_runner_uses_same_liquidation_model():
     assert result.events[0]["eventType"] == "LIQUIDATION"
 
 
+class _RuntimeIntrabarStopEntry:
+    params: dict = {}
+
+    def prepare(self, bars):
+        return None
+
+    def on_bar(self, ctx):
+        if ctx.index == 0:
+            ctx.orders.place(OrderIntent(
+                symbol=ctx.symbol,
+                side="BUY",
+                type="STOP_MARKET",
+                quantity=1_800.0,
+                trigger_price=110.0,
+            ))
+
+
+def test_intrabar_stop_entry_is_not_liquidated_by_a_pre_entry_low():
+    bars = [
+        {"time": 0, "open": 100.0, "high": 100.0, "low": 100.0,
+         "close": 100.0, "volume": 1_000_000.0, "interval": "1h"},
+        {"time": 3600, "open": 100.0, "high": 111.0, "low": 50.0,
+         "close": 105.0, "volume": 1_000_000.0, "interval": "1h"},
+        {"time": 7200, "open": 110.0, "high": 111.0, "low": 109.0,
+         "close": 110.0, "volume": 1_000_000.0, "interval": "1h"},
+    ]
+
+    result = run_runtime_backtest(
+        bars,
+        _RuntimeIntrabarStopEntry(),
+        _fallback_config(20.0),
+        symbol="BTCUSDT",
+    ).result
+
+    assert result.futures["liquidationCount"] == 0
+    assert result.trades[0]["entryPrice"] == 110.0
+    assert result.trades[0]["exitPrice"] == 110.0
+
+
+class _RuntimeOpenThenCloseAtNextOpen:
+    params: dict = {}
+
+    def prepare(self, bars):
+        return None
+
+    def on_bar(self, ctx):
+        if ctx.index == 0:
+            ctx.orders.place(OrderIntent(
+                symbol=ctx.symbol, side="BUY", type="MARKET", quantity=1_800.0,
+            ))
+        elif ctx.index == 1:
+            ctx.orders.place(OrderIntent(
+                symbol=ctx.symbol, side="SELL", type="MARKET", quantity=1_800.0,
+                reduce_only=True,
+            ))
+
+
+def test_open_phase_close_precedes_later_intrabar_liquidation_price():
+    bars = [
+        {"time": 0, "open": 100.0, "high": 100.0, "low": 100.0,
+         "close": 100.0, "volume": 1_000_000.0, "interval": "1h"},
+        {"time": 3600, "open": 100.0, "high": 101.0, "low": 99.0,
+         "close": 100.0, "volume": 1_000_000.0, "interval": "1h"},
+        {"time": 7200, "open": 100.0, "high": 101.0, "low": 50.0,
+         "close": 100.0, "volume": 1_000_000.0, "interval": "1h"},
+    ]
+
+    result = run_runtime_backtest(
+        bars,
+        _RuntimeOpenThenCloseAtNextOpen(),
+        _fallback_config(20.0),
+        symbol="BTCUSDT",
+    ).result
+
+    assert result.futures["liquidationCount"] == 0
+    assert result.trades[0]["exitPrice"] == 100.0
+    assert result.trades[0]["liquidation"] is False
+
+
 def test_bar_liquidation_model_is_cross_margin_and_requires_real_brackets():
     config = _fallback_config(20.0)
     config.maintenance_brackets = []
@@ -272,6 +351,35 @@ def test_invalid_or_gapped_maintenance_brackets_are_rejected():
             {"notionalFloor": 0, "notionalCap": 100, "maintMarginRatio": 0.01},
             {"notionalFloor": 200, "notionalCap": 300, "maintMarginRatio": 0.02},
         ])
+
+
+def test_legacy_maintenance_bracket_without_leverage_cap_stays_uncapped():
+    brackets = normalize_brackets([{
+        "notionalFloor": 0,
+        "notionalCap": float("inf"),
+        "maintMarginRatio": 0.01,
+    }])
+    account = FuturesAccount(
+        initial_capital=10_000.0,
+        leverage=20.0,
+        maintenance_brackets=brackets,
+    )
+
+    account.open(
+        _fill(100.0, 2_000.0),
+        side_sign=1,
+        time=0,
+        index=0,
+        reason="legacy-bracket",
+        leverage=20.0,
+        mark_price=100.0,
+        stop=None,
+        take=None,
+        trail=None,
+    )
+
+    assert account.position is not None
+    assert account.max_initial_leverage(200_000.0) is None
 
 
 def test_funding_is_recorded_before_liquidation_at_the_same_bar_open():

@@ -199,6 +199,41 @@ def test_runtime_uses_same_settlement_and_exposes_current_rate():
     assert strategy.seen_rates == [0.0, 0.0, 0.01]
 
 
+class _RuntimeStopAtFundingOpen:
+    params: dict = {}
+
+    def prepare(self, bars) -> None:
+        return None
+
+    def on_bar(self, ctx) -> None:
+        if ctx.index == 0:
+            ctx.orders.place(OrderIntent(
+                symbol=ctx.symbol,
+                side="BUY",
+                type="STOP_MARKET",
+                quantity=10.0,
+                trigger_price=110.0,
+            ))
+
+
+def test_funding_open_does_not_charge_position_triggered_later_in_bar():
+    bars = _bars(count=3)
+    bars[1].update({"high": 111.0, "close": 110.0})
+    bars[2].update({"open": 110.0, "high": 110.0, "low": 110.0, "close": 110.0})
+    strategy = _RuntimeStopAtFundingOpen()
+
+    result = run_runtime_backtest(
+        bars,
+        strategy,
+        _config([{"fundingTime": bars[1]["time"], "fundingRate": 0.01}]),
+        symbol="BTCUSDT",
+    ).result
+
+    assert result.futures["totalFunding"] == 0.0
+    assert all(event["eventType"] != "FUNDING" for event in result.events)
+    assert result.trades[0]["entryPrice"] == 110.0
+
+
 def test_report_exposes_real_total_and_funding_event_stream():
     from liang.backtest.analysis import build_analysis_report
 

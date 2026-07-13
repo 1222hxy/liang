@@ -1708,7 +1708,7 @@ async def create_backtest(request: BacktestCreateRequest) -> dict[str, Any]:
         "reportPath": "",
         "reportFile": "",
         "events": [],
-        "queue": asyncio.Queue(),
+        "subscribers": set(),
     }
     if request.quick or request.defaults_profile:
         _persist_playground_attempt(task_id, request, status="queued")
@@ -1741,7 +1741,7 @@ async def create_bar_warehouse_sync(request: BarWarehouseSyncRequest) -> dict[st
         "reportPath": "",
         "reportFile": "",
         "events": [],
-        "queue": asyncio.Queue(),
+        "subscribers": set(),
     }
     BACKTEST_TASKS[task_id] = task
     _emit_backtest_event(
@@ -1792,7 +1792,7 @@ async def create_backtest_validation(request: BacktestCreateRequest) -> dict[str
         "reportPath": "",
         "reportFile": "",
         "events": [],
-        "queue": asyncio.Queue(),
+        "subscribers": set(),
     }
     BACKTEST_TASKS[task_id] = task
     _emit_backtest_event(task, task_id, "progress", progress=0, processedBars=0, totalBars=0, message=task["message"])
@@ -1843,23 +1843,35 @@ async def backtest_stream(backtest_id: str, request: Request) -> StreamingRespon
     task = require_backtest_task(backtest_id)
 
     async def event_source():
-        for event in list(task["events"]):
-            yield f"event: {event['type']}\n"
-            yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
-        if task["status"] in BACKTEST_TASK_TERMINAL_STATUSES:
-            return
-        queue: asyncio.Queue = task["queue"]
-        while True:
-            if await request.is_disconnected():
+        queue: asyncio.Queue = asyncio.Queue()
+        subscribers: set[asyncio.Queue] = task.setdefault("subscribers", set())
+        subscribers.add(queue)
+        historical_events = list(task["events"])
+        terminal_at_subscription = task["status"] in BACKTEST_TASK_TERMINAL_STATUSES
+        try:
+            for event in historical_events:
+                yield f"event: {event['type']}\n"
+                yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+            if terminal_at_subscription:
                 return
-            try:
-                event = await asyncio.wait_for(queue.get(), timeout=1.0)
-            except asyncio.TimeoutError:
-                continue
-            yield f"event: {event['type']}\n"
-            yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
-            if event["type"] in ("completed", "error"):
-                return
+            while True:
+                if await request.is_disconnected():
+                    return
+                try:
+                    event = await asyncio.wait_for(queue.get(), timeout=1.0)
+                except asyncio.TimeoutError:
+                    if (
+                        task["status"] in BACKTEST_TASK_TERMINAL_STATUSES
+                        and queue.empty()
+                    ):
+                        return
+                    continue
+                yield f"event: {event['type']}\n"
+                yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+                if event["type"] in ("completed", "error"):
+                    return
+        finally:
+            subscribers.discard(queue)
 
     return StreamingResponse(event_source(), media_type="text/event-stream")
 
@@ -2312,7 +2324,8 @@ def _emit_backtest_event(task: dict[str, Any], task_id: str, event_type: str, **
         **payload,
     }
     task["events"].append(event)
-    task["queue"].put_nowait(event)
+    for queue in tuple(task.setdefault("subscribers", set())):
+        queue.put_nowait(event)
 
 
 async def run_backtest_task(*, task_id: str, request: BacktestCreateRequest) -> None:

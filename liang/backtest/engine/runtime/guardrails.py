@@ -71,6 +71,8 @@ def safe_match_decision(
             return MatchDecision(MatchOutcome.REJECT, reject_reason="matcher-invalid-fill-price")
         if decision.fill_quantity is not None and not _is_positive_finite(decision.fill_quantity):
             return MatchDecision(MatchOutcome.REJECT, reject_reason="matcher-invalid-fill-quantity")
+        if decision.fill_phase not in {None, "open", "intrabar"}:
+            return MatchDecision(MatchOutcome.REJECT, reject_reason="matcher-invalid-fill-phase")
     if (
         decision.trailing_watermark is not None
         and not _is_positive_finite(decision.trailing_watermark)
@@ -85,6 +87,7 @@ def safe_match_decision(
         fill_price=decision.fill_price,
         fill_quantity=decision.fill_quantity,
         is_maker=decision.is_maker,
+        fill_phase=decision.fill_phase,
         triggered=decision.triggered,
         trailing_activated=decision.trailing_activated,
         trailing_watermark=decision.trailing_watermark,

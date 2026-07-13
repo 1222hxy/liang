@@ -8,6 +8,7 @@ comparable.
 from __future__ import annotations
 
 import math
+import sys
 from typing import Any
 
 
@@ -79,12 +80,34 @@ def max_drawdown(equity: list[dict[str, Any]]) -> tuple[float, float, int]:
 
 
 def calmar_ratio(total_return: float, period_days: float, max_dd: float) -> float:
-    if max_dd <= 0 or period_days <= 0:
+    if (
+        math.isnan(total_return)
+        or math.isnan(period_days)
+        or math.isnan(max_dd)
+        or max_dd <= 0
+        or period_days <= 0
+    ):
         return 0.0
     years = period_days / 365.0
     if years <= 0:
         return 0.0
-    annualized = (1 + total_return) ** (1 / years) - 1
+    growth = 1.0 + total_return
+    if growth <= 0:
+        annualized = -1.0
+    elif math.isinf(growth):
+        annualized = sys.float_info.max
+    else:
+        exponent = math.log(growth) / years
+        max_exponent = math.log(sys.float_info.max)
+        annualized = (
+            sys.float_info.max
+            if exponent >= max_exponent
+            else math.expm1(exponent)
+        )
+    if math.isinf(max_dd):
+        return 0.0
+    if abs(annualized) > sys.float_info.max * max_dd:
+        return math.copysign(sys.float_info.max, annualized)
     return annualized / max_dd
 
 

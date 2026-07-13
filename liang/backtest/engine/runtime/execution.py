@@ -82,6 +82,8 @@ class BacktestExecutionEngine:
         if pos_sign == 0:
             if view.reduce_only or view.close_position:
                 return ExecutionOutcome(OrderStatus.REJECTED, "reduce-only-no-position")
+            if self._account.is_spot and order_sign < 0:
+                return ExecutionOutcome(OrderStatus.REJECTED, "spot-short-not-allowed")
             return self._open(view, broker, order_sign, reference_price, quantity,
                               volume, now, index, is_maker)
 
@@ -93,12 +95,149 @@ class BacktestExecutionEngine:
 
         pos_qty = abs(pos.quantity)
         dq = min(quantity, pos_qty) if (view.reduce_only or view.close_position) else quantity
+        if (
+            self._account.is_spot
+            and order_sign < 0
+            and dq > pos_qty + 1e-12
+        ):
+            return ExecutionOutcome(OrderStatus.REJECTED, "spot-short-not-allowed")
         if dq + 1e-12 < pos_qty:
             return self._reduce(view, broker, reference_price, dq, volume, now, index, is_maker)
         if dq <= pos_qty + 1e-12:
             return self._close(view, broker, reference_price, pos_qty, volume, now, index, is_maker)
         return self._flip(view, broker, order_sign, reference_price, pos_qty, dq,
                           volume, now, index, is_maker)
+
+    def can_execute_fully(
+        self,
+        view: OrderView,
+        broker: Broker,
+        *,
+        reference_price: float,
+        quantity: float,
+        volume: float,
+        is_maker: bool,
+    ) -> bool:
+        """Preview a FOK execution without mutating account or order state."""
+        if quantity <= 0:
+            return False
+
+        tolerance = max(1e-12, abs(quantity) * 1e-12)
+
+        def exact(fill: Any, expected: float) -> bool:
+            return (
+                not fill.rejected
+                and abs(float(fill.quantity) - expected) <= tolerance
+            )
+
+        order_sign = 1 if view.side == "BUY" else -1
+        pos = self._position
+        pos_sign = pos.sign if pos else 0
+        if pos_sign == 0:
+            if view.reduce_only or view.close_position:
+                return False
+            if self._account.is_spot and order_sign < 0:
+                return False
+            fill = self._build_fill(
+                view,
+                broker,
+                side=view.side,
+                reference_price=reference_price,
+                requested_quantity=quantity,
+                bar_volume=volume,
+                is_maker=is_maker,
+                quote_budget=(
+                    self._account.wallet_balance
+                    if self._account.is_spot and order_sign > 0
+                    else None
+                ),
+            )
+            return (
+                exact(fill, quantity)
+                and self._opening_risk_reason(
+                    fill.notional,
+                    fill.fill_price,
+                ) is None
+            )
+
+        if order_sign == pos_sign:
+            if view.reduce_only or view.close_position:
+                return False
+            fill = self._build_fill(
+                view,
+                broker,
+                side=view.side,
+                reference_price=reference_price,
+                requested_quantity=quantity,
+                bar_volume=volume,
+                is_maker=is_maker,
+                quote_budget=(
+                    self._account.wallet_balance
+                    if self._account.is_spot and order_sign > 0
+                    else None
+                ),
+            )
+            candidate_notional = (
+                abs(pos.quantity) + float(fill.quantity)
+            ) * float(fill.fill_price)
+            return (
+                exact(fill, quantity)
+                and self._opening_risk_reason(
+                    candidate_notional,
+                    fill.fill_price,
+                ) is None
+            )
+
+        pos_qty = abs(pos.quantity)
+        if view.reduce_only or view.close_position:
+            if quantity > pos_qty + tolerance:
+                return False
+            fill = self._build_fill(
+                view,
+                broker,
+                side=view.side,
+                reference_price=reference_price,
+                requested_quantity=quantity,
+                bar_volume=volume,
+                is_maker=is_maker,
+                enforce_min_notional=False,
+            )
+            return exact(fill, quantity)
+
+        closing_quantity = min(quantity, pos_qty)
+        close_fill = self._build_fill(
+            view,
+            broker,
+            side=view.side,
+            reference_price=reference_price,
+            requested_quantity=closing_quantity,
+            bar_volume=volume,
+            is_maker=is_maker,
+            enforce_min_notional=False,
+        )
+        if not exact(close_fill, closing_quantity):
+            return False
+        opening_quantity = quantity - closing_quantity
+        if opening_quantity <= tolerance:
+            return True
+        if self._account.is_spot:
+            return False
+        open_fill = self._build_fill(
+            view,
+            broker,
+            side=view.side,
+            reference_price=reference_price,
+            requested_quantity=opening_quantity,
+            bar_volume=volume,
+            is_maker=is_maker,
+        )
+        return (
+            exact(open_fill, opening_quantity)
+            and self._opening_risk_reason(
+                open_fill.notional,
+                open_fill.fill_price,
+            ) is None
+        )
 
     def force_close(
         self,
@@ -158,6 +297,13 @@ class BacktestExecutionEngine:
             requested_quantity=qty, bar_volume=volume, is_maker=is_maker,
             quote_budget=self._account.wallet_balance if self._account.is_spot else None,
         )
+        if not fill.rejected:
+            reason = self._opening_risk_reason(
+                fill.notional,
+                fill.fill_price,
+            )
+            if reason is not None:
+                self._reject_fill(fill, reason)
         self._record_order(view, order_side, reference_price, fill)
         if fill.rejected:
             return ExecutionOutcome(OrderStatus.REJECTED, fill.reject_reason or "fill-rejected")
@@ -229,6 +375,16 @@ class BacktestExecutionEngine:
             requested_quantity=qty, bar_volume=volume, is_maker=is_maker,
             quote_budget=self._account.wallet_balance if self._account.is_spot else None,
         )
+        if not fill.rejected:
+            candidate_notional = (
+                abs(self._position.quantity) + float(fill.quantity)
+            ) * float(fill.fill_price)
+            reason = self._opening_risk_reason(
+                candidate_notional,
+                fill.fill_price,
+            )
+            if reason is not None:
+                self._reject_fill(fill, reason)
         self._record_order(view, order_side, reference_price, fill)
         if fill.rejected:
             return ExecutionOutcome(OrderStatus.REJECTED, fill.reject_reason or "fill-rejected")
@@ -309,9 +465,24 @@ class BacktestExecutionEngine:
             requested_quantity=pos_qty, bar_volume=volume, is_maker=is_maker,
             enforce_min_notional=False,
         )
-        self._record_order(view, close_side, reference_price, close_fill)
         if close_fill.rejected:
+            self._record_order(view, close_side, reference_price, close_fill)
             return ExecutionOutcome(OrderStatus.REJECTED, close_fill.reject_reason or "fill-rejected")
+        open_side: Side = "BUY" if order_sign > 0 else "SELL"
+        open_fill = self._build_fill(
+            view, broker, side=open_side, reference_price=reference_price,
+            requested_quantity=dq - pos_qty, bar_volume=volume, is_maker=is_maker,
+        )
+        if not open_fill.rejected:
+            opening_risk_reason = self._opening_risk_reason(
+                open_fill.notional,
+                open_fill.fill_price,
+            )
+            if opening_risk_reason is not None:
+                self._reject_fill(open_fill, opening_risk_reason)
+                self._record_order(view, open_side, reference_price, open_fill)
+                return ExecutionOutcome(OrderStatus.REJECTED, opening_risk_reason)
+        self._record_order(view, close_side, reference_price, close_fill)
         self._account.close(
             close_fill, time=now, index=index, exit_reason=reason,
             symbol=self._mutation_symbol,
@@ -325,11 +496,6 @@ class BacktestExecutionEngine:
         filled_qty = close_fill.quantity
         last_price = close_fill.fill_price
 
-        open_side: Side = "BUY" if order_sign > 0 else "SELL"
-        open_fill = self._build_fill(
-            view, broker, side=open_side, reference_price=reference_price,
-            requested_quantity=dq - pos_qty, bar_volume=volume, is_maker=is_maker,
-        )
         self._record_order(view, open_side, reference_price, open_fill)
         if not open_fill.rejected:
             self._account.open(open_fill, side_sign=order_sign, time=now, index=index,
@@ -347,6 +513,54 @@ class BacktestExecutionEngine:
             last_price = open_fill.fill_price
         view.executed_qty += filled_qty
         return ExecutionOutcome(OrderStatus.FILLED, "fill", last_price, filled_qty)
+
+    def _opening_risk_reason(
+        self,
+        notional: float,
+        mark_price: float,
+    ) -> str | None:
+        if self._account.is_spot:
+            return None
+        brackets = self._account.maintenance_brackets_for(
+            self._mutation_symbol
+        )
+        if (
+            self._account.multi_symbol_mode
+            and self._account.maintenance_model_enabled
+            and not brackets
+        ):
+            return "maintenance-brackets-unavailable"
+        maximum = self._account.max_initial_leverage(
+            notional,
+            self._mutation_symbol,
+        )
+        if maximum is not None and self._leverage > maximum + 1e-12:
+            return "leverage-bracket-exceeded"
+        current = self._position
+        conservative_equity = float(self._account.wallet_balance)
+        other_initial_margin = 0.0
+        for position in self._account.positions.values():
+            if position is current:
+                conservative_equity += position.unrealized_pnl(mark_price)
+            else:
+                other_initial_margin += position.initial_margin
+        required_initial_margin = (
+            other_initial_margin + float(notional) / self._leverage
+        )
+        tolerance = max(1e-12, abs(conservative_equity) * 1e-12)
+        if required_initial_margin > max(conservative_equity, 0.0) + tolerance:
+            return "insufficient-initial-margin"
+        return None
+
+    @staticmethod
+    def _reject_fill(fill: Any, reason: str) -> None:
+        fill.quantity = 0.0
+        fill.notional = 0.0
+        fill.fee = 0.0
+        fill.slippage_cost = 0.0
+        fill.precision_loss = 0.0
+        fill.rejected = True
+        fill.reject_reason = reason
 
     def _record_marker(self, **marker: Any) -> None:
         if self._account.multi_symbol_mode:

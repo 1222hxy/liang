@@ -174,15 +174,27 @@ def notional_reference_price(
     intent: OrderIntent,
     reference_price: float | None,
 ) -> float | None:
-    for candidate in (
-        intent.price,
-        reference_price,
-        intent.trigger_price,
-        intent.activation_price,
-    ):
-        if is_positive_finite(candidate):
-            return float(candidate)
-    return None
+    candidates = tuple(
+        float(candidate)
+        for candidate in (
+            intent.price,
+            reference_price,
+            intent.trigger_price,
+            intent.activation_price,
+        )
+        if is_positive_finite(candidate)
+    )
+    if not candidates:
+        return None
+
+    order_type = str(intent.type or "MARKET").upper()
+    side = str(intent.side).upper()
+    # A BUY limit is an actual upper bound on execution price. SELL limits and
+    # market-style conditionals have no equivalent upper bound on notional, so
+    # use the largest currently known price/trigger instead of a favorable limit.
+    if order_type in LIMIT_PRICE_ORDER_TYPES and side == "BUY":
+        return float(intent.price)
+    return max(candidates)
 
 
 __all__ = [
