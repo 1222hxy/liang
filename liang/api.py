@@ -50,6 +50,7 @@ from .futures_adapter import (
     normalize_futures_trade as normalize_futures_trade,
 )
 from .network import ensure_binance_no_proxy
+from .risk.api import router as risk_router
 
 APP_ROOT = Path(__file__).resolve().parent.parent
 DATA_ROOT = APP_ROOT / "data"
@@ -120,6 +121,7 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.include_router(risk_router)
 
 
 class ApiError(BaseModel):

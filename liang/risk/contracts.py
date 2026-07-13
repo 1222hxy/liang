@@ -9,8 +9,11 @@ quantities are base-asset units, and timestamps are UTC epoch milliseconds.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import Context, Decimal, ROUND_HALF_EVEN
 from enum import Enum
+
+
+_DECIMAL_CONTEXT = Context(prec=34, rounding=ROUND_HALF_EVEN)
 
 
 class RiskMode(str, Enum):
@@ -109,6 +112,7 @@ class OrderSide(str, Enum):
 class PositionSide(str, Enum):
     LONG = "LONG"
     SHORT = "SHORT"
+    BOTH = "BOTH"
 
 
 class OrderLifecycleStatus(str, Enum):
@@ -298,8 +302,6 @@ class HardRiskLimits:
             self.max_account_gross_notional_amount,
             "max_account_gross_notional_amount",
         )
-        if self.max_symbol_gross_notional_amount > self.max_account_gross_notional_amount:
-            raise ValueError("symbol gross limit cannot exceed account gross limit")
         _require_ratio(
             self.max_margin_utilization_ratio,
             "max_margin_utilization_ratio",
@@ -614,13 +616,22 @@ class RiskBudgetSnapshot:
 
     @property
     def used_risk_amount(self) -> Decimal:
-        return self.position_risk_amount + self.reserved_risk_amount
+        return _DECIMAL_CONTEXT.add(
+            self.position_risk_amount,
+            self.reserved_risk_amount,
+        )
 
     @property
     def remaining_risk_amount(self) -> Decimal | None:
         if self.dynamic_risk_limit_amount is None:
             return None
-        return max(self.dynamic_risk_limit_amount - self.used_risk_amount, Decimal(0))
+        return max(
+            _DECIMAL_CONTEXT.subtract(
+                self.dynamic_risk_limit_amount,
+                self.used_risk_amount,
+            ),
+            Decimal(0),
+        )
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -884,6 +895,8 @@ class ProtectionPlan:
         _require_symbol(self.symbol)
         _require_enum(self.backend, ExecutionBackend, "backend")
         _require_enum(self.position_side, PositionSide, "position_side")
+        if self.position_side is PositionSide.BOTH:
+            raise ValueError("protection plan must bind one directional position side")
         _require_enum(self.execution_type, ProtectionExecutionType, "execution_type")
         _require_enum(self.owner, ProtectionOwner, "owner")
         _require_positive(self.trigger_price, "trigger_price")
@@ -1090,12 +1103,31 @@ class RiskDecision:
             raise ValueError("approved risk cannot exceed requested risk")
         if self.reserved_risk_amount > self.approved_risk_amount:
             raise ValueError("reserved risk cannot exceed approved risk")
+        if _DECIMAL_CONTEXT.multiply(
+            self.approved_notional_amount,
+            self.requested_quantity,
+        ) != _DECIMAL_CONTEXT.multiply(
+            self.requested_notional_amount,
+            self.approved_quantity,
+        ):
+            raise ValueError("approved notional must scale with approved quantity")
+        if _DECIMAL_CONTEXT.multiply(
+            self.approved_risk_amount,
+            self.requested_quantity,
+        ) != _DECIMAL_CONTEXT.multiply(
+            self.requested_risk_amount,
+            self.approved_quantity,
+        ):
+            raise ValueError("approved risk must scale with approved quantity")
         if self.outcome is GateDecision.PASS and self.approved_quantity != self.requested_quantity:
             raise ValueError("PASS must approve the full requested quantity")
         if self.outcome is GateDecision.CLIP:
             if not 0 < self.approved_quantity < self.requested_quantity:
                 raise ValueError("CLIP must approve a positive smaller quantity")
-            if self.clip_policy is ClipPolicy.ALL_OR_NONE:
+            if (
+                self.clip_policy is ClipPolicy.ALL_OR_NONE
+                and self.exposure_path is not ExposurePath.REDUCING
+            ):
                 raise ValueError("all_or_none policy cannot produce CLIP")
         if self.outcome is GateDecision.REJECT and any(
             value != 0
@@ -1133,6 +1165,12 @@ class RiskDecision:
             and self.reservation_id is None
         ):
             raise ValueError("approved risk-increasing decision requires reservation_id")
+        if (
+            self.outcome in {GateDecision.PASS, GateDecision.CLIP}
+            and self.exposure_path is not ExposurePath.REDUCING
+            and self.reserved_risk_amount != self.approved_risk_amount
+        ):
+            raise ValueError("approved risk-increasing decision must reserve full risk")
         if self.outcome is GateDecision.REJECT and self.reservation_id is not None:
             raise ValueError("rejected decision cannot have a reservation")
         if self.decisive_rule_id is not None:

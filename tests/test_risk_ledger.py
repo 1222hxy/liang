@@ -80,6 +80,7 @@ def _source_snapshot(
     symbol_limit: str | None = "100",
     baseline_position_risk: str = "0",
     strategies: tuple[str, ...] = ("alpha",),
+    hard_notional_limit: str = "100000",
 ) -> RiskSnapshot:
     profiles = tuple(
         StrategyRiskProfile(
@@ -106,7 +107,7 @@ def _source_snapshot(
             dynamic_risk_limit_amount=(
                 D(account_limit) if account_limit is not None else None
             ),
-            hard_notional_limit_amount=D("100000"),
+            hard_notional_limit_amount=D(hard_notional_limit),
             data_version="account-budget-v1",
             updated_at_ms=T0,
         )
@@ -127,7 +128,7 @@ def _source_snapshot(
                     dynamic_risk_limit_amount=(
                         D(strategy_limit) if strategy_limit is not None else None
                     ),
-                    hard_notional_limit_amount=D("100000"),
+                    hard_notional_limit_amount=D(hard_notional_limit),
                     data_version=f"strategy-{strategy_id}-v1",
                     updated_at_ms=T0,
                 ),
@@ -144,7 +145,7 @@ def _source_snapshot(
                     dynamic_risk_limit_amount=(
                         D(symbol_limit) if symbol_limit is not None else None
                     ),
-                    hard_notional_limit_amount=D("100000"),
+                    hard_notional_limit_amount=D(hard_notional_limit),
                     data_version=f"symbol-{strategy_id}-v1",
                     updated_at_ms=T0,
                 ),
@@ -771,6 +772,157 @@ def test_multi_strategy_reservations_share_account_but_not_strategy_budget():
         RiskScope.STRATEGY,
         strategy_id="beta",
     ).reserved_risk_amount == D("60")
+
+
+def test_direct_ledger_enforces_hard_notional_atomically():
+    snapshot = _source_snapshot(
+        account_limit="1000",
+        strategy_limit="1000",
+        symbol_limit="1000",
+        hard_notional_limit="1000",
+    )
+    ledger = RiskLedger(snapshot)
+    decisions = (
+        _decision(snapshot, suffix="hard-a"),
+        _decision(snapshot, suffix="hard-b"),
+    )
+    barrier = Barrier(2)
+
+    def attempt(index: int):
+        barrier.wait()
+        suffix = "hard-a" if index == 0 else "hard-b"
+        try:
+            return _reserve(ledger, decisions[index], suffix=suffix)
+        except RiskBudgetExceeded as exc:
+            return exc
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        outcomes = tuple(executor.map(attempt, (0, 1)))
+    assert sum(isinstance(item, RiskBudgetExceeded) for item in outcomes) == 1
+    assert "hard notional limit exceeded" in str(
+        next(item for item in outcomes if isinstance(item, RiskBudgetExceeded))
+    )
+    assert len(ledger.reservations()) == 1
+
+
+def test_engine_order_id_is_globally_unique_within_the_ledger():
+    snapshot = _source_snapshot(
+        account_limit="1000",
+        strategy_limit="1000",
+        symbol_limit="1000",
+    )
+    ledger = RiskLedger(snapshot)
+    first = _decision(snapshot, suffix="engine-a")
+    second = _decision(snapshot, suffix="engine-b")
+    ledger.reserve(
+        first,
+        engine_order_id="engine-shared",
+        event_id="event-engine-a",
+        occurred_at_ms=T0 + 2,
+    )
+    with pytest.raises(RiskLedgerConflict, match="engine_order_id already exists"):
+        ledger.reserve(
+            second,
+            engine_order_id="engine-shared",
+            event_id="event-engine-b",
+            occurred_at_ms=T0 + 3,
+        )
+
+
+def test_shared_budget_timestamp_cannot_move_backward():
+    snapshot = _source_snapshot(
+        account_limit="1000",
+        strategy_limit="1000",
+        symbol_limit="1000",
+    )
+    ledger = RiskLedger(snapshot)
+    _reserve(
+        ledger,
+        _decision(snapshot, suffix="time-a"),
+        suffix="time-a",
+        at_ms=T0 + 10,
+    )
+    with pytest.raises(RiskLedgerConflict, match="budget time backward"):
+        _reserve(
+            ledger,
+            _decision(snapshot, suffix="time-b"),
+            suffix="time-b",
+            at_ms=T0 + 5,
+        )
+
+
+def test_decimal_context_never_hides_a_positive_risk_delta():
+    snapshot = _source_snapshot(
+        account_limit="1E+28",
+        strategy_limit="1E+28",
+        symbol_limit="1E+28",
+        baseline_position_risk="1E+28",
+    )
+    ledger = RiskLedger(snapshot)
+    with pytest.raises(RiskBudgetExceeded, match="ACCOUNT risk budget exceeded"):
+        _reserve(
+            ledger,
+            _decision(
+                snapshot,
+                suffix="decimal-delta",
+                risk="1",
+                quantity="1",
+                notional="1",
+            ),
+            suffix="decimal-delta",
+        )
+
+
+def test_position_reconciliation_requires_complete_conserving_scopes():
+    multi = _source_snapshot(strategies=("alpha", "beta"))
+    with pytest.raises(RiskLedgerError, match="cover every base budget"):
+        RiskLedger(multi).reconcile_position_risk(
+            event_id="event-partial-scope",
+            source_version="position-partial-scope",
+            updates=_position_updates(risk="60", notional="600"),
+            occurred_at_ms=T0 + 2,
+        )
+
+    snapshot = _source_snapshot()
+    inconsistent = _position_updates(risk="50", notional="500")
+    inconsistent = (
+        replace(
+            inconsistent[0],
+            position_risk_amount=D("60"),
+            unprotected_position_risk_amount=D("60"),
+            gross_position_notional_amount=D("600"),
+        ),
+        *inconsistent[1:],
+    )
+    with pytest.raises(RiskLedgerError, match="totals do not conserve"):
+        RiskLedger(snapshot).reconcile_position_risk(
+            event_id="event-inconsistent-scope",
+            source_version="position-inconsistent-scope",
+            updates=inconsistent,
+            occurred_at_ms=T0 + 2,
+        )
+
+
+def test_checkpoint_view_is_one_immutable_ledger_read():
+    snapshot = _source_snapshot()
+    ledger = RiskLedger(snapshot)
+    _reserve(ledger, _decision(snapshot, suffix="checkpoint-view"), suffix="checkpoint-view")
+    source, sequence, events = ledger.checkpoint_view()
+    assert source == snapshot
+    assert sequence == len(events) == 1
+    assert isinstance(events, tuple)
+
+
+def test_decision_contract_rejects_quantity_amount_mismatch():
+    snapshot = _source_snapshot()
+    decision = _decision(snapshot, suffix="mismatch")
+    with pytest.raises(ValueError, match="approved notional must scale"):
+        replace(
+            decision,
+            approved_notional_amount=D("1"),
+            approved_risk_amount=D("1"),
+            reserved_risk_amount=D("1"),
+        )
 
 
 def test_checkpoint_has_a_fixed_byte_vector():

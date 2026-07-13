@@ -7,6 +7,7 @@ import {
   ListChecks,
   Palette,
   Settings2,
+  ShieldCheck,
   type LucideIcon,
 } from 'lucide-react'
 
@@ -66,6 +67,14 @@ export const navigationItems: NavigationItem[] = [
     path: '/reports',
     icon: BarChart3,
     accent: 'blue',
+    section: 'research',
+  },
+  {
+    title: '风险工作区',
+    description: '状态、预算、决定与保护审计',
+    path: '/risk',
+    icon: ShieldCheck,
+    accent: 'amber',
     section: 'research',
   },
   {

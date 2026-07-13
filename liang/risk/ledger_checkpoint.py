@@ -26,12 +26,12 @@ def dumps_ledger_checkpoint(ledger: RiskLedger) -> str:
     """Return a canonical checkpoint containing replayable immutable events."""
     if not isinstance(ledger, RiskLedger):
         raise RiskLedgerError("ledger must be RiskLedger")
-    events = ledger.events()
+    source_snapshot, ledger_sequence, events = ledger.checkpoint_view()
     payload = {
         "schema": RISK_LEDGER_CHECKPOINT_SCHEMA,
         "schema_version": RISK_LEDGER_CHECKPOINT_VERSION,
-        "ledger_sequence": ledger.ledger_sequence,
-        "source_snapshot": contract_to_dict(ledger.source_snapshot),
+        "ledger_sequence": ledger_sequence,
+        "source_snapshot": contract_to_dict(source_snapshot),
         "events": [_record_to_dict(event) for event in events],
     }
     return json.dumps(

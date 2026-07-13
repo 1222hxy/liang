@@ -1,7 +1,7 @@
 # 完整风险系统收敛路线图
 
-> 状态：**R0–R2 已完成，R3 待实施，持续维护**
-> 更新日期：2026-07-12
+> 状态：**R0–R5 已完成，R6 待实施，持续维护**
+> 更新日期：2026-07-13
 > 目标规范：[完整风险系统目标架构](../system-design/13-risk-system-target-architecture.md)
 > 当前事实：[后端能力清单](../backend-capability-inventory.md)、[订单与风险](./05-orders-and-risk.md)
 
@@ -34,8 +34,10 @@
 R0 已在独立 `liang.risk` 包中冻结目标领域对象、单位、严格序列化和保护能力矩阵；
 R1 已实现无副作用指标规则、硬规则、最严格聚合、完整动态档位和独立 HALTED 状态
 迁移；R2 已实现四层预算、原子预占、UNKNOWN 对账、持仓风险释放和 checkpoint
-重放。这些对象仍未接入订单路径。当前仍未完成：公开 `ctx.risk`、最大损失计算和
-ProtectionPlan 执行、安全 CLIP、跨后端决定 parity 和风险工作台。
+重放；R3 已实现受保护最大损失、未保护名义敞口、安全 CLIP 和原子 Gate 预占。这些
+对象仍未接入订单路径。R4 已完成未来 `ctx.risk` 的独立只读接口，R5 已完成 staged
+报告、API、UI 和 AI Context。当前仍未完成：跨后端决定 parity、生产装配、一次性
+切换和 Demo/Live 运行验证。
 
 在最终切换前，临时 Gate 必须继续工作且不得降低 Live 默认关闭、显式确认和 adapter
 安全上限。新内核开发不得以删除现有安全检查作为中间步骤。
@@ -47,9 +49,9 @@ ProtectionPlan 执行、安全 CLIP、跨后端决定 parity 和风险工作台�
 | R0 · 契约冻结 | 已完成 | 冻结领域对象、单位、状态、策略模式和后端能力 |
 | R1 · 纯风险内核 | 已完成 | 建立无副作用规则评估、聚合和完整状态机 |
 | R2 · 预算与预占 | 已完成 | 建立四层风险账本和可靠订单状态迁移 |
-| R3 · 双路径与缩量 | 规划中 | 实现 ProtectionPlan、UNPROTECTED 和安全 CLIP |
-| R4 · 策略与解释接口 | 规划中 | 提供可选 `ctx.risk` 和不可变决定证据 |
-| R5 · 产品证据链 | 规划中 | 接入快照、报告、UI 和 AI Context |
+| R3 · 双路径与缩量 | 已完成 | 实现 ProtectionPlan、UNPROTECTED 和安全 CLIP |
+| R4 · 策略与解释接口 | 已完成 | 提供可选 `ctx.risk` 和不可变决定证据 |
+| R5 · 产品证据链 | 已完成 | 接入快照、报告、UI 和 AI Context |
 | R6 · 多策略与后端一致性 | 规划中 | 原子预算竞争和 Bar/L1/Demo/Live 契约验证 |
 | R7 · 一次性切换 | 规划中 | 统一替换临时 RiskEngine 并删除旧路径 |
 | R8 · Demo 与 Live 验证 | 规划中 | 完成稳定性、恢复和显式 Live 安全验收 |
@@ -116,9 +118,9 @@ checkpoint、恢复与幂等规则。
 账本位于 `liang/risk/ledger.py`，持仓风险绝对值对账位于
 `liang/risk/ledger_positions.py`，严格 checkpoint 和事件重放位于
 `liang/risk/ledger_checkpoint.py`。状态表、守恒式、幂等规则、固定 SHA-256 和边界见
-[R2 预算与预占账本交付记录](./20-risk-ledger-r2.md)。定向验收为 `17 passed`；当前
-R0–R2 风险定向为 `58 passed`，全量 Python 回归为 `748 passed`；当前 runtime 仍未
-接入该账本。
+[R2 预算与预占账本交付记录](./20-risk-ledger-r2.md)。初始定向验收为 `17 passed`；
+2026-07-13 对抗硬化后为 `24 passed`，R0–R2 风险定向为 `65 passed`。当前 runtime
+仍未接入该账本。
 
 ## 7. R3 · 双路径与安全缩量
 
@@ -126,7 +128,7 @@ R0–R2 风险定向为 `58 passed`，全量 Python 回归为 `748 passed`；当
 
 **目标**：让任何策略都可以提交目标数量，由 Gate 计算最终安全数量。
 
-**主要交付物**：ProtectionPlan 生命周期；包含费用、滑点和缓冲的最大损失模型；
+**主要交付物**：ProtectionPlan 有效性和原子覆盖分配；包含费用、滑点和缓冲的最大损失模型；
 UNPROTECTED 名义敞口模型；保证金和流动性数量上限；`PASS/CLIP/REJECT`；安全步长
 取整；`auto/all_or_none`；Reduce-only 和反转分类。
 
@@ -135,6 +137,13 @@ UNPROTECTED 名义敞口模型；保证金和流动性数量上限；`PASS/CLIP/
 数量完全一致。
 
 **完成证据**：边界表、精度和最小名义额测试、保护失效测试、跨后端决定向量。
+
+**完成记录（2026-07-12）**：交易所无关意图和交易规则位于
+`liang/risk/gate_types.py`，纯数量计算位于 `liang/risk/sizing.py`，最新预算重算和
+原子预占编排位于 `liang/risk/gate.py`。双路径公式、决定顺序、固定 SHA-256、反转
+边界和未接管 runtime 的说明见 [R3 双路径与安全缩量交付记录](./22-risk-gate-r3.md)。
+2026-07-13 对抗硬化后定向验收为 `21 passed`；完整 Python 回归在 R3–R5 合并验收中
+执行。
 
 ## 8. R4 · 策略与解释接口
 
@@ -151,6 +160,12 @@ UNPROTECTED 名义敞口模型；保证金和流动性数量上限；`PASS/CLIP/
 
 **完成证据**：ctx parity、策略兼容性、权限边界和回调顺序测试。
 
+**完成记录（2026-07-12）**：未来 `ctx.risk` 的只读接口、最新快照装配和追加式决定
+日志位于 `liang/risk/strategy_api.py`。读取/预检/place 语义、回调顺序、Ledger
+source snapshot 边界和未接管 runtime 的说明见
+[R4 策略与解释接口交付记录](./23-risk-strategy-api-r4.md)。R4 定向验收为 `7 passed`，
+2026-07-13 对抗硬化后，受影响的 R2–R4 联合回归为 `52 passed`。
+
 ## 9. R5 · 产品证据链
 
 **依赖**：R4 和稳定的报告 schema。
@@ -165,6 +180,16 @@ UNPROTECTED 名义敞口模型；保证金和流动性数量上限；`PASS/CLIP/
 
 **完成证据**：schema 测试、报告 fixture、UI 组件测试、端到端审计样例。
 
+**完成记录（2026-07-12）**：canonical 报告和原子持久化位于
+`liang/risk/evidence.py`，workspace/AI 只读投影位于 `liang/risk/product.py`，GET-only
+路由位于 `liang/risk/api.py`，前端页面位于
+`frontend/src/features/risk/risk-workspace-page.tsx`。报告 schema、API/AI 权限边界、
+UI 字段和未接管 runtime 的说明见
+[R5 产品证据链交付记录](./24-risk-product-evidence-r5.md)。后端定向为 `6 passed`，
+前端风险相关为 `8 passed`。R3–R5 合并验收：风险定向 `99 passed`，全量 Python
+`862 passed, 1 skipped`，全量前端 `66 passed`；Ruff、文档检查、TypeScript、前端
+lint、生产构建和桌面/移动视觉检查全部通过。
+
 ## 10. R6 · 多策略与跨后端一致性
 
 **依赖**：R2–R5。
@@ -172,11 +197,15 @@ UNPROTECTED 名义敞口模型；保证金和流动性数量上限；`PASS/CLIP/
 **目标**：完成最终并发模型并证明统一语义不是文档声明。
 
 **主要交付物**：多策略共享账户调度、原子预算竞争、策略暂停隔离；Bar、L1、Demo
-和 Live adapter 的风险输入适配；统一能力降级和一致性测试矩阵。
+和 Live adapter 的风险输入适配；统一能力降级和一致性测试矩阵；可比较的 venue
+source sequence、fill watermark 和 reconciliation boundary；ProtectionPlan 激活、
+取消、失败、替换和风险迁移事件；终态后的迟到成交收敛。
 
 **验收门槛**：并发订单不能重复消费预算；某策略恶化不错误锁死其他策略；所有
-后端对共同能力产生相同决定；能力不足时明确降级或拒绝；Live 路径测试不连接
-mainnet、不使用真实密钥、不发送真实订单。
+后端对共同能力产生相同决定；能力不足时明确降级或拒绝；因果等价的成交、撤单和
+持仓快照排列收敛到相同预算与 checkpoint；过期 source sequence 不得覆盖新风险；
+保护失效立即迁移为未保护风险或执行政策动作；Live 路径测试不连接 mainnet、不使用
+真实密钥、不发送真实订单。
 
 **完成证据**：并发测试、后端 parity、故障注入和离线 Live adapter 测试。
 
@@ -187,8 +216,9 @@ mainnet、不使用真实密钥、不发送真实订单。
 **目标**：在一个受控变更中将标准 runtime 全部切换到新 Gate，不保留长期双轨。
 
 **切换前门槛**：完整回归通过；配置和 checkpoint 迁移可验证；历史报告仍可读取；
-Bar、L1、Demo 的决定和账本已验收；回滚方案只回滚整个发布，不在运行时选择 legacy
-引擎；Live 继续关闭。
+Bar、L1、Demo 的决定和账本已验收；对抗审计中的 venue 水位线、乱序事件和保护
+生命周期问题已全部关闭；回滚方案只回滚整个发布，不在运行时选择 legacy 引擎；
+Live 继续关闭。
 
 **主要交付物**：统一装配点、配置迁移、旧原因码映射、临时 RiskEngine 删除、旧
 测试迁移和文档状态更新。

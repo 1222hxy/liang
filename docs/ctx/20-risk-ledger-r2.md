@@ -156,7 +156,11 @@ f61930909e7d3c3f015bbddd7027699cf381164c45a793024c5a2d3f54fc5793
 - event ID、decision ID、reservation ID、source version 幂等；
 - 回退成交、终态写入和事件碰撞的故障注入；
 - checkpoint strict reader、完整重放、fingerprint 和固定向量；
-- 多策略共享账户、策略预算隔离。
+- 多策略共享账户、策略预算隔离；
+- 动态风险与硬名义额的双线程原子竞争；
+- 全局 engine order ID、共享预算时间和固定 Decimal context；
+- 完整作用域持仓对账及账户/策略/品种汇总守恒；
+- source、sequence、events 的单锁 checkpoint 读取。
 
 定向命令：
 
@@ -164,7 +168,7 @@ f61930909e7d3c3f015bbddd7027699cf381164c45a793024c5a2d3f54fc5793
 .\.venv\Scripts\python.exe -m pytest tests\test_risk_ledger.py -q
 ```
 
-结果：`17 passed`。
+初始交付结果为 `17 passed`。2026-07-13 对抗硬化后结果为 `24 passed`。
 
 R0–R2 风险定向与全量回归：
 
@@ -173,19 +177,25 @@ R0–R2 风险定向与全量回归：
 .\.venv\Scripts\python.exe -m pytest -q
 ```
 
-结果：风险定向 `58 passed`，全量 `748 passed`。
+初始交付结果为风险定向 `58 passed`、全量 `748 passed`。对抗硬化后的 R0–R2 风险
+定向为 `65 passed`；最新全量结果记录在 R3–R5 合并验收中。
 
 ## 8. 当前限制与 R3 边界
 
 R2 只接受已经批准的 `RiskDecision`，不计算最大安全数量。当前限制是有意的：
 
 1. `RiskLedger` 仍是进程内对象；checkpoint 不自动写数据库或磁盘。
-2. 决定必须引用账本冻结的 source snapshot；R3 会把最新快照评估与预占放进同一
-   Gate 临界区，不能拿旧预检结果直接调用。
+2. `source_snapshot` 冻结账本会话身份和初始预算。R3/R4 Gate 可以提交引用更新
+   `snapshot_id` 的决定，但必须在同一临界区验证快照/评估，并与 source snapshot 的
+   账户、后端、币种、模型、策略模式和政策一致；不能拿旧预检结果直接调用。
 3. 持仓风险金额来自账户风险适配层的确认快照，R2 不自行给仓位定价。
 4. 多策略数据结构和原子竞争已经可用，但生产调度、隔离与跨后端 parity 属于 R6。
 5. 在 R7 前，该账本不会部分接管当前 runtime 订单。
+6. 跨订单成交与权威持仓快照要做到任意因果等价排列收敛，仍需要 R6 adapter 提供
+   可比较的 venue source sequence、fill watermark 和 reconciliation boundary。
+7. 保护取消、失败和替换后的风险迁移需要 R6/R8 的 ProtectionPlan 事件适配；在此
+   之前不得切换 R7。
 
-R3 下一步是在同一 Decimal 语义上实现 ProtectionPlan 最大损失、UNPROTECTED 名义
-敞口、连续数量上限、步长向下取整和 `PASS / CLIP / REJECT`，随后把批准结果原子交给
-本账本预占。
+R3 已在同一 Decimal 语义上实现 ProtectionPlan 最大损失、UNPROTECTED 名义敞口、
+连续数量上限、步长向下取整和 `PASS / CLIP / REJECT`，并把批准结果原子交给本账本
+预占；R4 已验证 place 使用更新快照时仍保持账本连续性和 checkpoint v1 契约。

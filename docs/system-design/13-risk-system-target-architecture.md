@@ -1,17 +1,22 @@
 # 13 · 完整风险系统目标架构
 
-> 状态：**目标规范；R0–R2 已完成，R3–R8 尚未实现**
+> 状态：**目标规范；R0–R5 已完成，R6–R8 尚未实现**
 > 规范日期：2026-07-12
 > 适用范围：Bar 回测、L1 观测回放、Demo/Testnet、显式启用的 Live
 > 实施路线：[风险系统收敛路线图](../ctx/17-risk-system-convergence-roadmap.md)
 > R0 证据：[风险契约冻结记录](../ctx/18-risk-contract-r0.md)
 > R1 证据：[纯风险内核交付记录](../ctx/19-risk-kernel-r1.md)
 > R2 证据：[预算与预占账本交付记录](../ctx/20-risk-ledger-r2.md)
+> R3 证据：[双路径与安全缩量交付记录](../ctx/22-risk-gate-r3.md)
+> R4 证据：[策略与解释接口交付记录](../ctx/23-risk-strategy-api-r4.md)
+> R5 证据：[产品证据链交付记录](../ctx/24-risk-product-evidence-r5.md)
 > 研究来源：[基于风险的风控系统模型设计报告](../基于风险的风控系统模型设计报告.md)
 
 本文定义 Liang 风险系统最终应达到的统一契约。R0 已实现独立领域对象和严格
-序列化，R1 已实现纯规则、聚合和状态迁移，R2 已实现独立四层预占账本；它们都没有
-接入当前订单 Gate。本文其余目标不证明接口已经实现。当前可用能力仍以代码、测试、
+序列化，R1 已实现纯规则、聚合和状态迁移，R2 已实现独立四层预占账本，R3 已实现
+独立双路径 Gate 和安全缩量，R4 已实现未来 `ctx.risk` 的只读策略接口，R5 已实现
+staged 报告、API、UI 和 AI Context；它们都没有接入当前订单 Gate。本文其余目标不
+证明接口已经实现。当前可用能力仍以代码、测试、
 [运行时边界](../runtime-boundaries.md)和
 [后端能力清单](../backend-capability-inventory.md)为准。
 

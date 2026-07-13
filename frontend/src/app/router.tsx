@@ -10,6 +10,7 @@ const ExperimentTaskPage = lazy(() => import('@/features/experiments/experiment-
 const DataPage = lazy(() => import('@/features/data').then((module) => ({ default: module.DataPage })))
 const TasksPage = lazy(() => import('@/features/tasks/tasks-page').then((module) => ({ default: module.TasksPage })))
 const ReportsPage = lazy(() => import('@/features/reports/reports-page').then((module) => ({ default: module.ReportsPage })))
+const RiskWorkspacePage = lazy(() => import('@/features/risk/risk-workspace-page').then((module) => ({ default: module.RiskWorkspacePage })))
 const ReportDetailPage = lazy(() => import('@/features/reports/report-detail-page').then((module) => ({ default: module.ReportDetailPage })))
 const SettingsPage = lazy(() => import('@/features/settings/settings-page').then((module) => ({ default: module.SettingsPage })))
 const ThemeCenterPage = lazy(() => import('@/features/themes/theme-center-page').then((module) => ({ default: module.ThemeCenterPage })))
@@ -34,6 +35,7 @@ export const router = createHashRouter([
       { path: 'tasks', element: route(<TasksPage />) },
       { path: 'reports', element: route(<ReportsPage />) },
       { path: 'reports/detail', element: route(<ReportDetailPage />) },
+      { path: 'risk', element: route(<RiskWorkspacePage />) },
       { path: 'themes', element: route(<ThemeCenterPage />) },
       { path: 'settings', element: route(<SettingsPage />) },
       { path: '*', element: route(<NotFoundPage />) },

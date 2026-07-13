@@ -11,6 +11,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from decimal import Context, Decimal, ROUND_HALF_EVEN
 from threading import RLock
+from typing import Callable, TypeVar
 
 from .contracts import (
     ExposurePath,
@@ -40,6 +41,7 @@ from .ledger_positions import (
 _DECIMAL_CONTEXT = Context(prec=34, rounding=ROUND_HALF_EVEN)
 _BudgetKey = tuple[str, str, str, str, str]
 RiskLedgerRecord = RiskLedgerEvent | PositionRiskReconciliationEvent
+T = TypeVar("T")
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,6 +77,7 @@ class RiskLedger:
         self._reservations: dict[str, RiskReservation] = {}
         self._decisions: dict[str, RiskDecision] = {}
         self._decision_ids: dict[str, str] = {}
+        self._engine_order_ids: dict[str, str] = {}
         self._events: list[RiskLedgerRecord] = []
         self._events_by_id: dict[str, RiskLedgerRecord] = {}
         self._position_source_versions: dict[str, str] = {}
@@ -108,9 +111,27 @@ class RiskLedger:
         with self._lock:
             return tuple(self._events)
 
+    def checkpoint_view(
+        self,
+    ) -> tuple[RiskSnapshot, int, tuple[RiskLedgerRecord, ...]]:
+        """Freeze source, sequence, and events under one lock acquisition."""
+        with self._lock:
+            return (
+                self._source_snapshot,
+                self._ledger_sequence,
+                tuple(self._events),
+            )
+
     def get_reservation(self, reservation_id: str) -> RiskReservation | None:
         with self._lock:
             return self._reservations.get(reservation_id)
+
+    def run_atomically(self, operation: Callable[[], T]) -> T:
+        """Run a Gate-owned calculation and reservation under the ledger lock."""
+        if not callable(operation):
+            raise RiskLedgerError("atomic ledger operation must be callable")
+        with self._lock:
+            return operation()
 
     def reserve(
         self,
@@ -148,8 +169,17 @@ class RiskLedger:
                 raise RiskLedgerConflict(
                     f"decision_id already reserved: {decision.decision_id}"
                 )
+            if engine_order_id in self._engine_order_ids:
+                raise RiskLedgerConflict(
+                    f"engine_order_id already exists: {engine_order_id}"
+                )
 
             base_keys = self._applicable_base_budget_keys(decision)
+            self._check_budget_times(base_keys, occurred_at_ms)
+            self._check_hard_notional_room(
+                base_keys,
+                decision.approved_notional_amount,
+            )
             if decision.risk_mode is RiskMode.DYNAMIC:
                 self._check_dynamic_budget_room(
                     base_keys,
@@ -215,6 +245,7 @@ class RiskLedger:
             self._reservations[reservation_id] = reservation
             self._decisions[reservation_id] = decision
             self._decision_ids[decision.decision_id] = reservation_id
+            self._engine_order_ids[engine_order_id] = reservation_id
             self._append_event(event)
             return event
 
@@ -265,6 +296,7 @@ class RiskLedger:
                 raise RiskLedgerConflict(
                     "position reconciliation account does not match ledger"
                 )
+            self._validate_position_reconciliation(ordered_updates)
             candidate_budgets = dict(self._budgets)
             for update in ordered_updates:
                 key = position_update_key(update)
@@ -437,14 +469,16 @@ class RiskLedger:
         if decision.reserved_risk_amount != decision.approved_risk_amount:
             raise RiskLedgerError("R2 requires full approved risk to be reserved")
         snapshot = self._source_snapshot
-        if decision.snapshot_id != snapshot.snapshot_id:
-            raise RiskLedgerConflict("decision snapshot is not the ledger source snapshot")
+        if decision.decided_at_ms < snapshot.generated_at_ms:
+            raise RiskLedgerConflict("decision predates the ledger source snapshot")
         if decision.account_id != snapshot.account.account_id:
             raise RiskLedgerConflict("decision account does not match ledger account")
         if decision.backend is not snapshot.backend:
             raise RiskLedgerConflict("decision backend does not match ledger backend")
         if decision.risk_currency != snapshot.risk_currency:
             raise RiskLedgerConflict("decision currency does not match ledger currency")
+        if decision.model_version != snapshot.model_version:
+            raise RiskLedgerConflict("decision model does not match ledger model")
         profile = next(
             (
                 item
@@ -512,12 +546,80 @@ class RiskLedger:
                 raise RiskLedgerError(
                     f"dynamic decision requires a limit for {budget.scope.value} budget"
                 )
-            projected = budget.used_risk_amount + requested_risk
+            projected = _DECIMAL_CONTEXT.add(
+                budget.used_risk_amount,
+                requested_risk,
+            )
             if projected > limit:
                 raise RiskBudgetExceeded(
                     f"{budget.scope.value} risk budget exceeded: "
                     f"projected={projected}, limit={limit}"
                 )
+
+    def _check_hard_notional_room(
+        self,
+        keys: tuple[_BudgetKey, ...],
+        requested_notional: Decimal,
+    ) -> None:
+        for key in keys:
+            budget = self._budgets[key]
+            limit = budget.hard_notional_limit_amount
+            if limit is None:
+                continue
+            projected = _DECIMAL_CONTEXT.add(
+                budget.gross_notional_amount,
+                requested_notional,
+            )
+            if projected > limit:
+                raise RiskBudgetExceeded(
+                    f"{budget.scope.value} hard notional limit exceeded: "
+                    f"projected={projected}, limit={limit}"
+                )
+
+    def _check_budget_times(
+        self,
+        keys: tuple[_BudgetKey, ...],
+        occurred_at_ms: int,
+    ) -> None:
+        if any(self._budgets[key].updated_at_ms > occurred_at_ms for key in keys):
+            raise RiskLedgerConflict("reservation cannot move budget time backward")
+
+    def _validate_position_reconciliation(
+        self,
+        updates: tuple[PositionRiskUpdate, ...],
+    ) -> None:
+        expected = {
+            key
+            for key, budget in self._budgets.items()
+            if budget.scope is not RiskScope.ORDER
+        }
+        actual = {position_update_key(update) for update in updates}
+        if actual != expected:
+            raise RiskLedgerError(
+                "position reconciliation must cover every base budget: "
+                f"missing={sorted(expected - actual)}, extra={sorted(actual - expected)}"
+            )
+        account = next(update for update in updates if update.scope is RiskScope.ACCOUNT)
+        strategies = tuple(
+            update for update in updates if update.scope is RiskScope.STRATEGY
+        )
+        _require_position_totals(account, strategies, "strategy")
+        for strategy in strategies:
+            symbols = tuple(
+                update
+                for update in updates
+                if update.scope is RiskScope.SYMBOL
+                and update.strategy_id == strategy.strategy_id
+            )
+            if symbols:
+                _require_position_totals(strategy, symbols, "symbol")
+        account_symbols = tuple(
+            update
+            for update in updates
+            if update.scope is RiskScope.SYMBOL and update.strategy_id is None
+        )
+        if account_symbols:
+            _require_position_totals(account, account_symbols, "account symbol")
 
     def _append_event(self, event: RiskLedgerRecord) -> None:
         if event.ledger_sequence != self._ledger_sequence + 1:
@@ -558,16 +660,32 @@ def _apply_reservation_budget_delta(
         raise RiskLedgerError("reservation delta requires all four budget scopes")
     for key in matching_keys:
         current = budgets[key]
+        if occurred_at_ms < current.updated_at_ms:
+            raise RiskLedgerConflict(
+                "reservation event cannot move shared budget time backward"
+            )
         updated = RiskBudgetSnapshot(
             scope=current.scope,
             account_id=current.account_id,
             strategy_id=current.strategy_id,
             symbol=current.symbol,
             order_id=current.order_id,
-            position_risk_amount=current.position_risk_amount + delta_position,
-            reserved_risk_amount=current.reserved_risk_amount + delta_reserved,
-            unprotected_risk_amount=current.unprotected_risk_amount + delta_unprotected,
-            gross_notional_amount=current.gross_notional_amount + delta_notional,
+            position_risk_amount=_DECIMAL_CONTEXT.add(
+                current.position_risk_amount,
+                delta_position,
+            ),
+            reserved_risk_amount=_DECIMAL_CONTEXT.add(
+                current.reserved_risk_amount,
+                delta_reserved,
+            ),
+            unprotected_risk_amount=_DECIMAL_CONTEXT.add(
+                current.unprotected_risk_amount,
+                delta_unprotected,
+            ),
+            gross_notional_amount=_DECIMAL_CONTEXT.add(
+                current.gross_notional_amount,
+                delta_notional,
+            ),
             dynamic_risk_limit_amount=current.dynamic_risk_limit_amount,
             hard_notional_limit_amount=current.hard_notional_limit_amount,
             data_version=f"risk-ledger:{sequence}",
@@ -580,8 +698,9 @@ def _reservation_allocation(
     reservation: RiskReservation,
     decision: RiskDecision,
 ) -> _ReservationAllocation:
-    active_quantity = (
-        reservation.approved_quantity - reservation.released_quantity
+    active_quantity = _DECIMAL_CONTEXT.subtract(
+        reservation.approved_quantity,
+        reservation.released_quantity,
     )
     if active_quantity == reservation.approved_quantity:
         gross_notional = decision.approved_notional_amount
@@ -596,7 +715,10 @@ def _reservation_allocation(
             decision.approved_notional_amount,
             ratio,
         )
-    active_risk = reservation.held_risk_amount + reservation.converted_risk_amount
+    active_risk = _DECIMAL_CONTEXT.add(
+        reservation.held_risk_amount,
+        reservation.converted_risk_amount,
+    )
     return _ReservationAllocation(
         reserved_risk=reservation.held_risk_amount,
         position_risk=reservation.converted_risk_amount,
@@ -722,15 +844,14 @@ def _held_unprotected_risk(
     budget: RiskBudgetSnapshot,
     reservations: Iterable[RiskReservation],
 ) -> Decimal:
-    return sum(
-        (
-            reservation.held_risk_amount
-            for reservation in reservations
-            if reservation.exposure_path is ExposurePath.UNPROTECTED
+    total = Decimal(0)
+    for reservation in reservations:
+        if (
+            reservation.exposure_path is ExposurePath.UNPROTECTED
             and _budget_applies_to_reservation(budget, reservation)
-        ),
-        start=Decimal(0),
-    )
+        ):
+            total = _DECIMAL_CONTEXT.add(total, reservation.held_risk_amount)
+    return total
 
 
 def _pending_notional(
@@ -749,11 +870,34 @@ def _pending_notional(
             reservation.remaining_quantity,
             reservation.approved_quantity,
         )
-        total += _DECIMAL_CONTEXT.multiply(
-            decision.approved_notional_amount,
-            ratio,
+        total = _DECIMAL_CONTEXT.add(
+            total,
+            _DECIMAL_CONTEXT.multiply(
+                decision.approved_notional_amount,
+                ratio,
+            ),
         )
     return total
+
+
+def _require_position_totals(
+    parent: PositionRiskUpdate,
+    children: tuple[PositionRiskUpdate, ...],
+    label: str,
+) -> None:
+    fields = (
+        "position_risk_amount",
+        "unprotected_position_risk_amount",
+        "gross_position_notional_amount",
+    )
+    for field in fields:
+        total = Decimal(0)
+        for child in children:
+            total = _DECIMAL_CONTEXT.add(total, getattr(child, field))
+        if total != getattr(parent, field):
+            raise RiskLedgerError(
+                f"position reconciliation {label} totals do not conserve {field}"
+            )
 
 
 __all__ = ["RiskLedger", "RiskLedgerRecord"]

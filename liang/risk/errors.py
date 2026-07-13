@@ -17,9 +17,19 @@ class RiskLedgerConflict(RiskLedgerError):
     """An idempotency key, sequence, or immutable ledger fact conflicts."""
 
 
+class RiskGateInputError(ValueError):
+    """A Gate request cannot be evaluated from its supplied frozen facts."""
+
+
+class RiskStrategyInputError(ValueError):
+    """A staged strategy-risk session received an invalid public input."""
+
+
 __all__ = [
     "RiskBudgetExceeded",
+    "RiskGateInputError",
     "RiskKernelInputError",
     "RiskLedgerConflict",
     "RiskLedgerError",
+    "RiskStrategyInputError",
 ]
