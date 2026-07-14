@@ -54,7 +54,7 @@ def test_manifest_parses_all_v1_parameter_types_and_resolves_overrides():
     assert manifest.risk.to_dict() == {
         "mode": "dynamic",
         "clipPolicy": "auto",
-        "enforcementStatus": "declared-only",
+        "enforcementStatus": "enforced",
     }
     assert manifest.resolved_params({"lookback": 30, "mode": "confirmed"}) == {
         "lookback": 30,

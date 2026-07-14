@@ -15,6 +15,11 @@
 > 已具备可靠的 L1 行情长期采集、历史 L1 回放和本地观察流动性撮合；尚未形成
 > 可以长期无人值守运行的“实时模拟盘 / Demo / Live / Shadow”完整交易闭环。
 
+2026-07-14 增量：标准风险 Gate、Live checkpoint、链式 EventLog、REST startup
+reconcile、kill switch、USD-M 私有流健康门/REST gap 屏障、只读 Demo soak 和短时
+跨进程恢复已完成。实时 L1 session、私有流长时生产验收、shadow 和完整 Live 闭环
+仍未完成；下表已更新这些增量。
+
 ## 2. 当前已完成的主链
 
 ```text
@@ -69,11 +74,11 @@ L1 采集和历史撮合的具体保证见
 | L1 数据完整性校验 | **当前可用** | 文件、checksum、gap、重复冲突、markPrice heartbeat |
 | L1 历史精细回放 | **当前可用** | BBO+Trade、可见容量、queue-ahead、延迟、部分成交 |
 | 实时行情本地模拟盘 | **尚未打通** | 采集器会持续写盘，但不会把实时事件直接送入常驻 matcher/session |
-| Demo 交易所订单 | **有限可用** | 单 symbol、REST Bar 拉取、MARKET/LIMIT、周期性 REST reconcile |
-| 实时订单 user stream | **未完成** | 尚未接入 runtime |
-| 进程重启后恢复订单 | **未完成** | 本地订单映射、去重水位和策略状态未持久化恢复 |
+| Demo 交易所订单 | **有限可用** | 单 symbol、canonical Gate、REST Bar/reconcile、MARKET/LIMIT；另有无写能力的 soak runner |
+| 实时订单 user stream | **有限可用** | USD-M Demo/Live 已接入 mode-bound listen key、自动重连、订单/成交增量、健康门和 REST gap 屏障；仍缺长时故障验收、分页追赶和 venue replay cursor |
+| 进程重启后恢复订单 | **有限可用** | checkpoint 保存映射、去重水位、策略、canonical ledger 和本地 user-stream cursor/health；EventLog 水位校验后重连并先 REST reconcile 再解锁 |
 | Live 主网安全门 | **当前可用** | 默认关闭、显式确认、订单额和杠杆上限 |
-| Live 实盘完整闭环 | **未达到** | 缺 user stream、恢复、熔断和持续对账 |
+| Live 实盘完整闭环 | **未达到** | checkpoint/EventLog、恢复锁、熔断、kill switch 和私有流最小闭环已有；仍缺长时验收、真实网络/限流演练、完整账务事件和人工签署 |
 | Live + 本地 Shadow | **未完成** | 尚未并行比较 venue fill 与本地 L1 fill |
 | Funding 结算 | **bar 回测可用** | 历史 funding 已进入 cross-margin 账本；L1 和 demo/live 的实际 income 事件尚未接入 |
 | Maintenance margin / 强平 | **bar 回测可用** | 当前 bracket、mark-price K 线、bar 内保守强平和费用已实现；L1 与 venue 强平事实事件尚未接入 |
@@ -193,7 +198,7 @@ class RealtimeL1Session:
 
 ## 6. 第二优先级：实时订单 user stream 与 reconcile
 
-当前 `LiveRuntimeSession` 主要通过 REST 定期读取：
+当前 `LiveRuntimeSession` 仍通过 REST 定期读取最终快照：
 
 ```text
 klines
@@ -205,8 +210,9 @@ order history
 trades
 ```
 
-这可以支持功能验证，但订单、成交、余额和仓位状态存在轮询延迟，也不能完整
-解决提交超时和进程重启后的状态恢复。
+可选 USD-M user stream 会在两次快照之间增量推进订单/成交，并把账户/仓位变化、
+乱序和未匹配成交转成强制 REST reconcile。策略时钟仍是 bar pull，REST 仍是初连、
+重连和 gap 后的最终同步屏障。
 
 目标链路：
 
@@ -238,6 +244,13 @@ OrderStateMachine / Account / Positions / EventLog
 - client order ID 幂等；
 - 进程重启后收编交易所已有活动订单；
 - `UNKNOWN -> WORKING/FILLED/CANCELED/REJECTED` 最终解析。
+
+2026-07-14 最小工程路径已覆盖 listen-key 建立/续期/关闭、mode-bound 端点、自动重连、
+connecting/reconciling/healthy/stale 健康状态、本地 cursor checkpoint、订单/成交单调合并
+和稳定 REST gap 屏障。短时 Binance Demo 只读运行已观察到 `healthy` 和跨进程第二代
+连接恢复，但该证据包含瞬时 REST 网络失败，且没有发送订单。账户/仓位事件当前触发
+完整 REST sync，不直接作为完整账务分录；分页追赶、venue replay cursor、长时订单
+soak 和真实断网/429/418 演练仍未完成。
 
 ### 6.1 验收标准
 
@@ -656,10 +669,10 @@ L2 或显式配置 impact 模型，不能从 L1 最优档推断未知二档。
 
 ```text
 1. RealtimeL1Session
-2. 统一 EventLog 最小版本
-3. Demo user stream + REST reconcile
-4. 重启恢复和 checkpoint
-5. 动态风险状态机
+2. 统一 EventLog 最小版本（Live session 已完成，跨后端仍待统一）
+3. Demo user stream + REST reconcile（最小路径已完成，长时故障验收仍待完成）
+4. 重启恢复和 checkpoint（Live session 已完成）
+5. 动态风险状态机（canonical Gate 已完成）
 6. funding/bracket/fee/contract effective-dated 数据
 7. live funding、margin-call 和 force-order 账务事件
 8. isolated、部分清算和 ADL 领域模型

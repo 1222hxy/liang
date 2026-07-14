@@ -1,7 +1,7 @@
 # 13 · 完整风险系统目标架构
 
-> 状态：**目标规范；R0–R5 已完成，R6–R8 尚未实现**
-> 规范日期：2026-07-12
+> 状态：**目标规范；R0–R7 已完成，R8 进行中**
+> 规范日期：2026-07-14
 > 适用范围：Bar 回测、L1 观测回放、Demo/Testnet、显式启用的 Live
 > 实施路线：[风险系统收敛路线图](../ctx/17-risk-system-convergence-roadmap.md)
 > R0 证据：[风险契约冻结记录](../ctx/18-risk-contract-r0.md)
@@ -10,13 +10,17 @@
 > R3 证据：[双路径与安全缩量交付记录](../ctx/22-risk-gate-r3.md)
 > R4 证据：[策略与解释接口交付记录](../ctx/23-risk-strategy-api-r4.md)
 > R5 证据：[产品证据链交付记录](../ctx/24-risk-product-evidence-r5.md)
+> R6 证据：[后端一致性完成记录](../ctx/25-risk-backend-parity-r6-progress.md)
+> R7/R8 证据：[切换与 Live 就绪记录](../ctx/26-risk-cutover-and-live-readiness-r7-r8.md)
 > 研究来源：[基于风险的风控系统模型设计报告](../基于风险的风控系统模型设计报告.md)
 
 本文定义 Liang 风险系统最终应达到的统一契约。R0 已实现独立领域对象和严格
 序列化，R1 已实现纯规则、聚合和状态迁移，R2 已实现独立四层预占账本，R3 已实现
-独立双路径 Gate 和安全缩量，R4 已实现未来 `ctx.risk` 的只读策略接口，R5 已实现
-staged 报告、API、UI 和 AI Context；它们都没有接入当前订单 Gate。本文其余目标不
-证明接口已经实现。当前可用能力仍以代码、测试、
+独立双路径 Gate 和安全缩量，R4 已实现 `ctx.risk` 的只读策略接口，R5 已实现
+报告、API、UI 和 AI Context；R6 已完成多策略/四后端一致性，R7 已一次性接管标准
+订单路径。R8 已完成持久 EventLog、checkpoint/reconcile 锁、kill switch、USD-M
+私有流健康门/REST gap 屏障和短时只读 Demo 私有流恢复证据，仍缺长时写入 Demo
+验收、真实断网/限流演练和人工签署。本文其余目标不证明接口已经实现。当前可用能力仍以代码、测试、
 [运行时边界](../runtime-boundaries.md)和
 [后端能力清单](../backend-capability-inventory.md)为准。
 
@@ -261,5 +265,5 @@ AI Context 使用结构化快照、决定和事件解释“为什么缩量、哪
 8. 状态机规则独立计算，聚合器取最严格结果并保留原因。
 9. 同名字段在所有后端使用相同单位和方向。
 10. Live 默认关闭，风险系统不能降低根安全门控。
-11. 当前临时 RiskEngine 不是长期兼容层；完整版验收后统一替换。
+11. 临时 RiskEngine 已删除；标准订单路径不得重新引入风险双轨。
 12. 任何目标能力在代码和测试完成前都必须继续标记为未实现。

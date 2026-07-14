@@ -42,7 +42,7 @@
 | Strategy Bundle 目标与迁移 | [Bundle 契约与 A-I 路线图](./ctx/21-strategy-bundle-contract-and-roadmap.md) |
 | L1 采集、质量和回放 | [L1 数据与撮合](./l1-observed-data-and-matching.md)、[能力路线图](./l1-realtime-trading-capability-roadmap.md) |
 | Exchange adapter、账户和订单 API | [后端能力清单](./backend-capability-inventory.md)、[Binance 覆盖](./binance_interface_coverage.md) |
-| 风险系统目标、路线与当前差距 | [目标架构](./system-design/13-risk-system-target-architecture.md)、[收敛路线图](./ctx/17-risk-system-convergence-roadmap.md)、[R0 契约](./ctx/18-risk-contract-r0.md)、[R1 纯内核](./ctx/19-risk-kernel-r1.md)、[R2 预占账本](./ctx/20-risk-ledger-r2.md)、[对抗审计](./risk-r2-r3-adversarial-audit.md)、[后端能力清单](./backend-capability-inventory.md) |
+| 风险系统目标、路线与当前差距 | [目标架构](./system-design/13-risk-system-target-architecture.md)、[收敛路线图](./ctx/17-risk-system-convergence-roadmap.md)、[R0 契约](./ctx/18-risk-contract-r0.md)、[R1 纯内核](./ctx/19-risk-kernel-r1.md)、[R2 预占账本](./ctx/20-risk-ledger-r2.md)、[R6 后端一致性](./ctx/25-risk-backend-parity-r6-progress.md)、[R7/R8 就绪记录](./ctx/26-risk-cutover-and-live-readiness-r7-r8.md)、[对抗审计](./risk-r2-r3-adversarial-audit.md)、[后端能力清单](./backend-capability-inventory.md) |
 | 前端页面和交互 | [React 前端](./system-design/03-frontend.md)、[Quant Console 设计记录](./system-design/12-quant-console-frontend.md) |
 | 启动、端口和进程管理 | [根 README](../README.md)、[进程编排](./system-design/04-orchestration.md) |
 
@@ -66,16 +66,21 @@
 
 - `ctx/09-roadmap.md`、`l1-realtime-trading-capability-roadmap.md` 和部分
   `system-design/08` 内容描述尚未完成的目标。
+- [Spot/L1 多品种扩展交接](./market-backend-expansion-handoff-2026-07-14.md)
+  记录暂停的试验、错误 capability 冻结和后续组合所有权工作包；它不是已交付能力声明。
 - 每一项必须以明确的“当前可用 / 有限可用 / 规划中”标记判断，不能把整篇路线图
   当成已实现功能清单。
 - `ctx/17-risk-system-convergence-roadmap.md` 持续记录完整风险系统的交付顺序和证据；
   `system-design/13-risk-system-target-architecture.md` 是最终目标规范，但两者都不证明
-  目标能力已经实现。R0-R5 已完成独立能力和 staged 产品证据，R6-R8 继续按 Liang
-  标准 runtime 的后端一致性、统一 Gate 切换和 Demo/Live 验收推进。当前可用能力仍以
-  runtime 代码、测试和后端能力清单为准。
+  目标能力已经实现。R0-R7 已完成并由 canonical Gate、多策略调度、四后端 parity
+  和旧路径零引用证明；R8 已具备持久 EventLog、checkpoint/reconcile 锁、kill switch、
+  USD-M 私有流健康门/REST gap 屏障，以及只读 Demo 私有流与跨进程恢复短时证据；
+  仍缺约定长时 Demo 订单验收、真实断网/限流演练和人工签署。当前能力仍以代码、
+  测试和后端能力清单为准。
 - `ctx/21-strategy-bundle-contract-and-roadmap.md` 是每策略一个 Bundle 的当前契约；
   新建策略使用 `ctx-v1` 文件包，顶层 `strategies/*.py` 只保留兼容。统一风险 Gate
-  在 R7 前仍明确为 `declared-only`。
+  已执行 Bundle 的 `risk.mode/clip_policy`，当前产品状态为 `enforced`；历史报告保留
+  其生成时的 `declared-only` 值，不做原地改写。
 
 ### 历史与研究材料
 

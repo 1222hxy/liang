@@ -619,6 +619,26 @@ def test_l1_reducing_small_position_bypasses_min_notional():
     assert closing.accepted is True
 
 
+def test_observed_account_rejects_hedge_overclose_before_mutating_wallet():
+    account = ObservedFuturesAccount(1_000.0, position_mode="hedge")
+    account.apply_fill(
+        symbol="BTCUSDT", side="BUY", position_side="LONG",
+        price=100.0, quantity=1.0, fee=0.1, is_maker=False,
+        execution_slippage=0.0, time=1, sequence=1, reason="open",
+    )
+    wallet_before = account.wallet_balance
+
+    with pytest.raises(ValueError, match="exceeds position"):
+        account.apply_fill(
+            symbol="BTCUSDT", side="SELL", position_side="LONG",
+            price=110.0, quantity=2.0, fee=0.22, is_maker=False,
+            execution_slippage=0.0, time=2, sequence=2, reason="overclose",
+        )
+
+    assert account.wallet_balance == wallet_before
+    assert account.position("LONG").quantity == 1.0
+
+
 def test_l1_runtime_runs_tick_strategy_and_fills_on_next_event():
     class Strategy:
         params = {}

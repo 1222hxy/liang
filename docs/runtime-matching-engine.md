@@ -74,13 +74,15 @@ BacktestOrderGateway
 `BacktestOrderGateway.place()` 的固定顺序是：
 
 ```text
-SUBMITTED -> RiskEngine.evaluate -> latency -> ACCEPTED -> matcher -> execution
+SUBMITTED -> canonical Risk Gate -> latency -> ACCEPTED -> matcher -> execution
 ```
 
 - 风控拒绝写入 `REJECTED`，不计算 latency，也不进入 matcher。
-- 风控插件抛异常时拒单，原因是 `risk-engine-error:<ExceptionType>`。
-- 默认 `BacktestRiskEngine` 校验 intent 结构、订单类型、TIF、价格、数量、
-  position side、margin mode、leverage、最大挂单数和最大订单名义额。
+- Gate 事实装配或授权异常时拒单，原因是 `risk-engine-error:<ExceptionType>`。
+- 唯一 `RuntimeRiskGateController` 校验 intent、交易规则、leverage、挂单数、
+  订单/品种/账户名义额、保证金空间和动态预算，并原子创建风险预占。
+- 账户、维护保证金档位、活跃 universe 和 spot 可卖数量作为事实约束进入 Gate，
+  不存在第二套 runtime 风险决定器。
 - `OrdersFacade` 将当前 close 作为 `reference_price` 提供给名义额检查。
 
 ## 6. Exchange Adapter 与运行模式

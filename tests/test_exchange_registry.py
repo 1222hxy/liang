@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import pytest
+import binance_common.utils as binance_utils
+from binance_common.errors import BadRequestError
 from fastapi.testclient import TestClient
 
 from liang.api import app
@@ -249,6 +251,109 @@ def test_default_registry_constructs_demo_adapters_without_network():
     assert futures.venue == "binance"
     assert futures.mode is TradingMode.DEMO
     assert futures.base_url == "https://demo-fapi.binance.com"
+    assert futures.public().base_urls == ("https://demo-fapi.binance.com",)
+
+
+def test_futures_adapter_calibrates_signed_timestamp_to_demo_server(monkeypatch):
+    observed_timestamps: list[int] = []
+
+    class Response:
+        def __init__(self, value):
+            self._value = value
+
+        def data(self):
+            return self._value
+
+    class Rest:
+        def check_server_time(self):
+            return Response({"serverTime": 1_000})
+
+        def account_information_v3(self):
+            observed_timestamps.append(binance_utils.get_timestamp())
+            return Response({})
+
+    class Client:
+        rest_api = Rest()
+
+    adapter = FuturesExchangeAdapter(environment=TradingMode.DEMO)
+    monkeypatch.setattr(FuturesExchangeAdapter, "_client", lambda self: Client())
+    monkeypatch.setattr("liang.futures_adapter._local_timestamp_ms", lambda: 2_000)
+
+    adapter.account()
+
+    assert adapter.clock_offset_ms == -1_250
+    assert observed_timestamps == [750]
+
+
+def test_futures_adapter_recalibrates_and_retries_only_timestamp_error(monkeypatch):
+    calls = {"clock": 0, "account": 0}
+
+    class Response:
+        def __init__(self, value):
+            self._value = value
+
+        def data(self):
+            return self._value
+
+    class Rest:
+        def check_server_time(self):
+            calls["clock"] += 1
+            return Response({"serverTime": 10_000})
+
+        def account_information_v3(self):
+            calls["account"] += 1
+            if calls["account"] == 1:
+                raise BadRequestError(
+                    error_message="Timestamp for this request was ahead",
+                    status_code=-1021,
+                )
+            return Response({})
+
+    class Client:
+        rest_api = Rest()
+
+    adapter = FuturesExchangeAdapter(environment=TradingMode.DEMO)
+    monkeypatch.setattr(FuturesExchangeAdapter, "_client", lambda self: Client())
+    monkeypatch.setattr("liang.futures_adapter._local_timestamp_ms", lambda: 10_000)
+
+    adapter.account()
+
+    assert calls == {"clock": 2, "account": 2}
+
+
+def test_futures_adapter_does_not_retry_timestamp_text_without_minus_1021(monkeypatch):
+    calls = {"clock": 0, "account": 0}
+
+    class Response:
+        def __init__(self, value):
+            self._value = value
+
+        def data(self):
+            return self._value
+
+    class Rest:
+        def check_server_time(self):
+            calls["clock"] += 1
+            return Response({"serverTime": 10_000})
+
+        def account_information_v3(self):
+            calls["account"] += 1
+            raise BadRequestError(
+                error_message="Timestamp for this request was malformed",
+                status_code=-1022,
+            )
+
+    class Client:
+        rest_api = Rest()
+
+    adapter = FuturesExchangeAdapter(environment=TradingMode.DEMO)
+    monkeypatch.setattr(FuturesExchangeAdapter, "_client", lambda self: Client())
+    monkeypatch.setattr("liang.futures_adapter._local_timestamp_ms", lambda: 10_000)
+
+    with pytest.raises(BadRequestError):
+        adapter.account()
+
+    assert calls == {"clock": 1, "account": 1}
 
 
 def test_live_adapters_use_separate_live_credentials_without_connecting():
@@ -272,6 +377,7 @@ def test_live_adapters_use_separate_live_credentials_without_connecting():
         "BINANCE_LIVE_API_KEY",
         "BINANCE_LIVE_API_SECRET",
     )
+    assert futures.public().base_urls == ("https://fapi.binance.com",)
 
 
 def test_api_live_spot_order_is_not_unlocked_by_confirm_true_alone(monkeypatch):

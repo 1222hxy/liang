@@ -27,8 +27,8 @@ def test_discovery_returns_v2_bundle_descriptor_with_legacy_aliases(tmp_path: Pa
     assert item["ready"] is True
     assert item["syntaxOk"] is True
     assert item["declaredUniverse"] == ["BTCUSDT"]
-    assert item["manifest"]["risk"]["enforcementStatus"] == "declared-only"
-    assert item["diagnostics"][0]["code"] == "RISK_DECLARATION_NOT_ENFORCED"
+    assert item["manifest"]["risk"]["enforcementStatus"] == "enforced"
+    assert item["diagnostics"] == []
 
 
 def test_duplicate_manifest_ids_make_every_copy_unrunnable(tmp_path: Path):

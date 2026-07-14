@@ -161,7 +161,7 @@ ctx.state["entry_client_order_id"] = ticket.client_order_id
 
 ## 6. 检查点
 
-**状态：Bar runtime 当前可用；任务持久化和 Demo/Live 恢复规划中**
+**状态：Bar runtime 与 Live session checkpoint 当前可用；应用任务持久化仍规划中**
 
 `run_runtime_backtest(..., checkpoint_at=index)` 会在指定 bar 完整处理后返回严格
 JSON checkpoint；`resume_from=checkpoint` 从下一绝对 bar/clock 继续。当前快照包含：
@@ -181,7 +181,7 @@ report prefixes and runtime audit events
 回调本身不序列化，而是在新策略实例初始化时等价注册；任意策略实例属性也不会保存，
 持久状态必须放在 `ctx.state`（脚本中为 `g`）。
 
-以下是 Demo/Live 跨进程恢复仍需要的更大范围 checkpoint：
+`LiveRuntimeSession` 的严格 JSON checkpoint 已覆盖：
 
 ```text
 strategy_id
@@ -192,21 +192,28 @@ last_processed_event_id
 last_visible_ts_ns
 state_payload
 created_at
+canonical risk ledger / decision sequence
+kill switch / restart reconcile lock
+EventLog session / sequence / hash watermark
 ```
 
-恢复顺序：
+恢复顺序已经固定为：
 
 ```text
-1. 恢复 adapter 连接
-2. 拉取订单、账户和仓位快照
-3. reconcile 本地与 venue 状态
-4. 恢复策略 state checkpoint
-5. 从 last_processed_event_id 补事件
-6. 确认数据/账户/订单一致
+1. 验证 EventLog hash chain 和 checkpoint watermark
+2. 恢复策略、订单、scheduler、dispatcher 和 canonical ledger
+3. 设置 `restart-reconcile-required`，禁止新增风险
+4. 拉取订单、成交、账户和仓位快照
+5. reconcile 本地与 venue 状态
+6. 确认一致后解除 restart lock
 7. 恢复策略调度
 ```
 
-不能先恢复策略并允许下单，再进行订单对账。
+`risk demo-soak --resume-run ...` 已用新进程验证该顺序。启用私有流时，checkpoint 还会
+保存本地 generation/cursor/health，恢复后从 connecting/reconciling 重新经过稳定 REST
+屏障；该本地 cursor 不是交易所可回放游标。当前 EventLog 是 Live session 事实的追加式
+持久化，不等于应用任务数据库；尚缺 REST 分页追赶、常驻 session supervisor 和任务
+自动重启。不能先恢复策略并允许下单，再进行订单对账。
 
 ## 7. 当前调度 façade
 
@@ -407,7 +414,7 @@ def handle_data(context, data):
 
 1. 把 `ctx.params` 收紧为只读 mapping。
 2. 为 Bar checkpoint 增加显式 state schema/version 迁移策略。
-3. 在 EventLog、user stream 和 reconcile 稳定后实现 Demo/Live 持久恢复。
-4. 为 live scheduler 增加 durable occurrence watermark 和重启去重。
+3. 在现有 checkpoint/EventLog/user stream/REST reconcile 上补 venue 可回放游标和分页追赶。
+4. 为 live scheduler 增加应用级常驻任务恢复和重启去重。
 5. 在统一 Clock 后支持时区、interval、once 和 cancel。
 6. 增加结构化 `ctx.log`。

@@ -31,14 +31,17 @@ OrderIntent / OrderTicket / OrderView / FillView
 | 数据 | 固定历史 bars | adapter 轮询已完成 K 线 | adapter 轮询已完成 K 线 |
 | 账户/仓位 | 模拟账本 | adapter 快照 | adapter 快照 |
 | 下单默认 | 本地撮合 | session 默认 dry-run | 默认关闭且需显式安全配置 |
-| 订单状态 | 本地状态机 | 订单启用时轮询 reconcile 已知订单 | 订单启用时轮询 reconcile；仍受 live 安全门控 |
+| 订单状态 | 本地状态机 | 私有流增量 + REST reconcile、checkpoint/EventLog 恢复 | 私有流增量 + REST reconcile、checkpoint/EventLog 恢复；仍受 live 安全门控 |
 | Spot `ctx` | 未接通 | 未接通 | 未接通 |
 | 多 symbol | bar runtime、订单、共享账户和报告可用；L1 replay 仍单 symbol | pull session 仍单 symbol | pull session 仍单 symbol |
-| user stream | 不适用 | 未接入 runtime | 未接入 runtime |
+| user stream | 不适用 | USD-M 单 symbol 有限可用；短时只读证据 | USD-M 单 symbol 已接入；生产启用仍受安全门和验收门槛约束 |
 
-当前 live/demo session 是 bar-close pull 模型，不是持续 WebSocket 事件内核。
-启用订单时会主动拉取 open orders、订单历史和 trades，对当前进程内已知订单
-更新状态并重建、去重 fills；user stream、跨进程恢复和完整订单发现尚未完成。
+当前 live/demo session 的策略时钟仍是 bar-close pull，不是完整的实时行情事件内核。
+启用订单或只读 reconcile 时会主动拉取 open orders、订单历史和 trades，更新或收编
+查询窗口中的订单并重建、去重 fills；可选私有流加速订单/成交事实，并通过
+connecting/stale/reconciling 风险门和稳定 REST gap 屏障收敛。跨进程 checkpoint/
+EventLog、首次 reconcile 锁和本地流游标已完成；分页追赶、venue replay cursor 和
+完整订单发现仍未完成。
 
 ## 3. 运行模式与 adapter
 
@@ -229,7 +232,7 @@ venue 已创建订单但本地断连
 2. 停止对同一业务意图盲目重试
 3. 使用 client_order_id 查询
 4. 拉取 open orders / order status / trades
-5. 若可用，合并 user stream 事件
+5. 启用时合并 user stream 事件
 6. 解析为确定状态
 7. 记录状态变化和 reconcile 审计信息
 ```
@@ -237,7 +240,8 @@ venue 已创建订单但本地断连
 当前实时 gateway 已把提交传输异常或无法确认的响应记录为活动
 `UNKNOWN`，并在订单启用的 pull session 中轮询 open orders、订单历史和
 trades，按 `client_order_id` / venue order ID 更新已知订单、解析状态并去重
-fills。`UNKNOWN` 会占用活动订单安全集合，避免被当作确定拒绝后盲目重试。
+fills。启用私有流时，同一合并器会消费订单/成交增量；未匹配成交会要求完整 REST
+reconcile。`UNKNOWN` 会占用活动订单安全集合，避免被当作确定拒绝后盲目重试。
 
 同一 fail-closed 原则也用于：
 
@@ -250,12 +254,11 @@ reconcile 会优先采用较新的订单行，忽略可能导致终态回退的�
 trades 重建并去重 `FillView`。若 venue 累计成交量超过订单原数量，本地
 `executed_qty` 会被钳制并产生审计异常事件，原始 fill 记录仍保留以便调查。
 
-当前范围仍只覆盖本进程内已知订单的主动轮询。尚未完成：
+当前范围覆盖 checkpoint 恢复订单和 REST 查询窗口内可收编的 venue 订单。尚未完成：
 
-- user data stream 及乱序事件合并；
-- 断线检测、重连与缺口补偿；
-- 跨进程订单/成交状态持久化和恢复；
-- 对本地从未记录订单的完整发现；
+- user data stream 的乱序事件合并、消费游标和 gap 后增量回补；
+- 断线检测、重连与 REST gap 同步屏障；
+- 查询窗口以外、本地从未记录订单的完整发现；
 - order history/trades 分页或游标追赶；当前每次各查询最多 100 条；
 - 显式 stale/reconciling 状态。
 
@@ -715,11 +718,13 @@ order history
 trades
 ```
 
-这种模式足够做当前快照展示，但不足以成为完整账务事件源：
+REST 快照仍是私有流初连、重连和 gap 后的最终同步屏障。当前组合足够做有限订单/
+成交增量和快照恢复，但不足以成为完整账务事件源：
 
 - 两次轮询之间的 funding、成交和余额变化可能无法精确排序；
 - 长时间断线后，最近 100 条窗口可能不足以追平；
-- 进程重启后没有持久化事件游标；
+- 进程重启已恢复本地订单/成交去重水位和 user-stream 本地 cursor，但没有交易所
+  可回放 cursor；
 - 强平后可能只看到仓位结果，看不到触发和清算过程；
 - 无法保证同一 venue transaction 只入账一次。
 
@@ -842,10 +847,10 @@ isolated 独立钱包、部分清算、ADL 和 venue force-order 事实事件不
 
 P1 再补：
 
-1. Futures user data stream；
-2. 断线检测、重连与 REST 缺口回补；
+1. 将当前 Futures user data stream 扩展到长期运行和完整账务事件；
+2. 对断线、重连与 REST 缺口回补做真实长时故障验收；
 3. margin-call、force-order 和 liquidation 事实事件；
-4. 跨进程账务游标恢复；
+4. venue 可回放的 user-stream 账务游标（本地 cursor/checkpoint/EventLog 水位已完成）；
 5. Cross-margin account-wide risk snapshots；
 6. 多资产模式的资产折算配置；
 7. fee/bracket/contract-config 变化检测；

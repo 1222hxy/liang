@@ -5,6 +5,9 @@
 > [12-delivery-plan-research-workbench-completion.md](./12-delivery-plan-research-workbench-completion.md)
 > 与 [`runtime-boundaries.md`](../runtime-boundaries.md)。正文中的“尚未”应按该后续记录
 > 和当前代码重新核对。
+>
+> 2026-07-14 增量：canonical Gate、原生 `ctx.risk`、Live checkpoint/EventLog、
+> startup reconcile 和只读 Demo 跨进程恢复已经完成；本节 B 已按当前事实更新。
 
 本文记录截至 2026-07-10 已由代码和测试锁定、但过去在文档中描述不完整或
 已经过时的契约。它是实施索引，不替代各主题文档：
@@ -34,6 +37,7 @@ positions
 orders
 state
 scheduler
+risk
 symbol
 instrument_type
 params
@@ -65,9 +69,10 @@ bar backtest、L1 replay 和 demo/live gateway 共用 `OrderIntent`、订单状�
 
 ### 尚未完成
 
-`ctx.clock/log/risk/environment/portfolio/accounts` 仍是后续原生对象；`ctx.state`
+`ctx.risk` 已是标准 runtime 的原生只读对象；`ctx.clock/log/environment/portfolio/accounts`
+仍是后续原生对象；`ctx.state`
 与 `ctx.scheduler` 已进入当前契约，Bar runtime checkpoint/resume 和显式 misfire policy
-已由后续阶段交付，但任务/live 持久化、Spot `ctx`、
+已由后续阶段交付，Live session 也具备 checkpoint/EventLog；但应用任务持久化、Spot `ctx`、
 L1/demo/live 多 symbol、原生多账户/portfolio 和统一事件内核仍未完成。
 
 ## B. demo/live 订单 polling reconcile
@@ -87,8 +92,8 @@ trades（当前 limit=100）
 `position_mode()`，或交易所返回 hedge / 未知模式时，会话在应用账户快照和
 订单 reconcile 前 fail closed；不会把 LONG/SHORT 两行错误净额化后继续下单。
 
-`LiveOrderGateway.reconcile()` 仅对当前进程内已经存在本地 `OrderView` 的订单
-执行以下处理：
+`LiveOrderGateway.reconcile()` 对 checkpoint 恢复的本地订单以及 REST 查询窗口内可
+收编的 venue 订单执行以下处理：
 
 1. 按 venue order ID 和 client order ID 建立快照索引；
 2. 合并 open orders 与 order history，并优先采用更新时间较新的行；
@@ -111,34 +116,38 @@ trades（当前 limit=100）
 
 ### 公共契约
 
-> 当前已实现针对本进程已知订单的轮询式 reconcile，包括 open orders、
-> order history、trades、`UNKNOWN` 解析和 `FillView` 重建；user stream、
-> 跨进程恢复、断线补偿及完整状态恢复尚未实现。
+> 当前已实现轮询式 reconcile、startup order adoption、`UNKNOWN` 解析、`FillView`
+> 重建、跨进程 checkpoint/EventLog、首次 sync 锁，以及 USD-M user stream 重连、
+> 订单/成交增量合并、健康门和稳定 REST gap 屏障；分页追赶、venue replay cursor 及
+> 查询窗口外的完整状态恢复尚未实现。
 
 实时 `fills()` 返回当前进程已经重建到的实际结果。空列表只表示本地已知范围
 内尚未观察到 fill，不证明 venue 没有成交。
 
 ### 验证
 
-`tests/test_live_ctx.py` 覆盖：
+`tests/test_live_ctx.py` 和 `tests/test_live_user_stream.py` 覆盖：
 
 - transport error 保持活动 `UNKNOWN`；
 - venue 状态更新和 fill 去重；
 - 旧快照不能导致终态回退；
 - venue/order trade 数量异常时钳制累计数量并记录审计事件；
-- session 同步主动调用 reconcile。
+- session 同步主动调用 reconcile；
+- checkpoint 与 EventLog hash 水位不匹配时 fail closed；
+- 只读 Demo soak 不暴露 adapter 写能力，恢复后先 reconcile 再继续。
+- 私有流重复/乱序事件不回退终态或重复 fill，断线和未匹配成交重新锁定新增风险；
+- user-stream checkpoint 恢复后必须重连并通过稳定 REST gap 屏障。
 
 ### 尚未完成
 
-- user data stream 和 WebSocket 事件内核；
-- 断线检测、自动重连、事件缺口检测和补偿；
-- 跨进程订单、成交及去重键持久化；
-- 进程重启后重建完整本地订单图；
-- 发现本地从未记录的 venue 订单；
+- 账户/仓位 user event 的直接增量入账；当前事件会要求完整 REST reconcile；
+- 交易所可回放的 user-stream 消费游标；当前 checkpoint 只保存本地 cursor；
+- 查询窗口外、本地从未记录的 venue 订单发现；
 - 历史订单和 trades 的分页/游标追赶；
-- 对外公开 stale/reconciling/last-success 状态。
+- Manager/API 级 stale/reconciling/last-success 运维视图；session 和 soak 已公开状态；
+- 长时 Demo 订单 soak、真实断网/限流演练和人工签署。
 
-因此当前能力是“本进程已知订单的有限轮询对账”，不是完整 venue 账本恢复。
+因此当前能力是“可跨进程恢复的有限 user-stream + REST 对账”，不是完整 venue 账本。
 
 ## C. `prepare()` 生命周期
 

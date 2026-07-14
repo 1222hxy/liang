@@ -1,7 +1,7 @@
 # 完整风险系统收敛路线图
 
-> 状态：**R0–R5 已完成，R6 待实施，持续维护**
-> 更新日期：2026-07-13
+> 状态：**R0–R7 已完成，R8 进行中**
+> 更新日期：2026-07-14
 > 目标规范：[完整风险系统目标架构](../system-design/13-risk-system-target-architecture.md)
 > 当前事实：[后端能力清单](../backend-capability-inventory.md)、[订单与风险](./05-orders-and-risk.md)
 
@@ -21,8 +21,8 @@
 | 灾难状态 | 独立 `HALTED`，任何策略不能屏蔽 |
 | 策略预算 | 先稳定单策略标识和账本，最终支持多策略原子竞争 |
 | 后端范围 | Bar、L1、Demo、Live 使用统一风险语义 |
-| 当前引擎 | 临时实现；不建立长期 legacy 模式 |
-| 切换方式 | 新系统全部验收后一次性替换，不在生产路径长期双轨 |
+| 当前引擎 | canonical Gate；临时 RiskEngine 已删除，不提供 legacy 模式 |
+| 切换方式 | 已一次性替换，生产路径不存在运行时双轨 |
 | 产品证据 | 端到端覆盖报告、UI 和 AI Context |
 
 ## 2. 当前基线
@@ -34,13 +34,17 @@
 R0 已在独立 `liang.risk` 包中冻结目标领域对象、单位、严格序列化和保护能力矩阵；
 R1 已实现无副作用指标规则、硬规则、最严格聚合、完整动态档位和独立 HALTED 状态
 迁移；R2 已实现四层预算、原子预占、UNKNOWN 对账、持仓风险释放和 checkpoint
-重放；R3 已实现受保护最大损失、未保护名义敞口、安全 CLIP 和原子 Gate 预占。这些
-对象仍未接入订单路径。R4 已完成未来 `ctx.risk` 的独立只读接口，R5 已完成 staged
-报告、API、UI 和 AI Context。当前仍未完成：跨后端决定 parity、生产装配、一次性
-切换和 Demo/Live 运行验证。
+重放；R3 已实现受保护最大损失、未保护名义敞口、安全 CLIP 和原子 Gate 预占。R4
+已完成 `ctx.risk` 的独立只读接口，R5 已完成 staged 报告、API、UI 和 AI Context。
+R6 已完成 adapter-neutral venue 对账、四后端 parity、多策略共享账户调度、原子预算
+竞争、策略暂停隔离和 checkpoint 等价验证。R7 已把 Bar、L1、Demo、Live 一次性切换
+到 canonical Gate，并删除临时 RiskEngine 和兼容双轨。R8 已完成 checkpoint/恢复锁、
+UNKNOWN 熔断、持久 kill switch、保护守护、结构化告警、fsync + SHA-256 EventLog、
+USD-M 私有流健康门/REST gap 屏障、只读 Demo soak/跨进程恢复入口和 fake adapter
+故障演练；真实 Demo 已完成短时私有流连接、时间校准与恢复证据，仍需约定长时写入
+验收、真实断网/限流演练和人工签署。
 
-在最终切换前，临时 Gate 必须继续工作且不得降低 Live 默认关闭、显式确认和 adapter
-安全上限。新内核开发不得以删除现有安全检查作为中间步骤。
+Live 默认关闭、显式确认、adapter 安全上限和 canonical approval 防重放均继续生效。
 
 ## 3. 里程碑总览
 
@@ -52,9 +56,9 @@ R1 已实现无副作用指标规则、硬规则、最严格聚合、完整动�
 | R3 · 双路径与缩量 | 已完成 | 实现 ProtectionPlan、UNPROTECTED 和安全 CLIP |
 | R4 · 策略与解释接口 | 已完成 | 提供可选 `ctx.risk` 和不可变决定证据 |
 | R5 · 产品证据链 | 已完成 | 接入快照、报告、UI 和 AI Context |
-| R6 · 多策略与后端一致性 | 规划中 | 原子预算竞争和 Bar/L1/Demo/Live 契约验证 |
-| R7 · 一次性切换 | 规划中 | 统一替换临时 RiskEngine 并删除旧路径 |
-| R8 · Demo 与 Live 验证 | 规划中 | 完成稳定性、恢复和显式 Live 安全验收 |
+| R6 · 多策略与后端一致性 | 已完成 | 原子预算竞争和 Bar/L1/Demo/Live 契约验证 |
+| R7 · 一次性切换 | 已完成 | 统一替换临时 RiskEngine 并删除旧路径 |
+| R8 · Demo 与 Live 验证 | 进行中 | 离线工程与短时只读 Demo 恢复完成；完整外部验收待执行 |
 
 ## 4. R0 · 契约冻结
 
@@ -209,6 +213,12 @@ source sequence、fill watermark 和 reconciliation boundary；ProtectionPlan �
 
 **完成证据**：并发测试、后端 parity、故障注入和离线 Live adapter 测试。
 
+**完成记录（2026-07-13）**：`MultiStrategyRuntime`、strategy-scoped gateway、
+多 profile `RuntimeRiskGateController` 和 venue reconciler 已进入标准 runtime。
+`tests/test_multi_strategy_runtime.py` 覆盖共享账户预算、异常隔离和逐 bar checkpoint
+等价；四后端实际 gateway parity、乱序/迟到成交/保护迁移证据见
+[R6 完成记录](./25-risk-backend-parity-r6-progress.md)。
+
 ## 11. R7 · 一次性切换
 
 **依赖**：R0–R6 全部完成。
@@ -225,6 +235,14 @@ Live 继续关闭。
 
 **完成证据**：全量测试、迁移测试、代表性策略回测对比、发布检查表和旧路径零引用。
 
+**完成记录（2026-07-13）**：Bar、L1、Demo 和 Live 订单路径只调用
+`RuntimeRiskGateController`；临时 `runtime/risk.py`、legacy 构造参数和双决定分支已
+删除。全量 Python 回归为 `901 passed, 1 skipped`，Ruff 通过，旧类名在产品和测试中
+零引用。2026-07-14 Bundle/API/UI 的 `riskEnforcementStatus` 已由 `declared-only`
+切为 `enforced`，历史报告保持原值。原因码、all-or-none 反手迁移和 Live canonical
+approval 防重放见
+[R7/R8 记录](./26-risk-cutover-and-live-readiness-r7-r8.md)。
+
 ## 12. R8 · Demo 与 Live 验证
 
 **依赖**：R7，以及账户/订单流、持久事件日志、恢复和运维能力。
@@ -240,10 +258,21 @@ Live 继续关闭。
 
 **完成证据**：Demo soak、故障演练、恢复审计、Live dry-run 和人工签署检查表。
 
-## 13. 一次性替换原则
+**进行中记录（2026-07-14）**：严格 JSON live checkpoint、重启 reconcile 锁、持久
+kill switch、UNKNOWN 阈值、保护 watchdog、结构化 alert、链式 durable EventLog、
+venue 时间校准、USD-M 私有流自动重连/健康门/REST gap 屏障，以及离线 timeout/
+重复响应/UNKNOWN 恢复演练已完成。只读真实 Demo 已完成短时私有流 healthy 和新进程
+checkpoint 恢复证据；尚缺约定长时写入 Demo soak、真实断网/限流演练、恢复审计签署
+和人工验收，因此 R8 不得标记为完成。
+加入 R8 当前工程改动后的全量回归为 Python `954 passed, 1 skipped`；Ruff、文档检查、
+前端 `70 passed`、typecheck、lint、生产构建和 Go `./cmd/... ./internal/...` 均通过。
+操作清单和剩余证据见
+[R7/R8 记录](./26-risk-cutover-and-live-readiness-r7-r8.md)。
 
-新内核在 R7 前不得部分接管真实订单，也不建立供用户选择的 legacy/new 双引擎
-配置。R0–R6 可以独立开发和测试，但生产订单路径继续由当前临时 Gate 负责。
+## 13. 一次性替换完成后的约束
+
+R7 已遵守一次性替换原则：R0–R6 独立开发和验收，最终在一个变更中删除临时 Gate，
+没有建立供用户选择的 legacy/new 双引擎配置。
 
 一次性替换不等于无验证切换：所有规则、账本和后端适配必须先通过离线、回放和
 Demo 证据；区别只是最终运行时不会长期保留两套权威风险决定。
@@ -252,8 +281,7 @@ Demo 证据；区别只是最终运行时不会长期保留两套权威风险决
 
 1. 里程碑状态只使用“规划中 / 进行中 / 已完成 / 阻塞”。
 2. 标记完成时必须填写完成日期、代码符号、测试命令和结果、报告或运行证据。
-3. 新需求先判断属于哪个目标对象或里程碑，不在临时 RiskEngine 上继续堆叠长期 API。
+3. 新需求先判断属于哪个目标对象或里程碑，不得重新引入临时 RiskEngine 或风险双轨。
 4. 若目标规范发生变化，先更新规范和决策表，再调整里程碑，不让代码反向定义契约。
 5. 当前能力变化同步更新 `05-orders-and-risk.md` 和后端能力清单。
-6. R7 完成前，任何文档都不得把目标 `ctx.risk`、CLIP、ProtectionPlan 或完整状态机
-   标记为当前可用。
+6. R7 后只有代码、测试和运行证据已接入标准路径的能力才能标记为当前可用。

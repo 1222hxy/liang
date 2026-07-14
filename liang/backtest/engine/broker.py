@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from decimal import Decimal, ROUND_CEILING, ROUND_DOWN
+import math
 from typing import Literal
 
 SlippageModel = Literal["percent", "fixed", "volume_based"]
@@ -22,6 +23,14 @@ class ExchangeRules:
     tick_size: float = 0.01
     step_size: float = 0.00001
     min_notional: float = 0.0
+
+    def __post_init__(self) -> None:
+        if not math.isfinite(self.tick_size) or self.tick_size <= 0:
+            raise ValueError("tick_size must be positive and finite")
+        if not math.isfinite(self.step_size) or self.step_size <= 0:
+            raise ValueError("step_size must be positive and finite")
+        if not math.isfinite(self.min_notional) or self.min_notional < 0:
+            raise ValueError("min_notional must be non-negative and finite")
 
     def floor_price(self, price: float) -> float:
         return _floor_to_step(price, self.tick_size)
@@ -49,6 +58,24 @@ class CostModel:
     volume_impact: float = 0.5
     buy_slippage_rate: float | None = None
     sell_slippage_rate: float | None = None
+
+    def __post_init__(self) -> None:
+        for label, value in (
+            ("maker_fee", self.maker_fee),
+            ("taker_fee", self.taker_fee),
+        ):
+            if not math.isfinite(value) or not -1.0 < value < 1.0:
+                raise ValueError(f"{label} must be finite and between -1 and 1")
+        if self.slippage_model not in {"percent", "fixed", "volume_based"}:
+            raise ValueError("slippage_model must be percent, fixed, or volume_based")
+        for label, value in (
+            ("slippage_rate", self.slippage_rate),
+            ("volume_impact", self.volume_impact),
+            ("buy_slippage_rate", self.buy_slippage_rate),
+            ("sell_slippage_rate", self.sell_slippage_rate),
+        ):
+            if value is not None and (not math.isfinite(value) or value < 0):
+                raise ValueError(f"{label} must be non-negative and finite")
 
     def fee(self, price: float, quantity: float, *, is_maker: bool) -> float:
         rate = self.maker_fee if is_maker else self.taker_fee

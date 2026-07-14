@@ -9,12 +9,14 @@ sync→on_bar drive loop entirely offline.
 from __future__ import annotations
 
 import asyncio
+from decimal import Decimal
 import time
 from typing import Any
 
 import pytest
 
 from liang.backtest.engine.runtime.live import (
+    LiveEventLogError,
     LiveOrderGateway,
     LiveRuntimeSession,
     account_view_from_dict,
@@ -22,7 +24,8 @@ from liang.backtest.engine.runtime.live import (
     position_view_from_dict,
 )
 from liang.backtest.engine.runtime.types import OrderIntent, OrderStatus
-from liang.risk import ClipPolicy
+from liang.futures_adapter import instrument_trading_rules_from_exchange_info
+from liang.risk import ClipPolicy, InstrumentTradingRules
 
 
 _UNSET = object()
@@ -43,6 +46,7 @@ class FakeAdapter:
 
     def __init__(self, *, klines_rows, mark=61000.0, funding=0.0001,
                  mark_time=None, account=None, positions=None,
+                 trading_rules=None,
                  dual_side_position=False,
                  open_orders=None, order_history=None, trades=None,
                  place_response=None, cancel_response=None,
@@ -56,6 +60,12 @@ class FakeAdapter:
         self._mark_time = mark_time
         self._account = account or {}
         self._positions = positions or []
+        self._trading_rules = trading_rules or InstrumentTradingRules(
+            contract_multiplier=Decimal(1),
+            quantity_step=Decimal("0.00001"),
+            minimum_quantity=Decimal("0.00001"),
+            minimum_notional_amount=Decimal("0.00000001"),
+        )
         self._position_mode = {"dualSidePosition": dual_side_position}
         self._open_orders = open_orders or []
         self._order_history = order_history or []
@@ -85,6 +95,14 @@ class FakeAdapter:
         self.position_symbols: list[str | None] = []
         self.open_order_symbols: list[str | None] = []
         self.kline_calls = 0
+        self.trading_rule_calls = 0
+
+    async def instrument_trading_rules(self, *, symbol):
+        self.trading_rule_calls += 1
+        return self._trading_rules
+
+    def cached_instrument_trading_rules(self, *, symbol):
+        return self._trading_rules
 
     async def klines(self, *, symbol, interval, limit=500):
         self.kline_calls += 1
@@ -182,6 +200,25 @@ def test_position_view_from_dict_keeps_sign_and_liq():
     assert view.kind == "futures"
 
 
+def test_futures_adapter_normalizes_instrument_trading_rules():
+    rules = instrument_trading_rules_from_exchange_info(
+        {
+            "symbols": [{
+                "symbol": "BTCUSDT",
+                "filters": [
+                    {"filterType": "LOT_SIZE", "stepSize": "0.001", "minQty": "0.002"},
+                    {"filterType": "MIN_NOTIONAL", "notional": "5"},
+                ],
+            }],
+        },
+        symbol="btcusdt",
+    )
+
+    assert rules.quantity_step == Decimal("0.001")
+    assert rules.minimum_quantity == Decimal("0.002")
+    assert rules.minimum_notional_amount == Decimal("5")
+
+
 # ─── intent → payload ────────────────────────────────────────────────────────
 
 
@@ -199,11 +236,22 @@ def test_intent_to_payload_limit_requires_price():
         raise AssertionError("expected ValueError")
 
 
-def test_intent_to_payload_close_position_omits_quantity():
-    p = intent_to_futures_payload(OrderIntent(symbol="BTCUSDT", side="SELL", type="MARKET",
-                                              close_position=True, position_side="LONG"))
-    assert p["close_position"] == "true"
-    assert "quantity" not in p
+def test_intent_to_payload_market_close_uses_explicit_reduce_only_quantity():
+    p = intent_to_futures_payload(OrderIntent(
+        symbol="BTCUSDT", side="SELL", type="MARKET", quantity=0.5,
+        close_position=True, position_side="LONG",
+    ))
+    assert p["quantity"] == 0.5
+    assert p["reduce_only"] == "true"
+    assert "close_position" not in p
+
+
+def test_intent_to_payload_market_close_requires_resolved_quantity():
+    with pytest.raises(ValueError, match="invalid-quantity"):
+        intent_to_futures_payload(OrderIntent(
+            symbol="BTCUSDT", side="SELL", type="MARKET",
+            close_position=True, position_side="LONG",
+        ))
 
 
 def test_live_payload_capability_does_not_expand_to_trailing_stop():
@@ -436,7 +484,8 @@ def test_gateway_transport_error_stays_unknown_and_auditable():
     assert ticket.status is OrderStatus.UNKNOWN
     assert gateway.open_order_count() == 1
     assert gateway.submitted[0]["status"] == "UNKNOWN"
-    assert gateway.submitted[0]["error"] == "timeout after send"
+    assert gateway.submitted[0]["error"] == "TimeoutError"
+    assert "timeout after send" not in str(gateway.submitted)
     assert gateway.events[-1].event_type == "UNKNOWN"
 
 
@@ -714,6 +763,66 @@ def test_order_enabled_session_sync_requests_account_wide_risk_state():
 
     assert adapter.position_symbols == [None]
     assert adapter.open_order_symbols == [None]
+    assert adapter.trading_rule_calls == 1
+
+
+def test_order_enabled_session_uses_adapter_trading_rules_for_gate():
+    adapter = FakeAdapter(
+        klines_rows=_bars(5),
+        account={
+            "totalMarginBalance": "1000",
+            "totalWalletBalance": "1000",
+            "availableBalance": "1000",
+        },
+        trading_rules=InstrumentTradingRules(
+            contract_multiplier=Decimal(1),
+            quantity_step=Decimal("0.001"),
+            minimum_quantity=Decimal("0.001"),
+            minimum_notional_amount=Decimal(5),
+        ),
+    )
+    session = LiveRuntimeSession("BTCUSDT", adapter=adapter, allow_orders=True)
+    asyncio.run(session.sync())
+
+    ticket = session.order_gateway.place(
+        OrderIntent(symbol="BTCUSDT", side="BUY", quantity=0.0001),
+        now=1,
+        reference_price=100.0,
+    )
+
+    assert ticket.accepted is False
+    assert adapter.placed == []
+
+
+def test_live_gateway_resolves_quantity_for_close_position():
+    adapter, session = _session()
+    adapter._positions = [{
+        "symbol": "BTCUSDT",
+        "positionSide": "BOTH",
+        "positionAmt": "0.5",
+        "entryPrice": "100",
+        "markPrice": "100",
+        "notional": "50",
+        "unrealizedProfit": "0",
+        "leverage": "1",
+        "marginType": "cross",
+    }]
+    asyncio.run(session.sync())
+
+    ticket = session.order_gateway.place(
+        OrderIntent(
+            symbol="BTCUSDT",
+            side="SELL",
+            type="MARKET",
+            close_position=True,
+            position_side="BOTH",
+        ),
+        now=1,
+        reference_price=100.0,
+    )
+
+    assert ticket.accepted is True
+    assert session.order_gateway.get(ticket.client_order_id).orig_qty == 0.5
 
 
 def test_session_startup_venue_order_counts_toward_open_order_limit():
@@ -1563,6 +1672,35 @@ def test_sync_failure_bulk_cancels_existing_orders():
     assert session.order_gateway.open_order_count() == 0
 
 
+def test_event_log_failure_cannot_skip_sync_failure_order_cleanup():
+    class FailingEventLog:
+        def append(self, *_args, **_kwargs):
+            raise OSError("event log unavailable")
+
+    adapter, session = _session(allow_orders=True)
+    asyncio.run(session.sync())
+    ticket = session.order_gateway.place(
+        OrderIntent(
+            symbol="BTCUSDT",
+            side="BUY",
+            type="LIMIT",
+            quantity=0.1,
+            price=90.0,
+        ),
+        now=1,
+        reference_price=100.0,
+    )
+    assert ticket.accepted is True
+    session._event_log = FailingEventLog()
+    adapter._mark_error = RuntimeError("mark unavailable")
+
+    with pytest.raises(OSError, match="event log unavailable"):
+        asyncio.run(session.step(object()))
+
+    assert adapter.cancel_all_calls == [{"symbol": "BTCUSDT"}]
+    assert session.order_gateway.open_order_count() == 0
+
+
 def test_normal_run_stop_bulk_cancels_existing_orders():
     adapter, session = _session(allow_orders=True)
 
@@ -1579,6 +1717,31 @@ def test_normal_run_stop_bulk_cancels_existing_orders():
     assert asyncio.run(session.run(Strat(), max_steps=1)) == 1
     assert adapter.cancel_all_calls == [{"symbol": "BTCUSDT"}]
     assert session.safety_events[-1]["event"] == "session-stop-order-cleanup"
+    assert session.order_gateway.open_order_count() == 0
+
+
+def test_user_stream_stop_failure_cannot_skip_normal_order_cleanup():
+    adapter, session = _session(allow_orders=True)
+
+    async def fail_user_stream_stop():
+        raise RuntimeError("user stream close failed")
+
+    session.stop_user_stream = fail_user_stream_stop
+
+    class Strat:
+        def on_bar(self, ctx):
+            ctx.orders.place(OrderIntent(
+                symbol=ctx.symbol,
+                side="BUY",
+                type="LIMIT",
+                quantity=0.1,
+                price=90.0,
+            ))
+
+    with pytest.raises(RuntimeError, match="user stream close failed"):
+        asyncio.run(session.run(Strat(), max_steps=1))
+
+    assert adapter.cancel_all_calls == [{"symbol": "BTCUSDT"}]
     assert session.order_gateway.open_order_count() == 0
 
 
@@ -1627,7 +1790,7 @@ def test_strategy_failure_does_not_treat_ambiguous_bulk_cancel_as_success(
     assert adapter.cancel_all_calls == [{"symbol": "BTCUSDT"}]
     assert safety_event["canceled"] == 0
     assert safety_event["remainingActive"] == 1
-    assert "did not acknowledge success" in safety_event["cleanupError"]
+    assert safety_event["cleanupError"] == "RuntimeError"
 
 
 def test_order_enabled_session_rejects_script_facade_before_sync():
@@ -1665,3 +1828,110 @@ def test_session_run_stops_on_max_steps():
     steps = asyncio.run(session.run(strat, poll_seconds=0, max_steps=1))
     assert steps == 1
     assert strat.calls == 1
+
+
+def test_reconcile_only_session_reads_venue_without_write_capability(tmp_path):
+    adapter, session = _session(
+        reconcile_venue=True,
+        event_log_path=tmp_path / "events.jsonl",
+        event_log_fsync=False,
+    )
+    adapter.place_order = None
+    adapter.cancel_order = None
+    adapter.cancel_all_orders = None
+
+    asyncio.run(session.sync())
+    ticket = session.order_gateway.place(
+        OrderIntent(symbol="BTCUSDT", side="BUY", quantity=0.1),
+        now=1_700_000_300,
+        reference_price=104.0,
+    )
+
+    assert session.allow_orders is False
+    assert session.reconcile_venue is True
+    assert ticket.accepted is True
+    assert adapter.placed == []
+    assert adapter.open_order_symbols == [None]
+    assert {item["eventType"] for item in session.event_log.records()} >= {
+        "system.session_started",
+        "market.snapshot",
+        "account.snapshot",
+        "position.snapshot",
+        "venue.reconciled",
+        "risk.decision",
+        "order.lifecycle",
+    }
+
+
+def test_live_checkpoint_is_bound_to_durable_event_log(tmp_path):
+    event_log_path = tmp_path / "events.jsonl"
+    _, original = _session(
+        event_log_path=event_log_path,
+        event_log_fsync=False,
+    )
+
+    class Strategy:
+        def on_bar(self, ctx):
+            pass
+
+    strategy = Strategy()
+    asyncio.run(original.step(strategy))
+    checkpoint = original.save_checkpoint(tmp_path / "checkpoint.json", strategy)
+
+    _, restored = _session(
+        event_log_path=event_log_path,
+        event_log_fsync=False,
+    )
+    restored.load_checkpoint(checkpoint, Strategy())
+
+    _, wrong_log = _session(
+        event_log_path=tmp_path / "other-events.jsonl",
+        event_log_fsync=False,
+    )
+    with pytest.raises(LiveEventLogError, match="session differs"):
+        wrong_log.load_checkpoint(checkpoint, Strategy())
+    assert wrong_log.event_log is not None
+    assert wrong_log.event_log.sequence == 0
+
+
+@pytest.mark.parametrize(
+    ("payload", "message"),
+    [
+        ('{"version":1,"version":1}', "duplicate live runtime checkpoint field"),
+        ('{"value":NaN}', "non-finite live runtime checkpoint value"),
+    ],
+)
+def test_live_checkpoint_rejects_non_strict_json_without_logging_session(
+    tmp_path,
+    payload,
+    message,
+):
+    event_log_path = tmp_path / "events.jsonl"
+    _, session = _session(
+        event_log_path=event_log_path,
+        event_log_fsync=False,
+    )
+    checkpoint = tmp_path / "invalid-checkpoint.json"
+    checkpoint.write_text(payload, encoding="utf-8")
+
+    class Strategy:
+        def on_bar(self, ctx):
+            pass
+
+    with pytest.raises(ValueError, match=message):
+        session.load_checkpoint(checkpoint, Strategy())
+
+    assert session.event_log is not None
+    assert session.event_log.sequence == 0
+
+
+def test_live_order_submission_requires_durable_event_log_path():
+    adapter = FakeAdapter(klines_rows=_bars(3))
+
+    with pytest.raises(ValueError, match="durable event log"):
+        LiveRuntimeSession(
+            "BTCUSDT",
+            environment="live",
+            adapter=adapter,
+            allow_orders=True,
+        )

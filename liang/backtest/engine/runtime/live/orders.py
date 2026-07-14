@@ -18,7 +18,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import asdict, replace
 from decimal import Decimal
-from typing import Any
+from typing import Any, Callable
 
 from liang.risk import (
     ClipPolicy,
@@ -28,6 +28,7 @@ from liang.risk import (
     OrderSide,
     PositionSide,
     RiskMode,
+    contract_to_dict,
 )
 
 from ..contracts import OrderGatewayLike
@@ -64,6 +65,14 @@ from ..validation import (
 )
 
 
+_DRY_RUN_TRADING_RULES = InstrumentTradingRules(
+    contract_multiplier=Decimal(1),
+    quantity_step=Decimal("0.00000001"),
+    minimum_quantity=Decimal("0.00000001"),
+    minimum_notional_amount=Decimal("0.00000001"),
+)
+
+
 def intent_to_futures_payload(intent: OrderIntent, *, symbol_fallback: str = "") -> dict[str, Any]:
     """Map an ``OrderIntent`` to a ``/fapi/v1/order`` payload (snake_case keys).
 
@@ -96,7 +105,8 @@ def intent_to_futures_payload(intent: OrderIntent, *, symbol_fallback: str = "")
             "GTX" if intent.post_only else (intent.time_in_force or "GTC")
         )
     if intent.close_position:
-        payload["close_position"] = "true"
+        payload["quantity"] = intent.quantity
+        payload["reduce_only"] = "true"
     else:
         payload["quantity"] = intent.quantity
         if intent.reduce_only:
@@ -112,6 +122,7 @@ class LiveOrderGateway(OrderGatewayLike):
     def __init__(self, adapter: Any, symbol: str, *, dry_run: bool = True,
                  live_confirmation: str | None = None,
                  fee_maker: float = 0.0002, fee_taker: float = 0.0004,
+                 trading_rules: InstrumentTradingRules | None = None,
                  risk_controller: RuntimeRiskGateController | None = None,
                  risk_limits: RuntimeRiskLimits | None = None,
                  require_snapshot: bool = False,
@@ -121,7 +132,8 @@ class LiveOrderGateway(OrderGatewayLike):
                  backend: ExecutionBackend = ExecutionBackend.DEMO,
                  strategy_id: str = "runtime-strategy",
                  risk_mode: RiskMode = RiskMode.GUARDRAIL_ONLY,
-                 clip_policy: ClipPolicy = ClipPolicy.ALL_OR_NONE) -> None:
+                 clip_policy: ClipPolicy = ClipPolicy.ALL_OR_NONE,
+                 audit_sink: Callable[..., None] | None = None) -> None:
         # A dry-run gateway has no write capability in its reachable object
         # graph. This matters for same-process script strategies: Python
         # reflection cannot be made into a security sandbox, so hiding a bound
@@ -133,13 +145,24 @@ class LiveOrderGateway(OrderGatewayLike):
         self._live_confirmation = live_confirmation
         self._fee_maker = fee_maker
         self._fee_taker = fee_taker
+        cached_rules = getattr(adapter, "cached_instrument_trading_rules", None)
+        if trading_rules is not None:
+            self._trading_rules = trading_rules
+        elif dry_run:
+            self._trading_rules = _DRY_RUN_TRADING_RULES
+        elif callable(cached_rules):
+            self._trading_rules = cached_rules(symbol=self._symbol)
+        else:
+            self._trading_rules = None
         self._require_snapshot = bool(require_snapshot)
         self._require_reference_price = bool(require_reference_price)
         self._max_position_fraction = max_position_fraction
         self._max_total_exposure = max_total_exposure
+        self._audit_sink = audit_sink
         self._kill_switch_active = False
         self._kill_switch_reason = ""
         self._restart_reconcile_required = False
+        self._external_blocking_reason = ""
         self._risk_controller = risk_controller or RuntimeRiskGateController(
             backend=backend,
             symbols=(self._symbol,),
@@ -184,6 +207,13 @@ class LiveOrderGateway(OrderGatewayLike):
     def restart_reconcile_required(self) -> bool:
         return self._restart_reconcile_required
 
+    @property
+    def external_blocking_reason(self) -> str:
+        return self._external_blocking_reason
+
+    def set_external_blocking_reason(self, reason: str | None) -> None:
+        self._external_blocking_reason = str(reason or "").strip()
+
     def engage_kill_switch(self, reason: str) -> None:
         self._kill_switch_active = True
         self._kill_switch_reason = str(reason or "operator-kill-switch")
@@ -199,6 +229,15 @@ class LiveOrderGateway(OrderGatewayLike):
 
     def next_client_order_id(self) -> str:
         return self._cids.next()
+
+    @property
+    def has_trading_rules(self) -> bool:
+        return self._trading_rules is not None
+
+    def update_trading_rules(self, rules: InstrumentTradingRules) -> None:
+        if not isinstance(rules, InstrumentTradingRules):
+            raise TypeError("trading rules must be InstrumentTradingRules")
+        self._trading_rules = rules
 
     def _preview_risk(self, value: Any):
         intent = normalize_order_intent(value, symbol_fallback=self._symbol)
@@ -339,6 +378,7 @@ class LiveOrderGateway(OrderGatewayLike):
             self._emit(view, "REJECTED", now, "duplicate-client-order-id")
             return self._ticket(view)
         try:
+            intent = self._resolve_close_quantity(intent)
             payload = intent_to_futures_payload(intent, symbol_fallback=self._symbol)
         except ValueError as exc:
             view = self._record(cid, eid, intent, OrderStatus.REJECTED, now, reject_reason=str(exc))
@@ -388,6 +428,18 @@ class LiveOrderGateway(OrderGatewayLike):
             rejection_reason = f"risk-engine-error:{type(exc).__name__}"
         else:
             rejection_reason = authorization.reason
+        if authorization is not None and authorization.placement is not None:
+            self._audit(
+                "risk.decision",
+                {
+                    "accepted": authorization.accepted,
+                    "reason": authorization.reason,
+                    "decision": contract_to_dict(
+                        authorization.placement.decision
+                    ),
+                },
+                now=now,
+            )
         if authorization is None or not authorization.accepted:
             view = self._record(
                 cid,
@@ -468,11 +520,32 @@ class LiveOrderGateway(OrderGatewayLike):
         except Exception as exc:  # noqa: BLE001 - submission may have reached the venue
             view.status = OrderStatus.UNKNOWN
             view.updated_at = now
-            view.reject_reason = f"submission-result-unknown:{exc}"
+            error_type = type(exc).__name__
+            view.reject_reason = f"submission-result-unknown:{error_type}"
             audit["status"] = OrderStatus.UNKNOWN.value
-            audit["error"] = str(exc)
+            audit["error"] = error_type
             self._emit(view, "UNKNOWN", now, view.reject_reason)
             return self._ticket(view)
+
+    def _resolve_close_quantity(self, intent: OrderIntent) -> OrderIntent:
+        if not intent.close_position or intent.quantity is not None:
+            return intent
+        quantity = 0.0
+        target_side = str(intent.position_side or "BOTH").upper()
+        for position in self._risk_positions:
+            if str(position.symbol).upper() != self._symbol:
+                continue
+            position_side = str(position.position_side or "BOTH").upper()
+            if target_side != "BOTH" and position_side != target_side:
+                continue
+            position_quantity = float(position.qty)
+            if intent.side == "SELL" and position_quantity > 0:
+                quantity += position_quantity
+            elif intent.side == "BUY" and position_quantity < 0:
+                quantity += abs(position_quantity)
+        if quantity <= 0:
+            raise ValueError("no-position-to-close")
+        return replace(intent, quantity=quantity)
 
     def cancel(self, client_order_id: str, *, now: int) -> bool:
         view = self._orders.get(client_order_id)
@@ -529,7 +602,7 @@ class LiveOrderGateway(OrderGatewayLike):
         except Exception as exc:  # noqa: BLE001 - cancellation outcome is unknown
             view.status = OrderStatus.UNKNOWN
             view.updated_at = now
-            view.reject_reason = f"cancel-result-unknown:{exc}"
+            view.reject_reason = f"cancel-result-unknown:{type(exc).__name__}"
             self._emit(view, "CANCEL_FAILED", now, view.reject_reason)
             return False
 
@@ -574,7 +647,10 @@ class LiveOrderGateway(OrderGatewayLike):
             for view in active:
                 view.status = OrderStatus.UNKNOWN
                 view.updated_at = now
-                view.reject_reason = f"emergency-cancel-result-unknown:{exc}"
+                view.reject_reason = (
+                    "emergency-cancel-result-unknown:"
+                    f"{type(exc).__name__}"
+                )
                 self._emit(view, "CANCEL_FAILED", now, view.reject_reason)
             raise
 
@@ -787,6 +863,55 @@ class LiveOrderGateway(OrderGatewayLike):
             "unresolvedOrders": unresolved,
         }
 
+    def reconcile_user_stream_event(
+        self,
+        *,
+        order: Mapping[str, Any] | None,
+        trades: list[dict[str, Any]],
+        now: int,
+    ) -> dict[str, int]:
+        """Merge one incremental stream event without treating it as a snapshot."""
+        updated = 0
+        if order is not None:
+            row = dict(order)
+            venue_id = _dict_value(row, "orderId", "order_id")
+            client_id = _dict_value(row, "clientOrderId", "client_order_id")
+            known_client = (
+                self._venue_to_client.get(str(venue_id))
+                if venue_id is not None
+                else None
+            )
+            if known_client is None and client_id not in {None, ""}:
+                candidate = str(client_id)
+                known_client = candidate if candidate in self._orders else None
+            if known_client is None:
+                if venue_id is None and client_id in {None, ""}:
+                    raise ValueError(
+                        "user-stream order requires a venue or client order id"
+                    )
+                self._adopt_venue_open_order(row, now)
+                updated = 1
+            else:
+                view = self._orders.get(known_client)
+                if view is not None and self._apply_venue_order(view, row, now):
+                    updated = 1
+
+        unmatched_trades = 0
+        for trade in trades:
+            venue_id = _dict_value(trade, "orderId", "order_id")
+            if venue_id is None or str(venue_id) not in self._venue_to_client:
+                unmatched_trades += 1
+        new_fills = self._reconcile_fills(trades, now)
+        unresolved = sum(
+            view.status is OrderStatus.UNKNOWN for view in self._orders.values()
+        )
+        return {
+            "updatedOrders": updated,
+            "newFills": new_fills,
+            "unresolvedOrders": unresolved,
+            "unmatchedTrades": unmatched_trades,
+        }
+
     def estimate(self, intent: OrderIntent, reference_price: float, *, is_maker: bool = False) -> OrderEstimate:
         intent = normalize_order_intent(intent, symbol_fallback=self._symbol)
         qty = float(intent.quantity or 0.0)
@@ -881,7 +1006,7 @@ class LiveOrderGateway(OrderGatewayLike):
         return view
 
     def _emit(self, view: OrderView, event_type: str, now: int, reason: str) -> None:
-        self.events.append(OrderEvent(
+        event = OrderEvent(
             time=now,
             client_order_id=view.client_order_id,
             engine_order_id=view.engine_order_id,
@@ -894,8 +1019,27 @@ class LiveOrderGateway(OrderGatewayLike):
             quantity=view.executed_qty or view.orig_qty,
             reason=reason,
             order_view=snapshot_order_view(view),
-        ))
+        )
+        self.events.append(event)
+        self._audit("order.lifecycle", event.to_dict(), now=now)
         self._record_risk_state(view, now, reconciliation_id="live-runtime")
+
+    def _audit(
+        self,
+        event_type: str,
+        payload: Mapping[str, Any],
+        *,
+        now: int,
+        source_sequence: int | None = None,
+    ) -> None:
+        if self._audit_sink is None:
+            return
+        self._audit_sink(
+            event_type,
+            payload,
+            event_time_ns=_risk_time_ms(now) * 1_000_000,
+            source_sequence=source_sequence,
+        )
 
     def _record_risk_state(
         self,
@@ -930,6 +1074,8 @@ class LiveOrderGateway(OrderGatewayLike):
             return "kill-switch-active"
         if self._restart_reconcile_required:
             return "restart-reconcile-required"
+        if self._external_blocking_reason:
+            return self._external_blocking_reason
         if self._require_snapshot and self._risk_account is None:
             return "risk-snapshot-unavailable"
         if not is_positive_finite(configured_leverage):
@@ -1041,15 +1187,10 @@ class LiveOrderGateway(OrderGatewayLike):
             event_time_ms=now_ms,
         )
 
-    @staticmethod
-    def _risk_trading_rules() -> InstrumentTradingRules:
-        step = Decimal("0.00000001")
-        return InstrumentTradingRules(
-            contract_multiplier=Decimal(1),
-            quantity_step=step,
-            minimum_quantity=step,
-            minimum_notional_amount=Decimal("0.00000001"),
-        )
+    def _risk_trading_rules(self) -> InstrumentTradingRules:
+        if self._trading_rules is None:
+            raise RuntimeError("venue trading rules are unavailable")
+        return self._trading_rules
 
     def _apply_response_quantities(
         self,
@@ -1206,6 +1347,7 @@ class LiveOrderGateway(OrderGatewayLike):
                 time=fill_time,
                 role="venue",
             )
+            self._audit("venue.fill", fill.to_dict(), now=fill_time)
             self._fills.append(fill)
             self._fills_by_client_id.setdefault(client_id, []).append(fill)
             known_quantity = sum(

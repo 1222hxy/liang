@@ -11,10 +11,18 @@ from copy import deepcopy
 import json
 import math
 
+import pytest
+
 from liang.backtest.engine.broker import CostModel, ExchangeRules, Fill
 from liang.backtest.engine.futures import FuturesEngineConfig, run_futures_backtest
 from liang.backtest.engine.futures.position import FuturesAccount
 from liang.backtest.engine.strategy import Strategy, StrategyContext, TargetPosition
+
+
+@pytest.mark.parametrize("initial_capital", [0.0, -1.0, float("nan"), float("inf")])
+def test_futures_account_rejects_invalid_initial_capital(initial_capital):
+    with pytest.raises(ValueError, match="initial_capital"):
+        FuturesAccount(initial_capital=initial_capital)
 
 
 def _bars(closes, *, start=1_700_000_000, step=3600, spread=0.5, volume=1000.0):

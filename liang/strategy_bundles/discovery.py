@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from .contracts import BundleDescriptor, BundleDiagnostic, StrategyManifest
-from .diagnostics import BundleChangedError, BundleValidationError, error, warning
+from .diagnostics import BundleChangedError, BundleValidationError, error
 from .freeze import freeze_strategy_bundle
 from .identity import legacy_strategy_id
 from .manifest import parse_strategy_manifest
@@ -105,14 +105,7 @@ def inspect_strategy_bundle(bundle: Path) -> BundleDescriptor:
         runtime_file_count=len(frozen.snapshot.files),
         ready=True,
         manifest=frozen.manifest,
-        diagnostics=(
-            warning(
-                "RISK_DECLARATION_NOT_ENFORCED",
-                "manifest risk declaration is frozen but the complete Gate is not active",
-                bundle_path=frozen.bundle_path,
-                path="strategy.toml",
-            ),
-        ),
+        diagnostics=(),
     )
 
 

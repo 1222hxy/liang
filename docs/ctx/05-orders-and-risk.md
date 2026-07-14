@@ -97,12 +97,17 @@ bar/L1 回测可返回全部或单订单的 `FillView`：
 fills = ctx.orders.fills(ticket.client_order_id)
 ```
 
-启用订单的 demo/live pull session 会轮询 open orders、订单历史和 trades，
-对当前进程内已知订单更新状态，并从 trade 记录重建、去重 `FillView`。这个
-reconcile 不是完整的 venue 账本恢复：尚未接入 user stream，也不保证发现
-本进程启动前或本地从未记录的全部订单；跨进程持久化和断线补偿仍未完成。
-当前每次 session 同步只拉取最多 100 条订单历史和 100 条 trades，尚无分页或
-游标追赶。
+demo/live pull session 可轮询 open orders、订单历史和 trades，更新已知订单，
+收编查询窗口内的 venue 订单，并从 trade 记录重建、去重 `FillView`。可选 USD-M
+user stream 会增量合并订单/成交；初连、重连、乱序、未匹配成交和账户/仓位变化均
+重新锁定新增风险，直到稳定边界上的完整 REST sync。严格 checkpoint 保存订单映射、
+成交键、canonical ledger 和本地 user-stream generation/cursor/health；EventLog 将
+风险决定、订单迁移、fill、账户/仓位快照和 reconcile 以 fsync + SHA-256 链持久化，
+并与 checkpoint 水位绑定。
+
+这仍不是完整的实时 venue 账本：当前每次同步只拉取最多 100 条订单历史和 100 条
+trades，也没有 REST 分页追赶或交易所可回放消费游标。因此只能保证本地 checkpoint、
+私有流在线增量和 REST 查询窗口覆盖范围内的跨进程恢复。
 
 因此实时空列表只表示当前轮询和本地已知范围内尚未重建到 fill，不能证明 venue
 一定没有成交。
@@ -404,10 +409,10 @@ GTC 订单可进入 `PARTIALLY_FILLED` 并在后续 bar 继续撮合。
 固定链路：
 
 ```text
-SUBMITTED -> RiskEngine -> latency -> ACCEPTED -> matcher -> execution
+SUBMITTED -> canonical Risk Gate -> latency -> ACCEPTED -> matcher -> execution
 ```
 
-默认 `BacktestRiskEngine` 检查：
+标准 runtime 的唯一 `RuntimeRiskGateController` 检查：
 
 - symbol 是否属于 universe；
 - side 和 order type；
@@ -426,7 +431,7 @@ SUBMITTED -> RiskEngine -> latency -> ACCEPTED -> matcher -> execution
 直接净额抵消。明确的 `reduce_only` / `close_position` 退出单不受挂单数和
 开仓名义额上限阻挡，但执行端和交易所仍必须保证它们不能反向开仓。
 
-demo/live 的 `LiveOrderGateway` 同样固定经过 `LiveRiskEngine`。具备真实下单
+demo/live 的 `LiveOrderGateway` 同样固定经过 canonical Gate。具备真实下单
 能力的 `LiveRuntimeSession` 要求账户/持仓快照已经同步，并默认检查：
 
 - venue 持仓模式必须明确为 one-way；hedge 或未知模式在下单前 fail closed；
@@ -439,7 +444,7 @@ demo/live 的 `LiveOrderGateway` 同样固定经过 `LiveRiskEngine`。具备真
 live adapter 的启用开关、确认短语和硬性单笔上限仍是更外层的独立安全门，
 不能被 runtime 风控替代。
 
-风险插件抛异常时，订单会被拒绝：
+风险事实装配或 Gate 授权抛异常时，订单会被拒绝：
 
 ```text
 risk-engine-error:<ExceptionType>
@@ -615,12 +620,12 @@ if position is not None:
 | Ticket | 可用 | 保留并事件化 |
 | 三层 ID | 可用 | 跨恢复稳定 |
 | OrderView | 可用 | 不可变、带版本 |
-| FillView | bar/L1 可用；demo/live 对本进程已知订单轮询重建并去重 | user stream、断线补偿、跨进程恢复 |
+| FillView | bar/L1 可用；demo/live 可由私有流或 REST 重建、去重并进入 checkpoint/EventLog | 分页追赶和可回放 venue 游标 |
 | MARKET/LIMIT | bar/L1/demo/live 可用 | adapter capability 持续声明 |
 | STOP/TP | bar/L1 matcher 可用；demo/live 当前拒绝 | 实时普通/Algo 归一 |
 | IOC/FOK | bar/L1 限价类可用；demo/live LIMIT 接受，实时结果由 venue 决定 | venue 细节与事件对齐 |
 | post-only / GTX | bar/L1 限价类可用；demo/live LIMIT 映射为 GTX | venue 细节与事件对齐 |
 | modify | 不支持 | capability + cancel-replace |
-| UNKNOWN | 活动状态；实时提交不确定结果进入 UNKNOWN，并由 pull reconcile 尝试解析 | user stream、持久化、完整订单发现 |
-| 风险前置 | 可用 | 前置/盘中/灾难三层 |
+| UNKNOWN | 活动状态；实时提交不确定结果进入 UNKNOWN，持久恢复且由私有流/REST reconcile 尝试解析 | 查询窗口外的完整订单发现 |
+| 风险前置 | canonical Gate 与 user-stream 健康门可用 | 长期运维和真实故障证据 |
 | 订单事件回调 | 不支持 | `on_order` / `on_fill` |

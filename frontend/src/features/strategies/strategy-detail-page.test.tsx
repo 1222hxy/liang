@@ -25,7 +25,7 @@ const bundleStrategy: LocalStrategy = {
     description: 'Bundle test.', id: 'bundle-alpha', interface: 'ctx-v1',
     market: { default: 'futures', supported: ['futures'] }, name: 'Bundle Alpha',
     parameters: { lookback: { default: 20, maximum: 200, minimum: 2, step: 1, title: 'Lookback', type: 'integer' } },
-    risk: { clipPolicy: 'auto', enforcementStatus: 'declared-only', mode: 'dynamic' },
+    risk: { clipPolicy: 'auto', enforcementStatus: 'enforced', mode: 'dynamic' },
     schema: 'liang.strategy-bundle', schemaVersion: 1,
     timeframes: { default: '1h', supported: ['1h'] },
     universe: { configurable: false, default: ['BTCUSDT', 'ETHUSDT'], maxSize: 2, minSize: 2 },

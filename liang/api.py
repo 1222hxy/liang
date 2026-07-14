@@ -3516,9 +3516,7 @@ def _freeze_strategy_bundle_source(request: BacktestCreateRequest) -> BacktestCr
             "strategyHash": frozen.snapshot.bundle_sha256,
             "params": resolved_params,
             "manifest": frozen.manifest.to_dict(),
-            "riskDeclaration": frozen.manifest.risk.to_dict(
-                enforcement_status="declared-only"
-            ),
+            "riskDeclaration": frozen.manifest.risk.to_dict(),
             "bundleSnapshot": frozen.snapshot.to_dict(),
             "loaderPolicyVersion": LOADER_POLICY_VERSION,
             "sdkVersion": SDK_VERSION,

@@ -5,6 +5,12 @@
 > 完成，后续研究工作台阶段见 [12](./12-delivery-plan-research-workbench-completion.md)。
 > 本文继续作为长期架构路线；冲突时以当前代码、测试、
 > [`runtime-boundaries.md`](../runtime-boundaries.md) 和后续交付记录为准。
+>
+> 2026-07-14 增量：R7 已切换 canonical Gate；Live session 已具备严格 checkpoint、
+> fsync + SHA-256 链式 EventLog、REST startup reconcile、USD-M 私有流健康门/
+> gap 屏障和只读 Demo soak/跨进程恢复。
+> 本文阶段 B 的“统一 EventLog”仍指 Bar/L1/Demo/Live 共用的事件内核，不能把 Live
+> 专用最小实现外推为全平台完成。
 
 L1 采集、历史观察流动性撮合、实时模拟、Demo/Live user stream、合约账务与
 Shadow 的专项能力矩阵和验收顺序见
@@ -46,11 +52,13 @@ Shadow 的专项能力矩阵和验收顺序见
   `FillView`、`OrderEvent`；
 - bar 级 MARKET/LIMIT/条件单撮合；
 - IOC、FOK、post-only、部分成交；
-- 前置 `RiskEngine`；
+- 所有标准后端唯一的 canonical Risk Gate、四层账本和公开 `ctx.risk`；
 - 三层订单 ID；
 - 单/多 symbol USD-M bar 回测；
 - 单 symbol USD-M demo/live pull session；
 - demo/live 对本进程已知订单的 open orders/history/trades 主动轮询；
+- Live checkpoint/EventLog、启动订单收编、restart reconcile 锁和只读 Demo soak；
+- USD-M Demo/Live 私有流重连、订单/成交增量合并、健康门和稳定 REST gap 屏障；
 - 实时不确定提交进入活动 `UNKNOWN`，并可经 pull reconcile 解析；
 - 实时 trade fill 重建与进程内去重；
 - 旧订单快照防终态回退、异常成交累计量钳制和审计；
@@ -72,18 +80,19 @@ Shadow 的专项能力矩阵和验收顺序见
 当前主要限制：
 
 - K 线 for-loop 仍是核心；
-- 缺统一 EventLog；
+- Live 已有持久 EventLog；Bar/L1 与应用任务仍缺统一 EventLog；
 - 当前时间是输入整数，没有统一纳秒 Clock；
 - bar 数据、订单、账户和报告已支持多 symbol；L1 replay 与 demo/live 仍为单
   symbol，多周期只支持从基础 bar 向上整数倍聚合；
 - 回测使用单个 USDT cross-margin 账户，每个 symbol 一个 signed 净仓；尚无
   isolated 独立钱包、hedge mode 或多账户注册表；
 - Spot adapter 尚未接到 `RuntimeContext`；
-- 实时 user stream、断线补偿、跨进程恢复和完整订单发现未接入；
+- 实时 user stream 最小路径和断线补偿已接入；仍缺分页追赶、venue replay cursor、
+  完整订单发现和长时真实故障验收；
 - 原生 `prepare()` 生命周期仍未跨后端统一；
-- `ctx.log/environment/risk/portfolio/accounts` 尚未成为原生对象；
-- `ctx.state` 已进入 Bar checkpoint，但尚无显式用户 schema migration、任务落盘或
-  Demo/Live 跨进程恢复；
+- `ctx.risk` 已成为原生只读对象；`ctx.log/environment/portfolio/accounts` 尚未完成；
+- `ctx.state` 已进入 Bar 与 Live checkpoint，但尚无显式用户 schema migration、
+  应用任务落盘或常驻 session 自动恢复；
 - scheduler 已有 `skip`/`fire_once` misfire 与 Bar checkpoint occurrence cursor，
   尚无 live durable watermark 和重启恢复；
 - L1 回调仍按 bar close 单次派发，不是 tick 级派发；
@@ -110,6 +119,8 @@ Shadow 的专项能力矩阵和验收顺序见
 - façade 映射到原生 `ctx` 的关系可追踪。
 
 ## 4. 阶段 B：统一 EventLog
+
+**状态：Live session 最小持久实现已完成；跨 Bar/L1/任务的统一事件内核仍规划中。**
 
 交付：
 
@@ -390,10 +401,11 @@ liquidation 已完成，bar 引擎当前明确为 cross；完整 isolated、ADL/
 
 ## 16. 不应提前做的事
 
-- 把当前 Bar checkpoint 误当成 task/live 持久恢复；
+- 把当前 Bar/Live checkpoint 和本地 user-stream cursor 误当成应用任务数据库或
+  venue 可回放的完整流恢复；
 - 在统一 Clock 前继续扩展独立跨数据源或 partial bar；
 - 在 AccountRegistry 前伪造多账户 portfolio；
-- 在 user stream/reconcile 前宣称实时订单状态完整；
+- 在分页追赶、长时故障演练和人工验收前宣称实时订单状态完整；
 - 在 ADL、逐仓独立钱包、tick 级强平等完成前宣称合约回测完全对齐；
 - 为了兼容聚宽脚本而实现股票基本面、指数、行业或 A 股交易日历；
 - 在策略层加入 Binance 专用分支；

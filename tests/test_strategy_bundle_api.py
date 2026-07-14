@@ -88,7 +88,7 @@ def test_bundle_backtest_freezes_before_queue_and_persists_provenance(
     assert strategy["strategyId"] == "sample-alpha"
     assert strategy["bundleSha256"] == frozen.snapshot.bundle_sha256
     assert strategy["params"] == {"lookback": 30}
-    assert strategy["riskDeclaration"]["enforcementStatus"] == "declared-only"
+    assert strategy["riskDeclaration"]["enforcementStatus"] == "enforced"
     assert strategy["bundleSnapshot"]["files"]
     assert report["strategy"]["id"] == "sample-alpha"
 

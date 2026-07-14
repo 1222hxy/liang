@@ -33,6 +33,24 @@ FUTURES_REST_BASE_URLS = {
     TradingMode.DEMO.value: FUTURES_DEMO_REST_BASE_URL,
     TradingMode.LIVE.value: FUTURES_LIVE_REST_BASE_URL,
 }
+FUTURES_DEMO_USER_STREAM_BASE_URL = "wss://demo-fstream.binance.com"
+FUTURES_LIVE_USER_STREAM_BASE_URL = "wss://fstream.binance.com"
+FUTURES_LEGACY_DEMO_USER_STREAM_BASE_URL = "wss://fstream.binancefuture.com"
+FUTURES_USER_STREAM_BASE_URLS = {
+    TradingMode.DEMO.value: FUTURES_DEMO_USER_STREAM_BASE_URL,
+    TradingMode.LIVE.value: FUTURES_LIVE_USER_STREAM_BASE_URL,
+}
+FUTURES_USER_STREAM_URL_TEMPLATES = {
+    TradingMode.DEMO.value: (
+        f"{FUTURES_DEMO_USER_STREAM_BASE_URL}/ws/{{listen_key}}",
+        f"{FUTURES_DEMO_USER_STREAM_BASE_URL}/private/ws/{{listen_key}}",
+        f"{FUTURES_LEGACY_DEMO_USER_STREAM_BASE_URL}/ws/{{listen_key}}",
+    ),
+    TradingMode.LIVE.value: (
+        f"{FUTURES_LIVE_USER_STREAM_BASE_URL}/private/ws/{{listen_key}}",
+        f"{FUTURES_LIVE_USER_STREAM_BASE_URL}/ws/{{listen_key}}",
+    ),
+}
 FUTURES_CREDENTIAL_ENVS = {
     TradingMode.DEMO.value: (API_KEY_ENV, API_SECRET_ENV),
     TradingMode.LIVE.value: (LIVE_API_KEY_ENV, LIVE_API_SECRET_ENV),
@@ -171,8 +189,22 @@ class BinanceFuturesPublicRestGateway:
         return payload
 
 
-def futures_public_rest_gateway() -> BinanceFuturesPublicRestGateway:
-    return BinanceFuturesPublicRestGateway()
+def futures_public_rest_gateway(
+    environment: TradingMode | str | None = None,
+) -> BinanceFuturesPublicRestGateway:
+    """Build a public REST boundary without crossing runtime environments.
+
+    Historical data callers omit ``environment`` and retain the production
+    public market-data source. Runtime adapters pass their explicit mode so a
+    demo session never reaches a live/mainnet host.
+    """
+    if environment is None:
+        return BinanceFuturesPublicRestGateway()
+    mode = TradingMode.parse(environment)
+    reject_backtest_network_mode(mode)
+    return BinanceFuturesPublicRestGateway(
+        base_urls=(FUTURES_REST_BASE_URLS[mode.value],),
+    )
 
 
 def build_futures_client(
@@ -205,6 +237,8 @@ def build_futures_client(
         api_secret=api_secret,
         base_path=base_path,
         timeout=5000,
+        retries=1,
+        backoff=250,
     )
     return DerivativesTradingUsdsFutures(config_rest_api=config)
 

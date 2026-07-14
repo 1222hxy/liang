@@ -1,15 +1,15 @@
 # Strategy Bundle 契约与迁移路线图
 
-> 状态：**A-G、I 已完成；H 配接层已完成，统一 Gate 激活等待风险 R7**
-> 更新日期：2026-07-13
+> 状态：**A-I 已完成；H 已由 canonical Gate 激活**
+> 更新日期：2026-07-14
 > 当前权威实现：新建策略使用 Bundle；顶层 `strategies/*.py` 只保留兼容和迁移
 > 目标：将 Agent 新写策略统一迁移为一个策略一个目录的 Strategy Bundle，并以
 > 原生 `ctx-v1`、不可变代码快照和完整风险 Gate 作为最终产品入口
 
 本文冻结 Strategy Bundle v1 的契约和 A-I 实施顺序。A-G 已实现发现、冻结、loader、
 产品工作流、前端和 legacy 迁移，I 已发布 Agent Skill。H 已完成 manifest 到目标风险
-类型的严格配接，但按照风险路线图的一次性切换原则，在 R7 前仍写
-`riskEnforcementStatus = "declared-only"`，不把 staged Gate 描述成当前订单权威路径。
+类型的严格配接；R7 切换后 Bar、L1、Demo 和 Live 标准订单路径执行这些声明，当前
+`riskEnforcementStatus = "enforced"`。旧报告保留生成时的 `declared-only` 值。
 
 风险对象和 Gate 语义不在本文重新定义。风险真相来自
 [R0 契约](./18-risk-contract-r0.md)、
@@ -280,10 +280,8 @@ heterogeneous array 和隐式 dependency 声明不属于 v1。
 manifest **不得**提供硬上限、`policy_id`、`policy_version`、`model_version`、账户预算、
 策略预算金额、恢复授权或 Live 开关。这些都由平台配置和风险系统解析。
 
-在阶段 H 完成前，可以解析并冻结这两个字段，但报告必须写
-`riskEnforcementStatus = "declared-only"`，日志和 UI 必须明确它们尚未由完整新 Gate
-执行。禁止把“manifest 能解析”描述成“风险已生效”。最终状态只能由统一 Gate 写成
-`enforced`，前端不得自行推断。
+阶段 H 完成前，报告写 `riskEnforcementStatus = "declared-only"`；该历史值仍可读取。
+当前只有标准 runtime 的统一 Gate 能写 `enforced`，前端不得自行推断或改写状态。
 
 ---
 
@@ -394,7 +392,7 @@ from liang.strategy import OrderIntent
         "market": {"supported": ["spot", "futures"], "default": "futures"},
         "timeframes": {"supported": ["1h"], "default": "1h"},
         "universe": {"configurable": true, "default": ["BTCUSDT"], "minSize": 1, "maxSize": 8},
-        "risk": {"mode": "dynamic", "clipPolicy": "auto", "enforcementStatus": "declared-only"},
+        "risk": {"mode": "dynamic", "clipPolicy": "auto", "enforcementStatus": "enforced"},
         "parameters": {}
       },
       "diagnostics": []
@@ -433,7 +431,6 @@ from liang.strategy import OrderIntent
 - `PATH_ESCAPE`、`REPARSE_POINT_REJECTED`、`CASE_COLLISION`
 - `INVALID_UTF8`、`FORBIDDEN_IMPORT`、`FORBIDDEN_RUNTIME_CAPABILITY`
 - `BUNDLE_CHANGED_DURING_FREEZE`、`BUNDLE_VERSION_MISMATCH`
-- `RISK_DECLARATION_NOT_ENFORCED`
 
 `severity=error` 令 `ready=false`；warning 允许发现但必须在任务入口按能力门判断。错误响应
 使用同一 code，而不是让前端解析英文 message。建议 HTTP 映射：无此 ID 为 404，版本
@@ -509,7 +506,7 @@ snapshot，绝不能再次读取 `strategies/` 当前磁盘内容。
   "riskDeclaration": {
     "mode": "dynamic",
     "clipPolicy": "auto",
-    "enforcementStatus": "declared-only"
+    "enforcementStatus": "enforced"
   },
   "bundleSnapshot": {
     "schemaVersion": 1,
@@ -943,10 +940,10 @@ compatibility。
 ### H. 完整风险模型和 Gate 集成
 
 **依赖**：D、E，以及风险路线图中 public `ctx.risk`、CLIP、预算/预占、报告证据和统一
-Gate 已达到可集成状态。最终产品切换至少等待风险 R7 意义上的统一订单路径，不能接到
-半成品 Gate。
+Gate 达到可集成状态；依赖已由 R6/R7 关闭。
 
-**状态**：配接层已完成（2026-07-12）；统一 Gate 激活仍等待风险 R6-R7。
+**状态**：已完成（配接层 2026-07-12；统一 Gate 激活 2026-07-13；产品状态切换
+2026-07-14）。
 
 **交付**：
 
@@ -973,13 +970,12 @@ policy version 和 resolved budget 不可由 manifest 覆盖；CLIP 可解释且
 **当前证据与边界**：`liang/strategy_bundles/risk.py` 只接受已解析的两个 author-owned
 字段，并由平台注入 policy identity 和 resolved budget 构造 `StrategyRiskProfile`；
 `liang.strategy` 稳定导出只读风险类型。严格映射、预算边界、manifest 越权字段和公共
-导出测试已通过。R6 backend parity 与 R7 order-path cutover 不属于本次提前激活范围，
-因此 API、报告、UI 和 Skill 均继续使用 `declared-only`。
+导出测试已通过。Bundle loader 将声明送入 canonical Gate，R6 backend parity 和 R7
+order-path cutover 已通过；API、报告和 UI 对新运行输出 `enforced`，历史报告不改写。
 
 ### I. 发布 `write-liang-strategy` Agent Skill
 
-**依赖**：A-G、公共 SDK/manifest/report contract 稳定；风险部分按已冻结的 R4 目标
-contract 编写，并显式保留 R7 激活门。
+**依赖**：A-H、公共 SDK/manifest/report contract 稳定。
 
 **状态**：已完成（2026-07-12）。
 
@@ -1051,19 +1047,19 @@ Ruff、Skill validator、文档链接检查和 `git diff --check` 全部通过�
 
 ## 12. 切换状态与剩余验收
 
-Bundle authoring/product workflow 已切换，legacy 文件保留 compatibility。统一风险订单路径
-仍未切换；以下状态分别记录已完成项和 R6-R7 剩余门槛：
+Bundle authoring/product workflow 和统一风险订单路径均已切换，legacy 文件保留
+compatibility。当前状态：
 
 - A-G 的 Bundle discovery、freeze、loader、workflow、UI 和 legacy reader 已完成。
-- H 的严格声明映射和公开只读契约已完成，但完整 public risk/Gate 激活仍等待 R6-R7；
-  目前不存在 `declared-only` 被当作 `enforced` 的产品路径。
+- H 的严格声明映射、公开只读契约、四后端 Gate 激活和产品状态迁移已完成；
+  `enforced` 只由标准 runtime 能力写出，旧 `declared-only` 报告保持原值。
 - `manifest.id` 和 `bundleSha256` 已贯穿任务、Quick Test、报告、clone 和进步查看器。
 - 历史 `sourcePath/sourceSha256` 报告仍可读，旧脚本仍在 compatibility 入口运行。
 - 新任务不在排队后读取当前 Bundle，不存在未 hash 的运行时 helper。
 - I 阶段 Skill 只生成 `ctx-v1` Bundle，并禁止 engine/risk internals、exchange/network 和
   虚假 enforced 描述；官方 validator、模板与全仓测试已通过。
-- R6 仍需证明 Bar/L1/Demo/Live 的新 Gate parity；R7 才能一次性替换临时订单风险路径。
+- R6 已证明 Bar/L1/Demo/Live parity，R7 已删除临时订单风险路径和双轨。
 - Live 在所有阶段保持默认关闭，继续要求显式配置、确认和安全门。
 
-风险 R7 完成后再把 `riskEnforcementStatus` 改为 Gate 证据驱动的 `enforced`，并同步
-runtime capability inventory；不能仅因 Bundle authoring 已切换而提前改变该状态。
+`riskEnforcementStatus` 已在 R7 代码切换和零旧路径证据后改为 `enforced`；能力清单与
+前端状态同步完成。

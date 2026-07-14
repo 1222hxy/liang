@@ -7,6 +7,10 @@ from types import MappingProxyType
 from typing import Any, Mapping
 
 
+CURRENT_RISK_ENFORCEMENT_STATUS = "enforced"
+_RISK_ENFORCEMENT_STATUSES = {"declared-only", "enforced"}
+
+
 @dataclass(frozen=True, slots=True)
 class BundleDiagnostic:
     code: str
@@ -76,7 +80,13 @@ class RiskDeclaration:
     mode: str
     clip_policy: str
 
-    def to_dict(self, *, enforcement_status: str = "declared-only") -> dict[str, Any]:
+    def to_dict(
+        self,
+        *,
+        enforcement_status: str = CURRENT_RISK_ENFORCEMENT_STATUS,
+    ) -> dict[str, Any]:
+        if enforcement_status not in _RISK_ENFORCEMENT_STATUSES:
+            raise ValueError("unknown risk enforcement status")
         return {
             "mode": self.mode,
             "clipPolicy": self.clip_policy,
@@ -188,7 +198,11 @@ class StrategyManifest:
             values[name] = self.parameters[name].validate_value(value)
         return values
 
-    def to_dict(self, *, risk_enforcement_status: str = "declared-only") -> dict[str, Any]:
+    def to_dict(
+        self,
+        *,
+        risk_enforcement_status: str = CURRENT_RISK_ENFORCEMENT_STATUS,
+    ) -> dict[str, Any]:
         return {
             "schema": self.schema,
             "schemaVersion": self.schema_version,

@@ -9,6 +9,7 @@ enforced here so strategies stay declarative.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import math
 from typing import Any
 
 from .broker import Fill
@@ -45,6 +46,14 @@ class Portfolio:
     total_precision_loss: float = field(default=0.0, init=False)
 
     def __post_init__(self) -> None:
+        if not math.isfinite(self.initial_capital) or self.initial_capital <= 0:
+            raise ValueError("initial_capital must be positive and finite")
+        for label, value in (
+            ("max_position_fraction", self.max_position_fraction),
+            ("max_total_exposure", self.max_total_exposure),
+        ):
+            if not math.isfinite(value) or value < 0:
+                raise ValueError(f"{label} must be non-negative and finite")
         self.cash = float(self.initial_capital)
 
     # --- valuation -------------------------------------------------------
@@ -164,7 +173,9 @@ class Portfolio:
             "barsHeld": index - lot.entry_index,
             "entryReason": lot.entry_reason,
             "exitReason": exit_reason,
-            "status": "WIN" if net_pnl >= 0 else "LOSS",
+            "status": (
+                "WIN" if net_pnl > 0 else ("LOSS" if net_pnl < 0 else "BREAKEVEN")
+            ),
             "maePct": round(mae_pct, 8),
             "mfePct": round(mfe_pct, 8),
             "rMultiple": round(r_multiple, 4),

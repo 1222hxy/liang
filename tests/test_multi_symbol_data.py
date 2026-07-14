@@ -91,3 +91,5 @@ def test_alignment_rejects_mixed_base_intervals():
 
 def test_l1_backend_explicitly_declares_single_symbol_capability():
     assert L1_BACKEND_CAPABILITIES["multi_symbol"] is False
+    assert L1_BACKEND_CAPABILITIES["spot"] is False
+    assert L1_BACKEND_CAPABILITIES["futures"] is True

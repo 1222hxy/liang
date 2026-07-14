@@ -1,4 +1,5 @@
 import argparse
+import asyncio
 import json
 import os
 import sys
@@ -542,6 +543,27 @@ def cmd_strategies_validate(args: argparse.Namespace) -> None:
     })
 
 
+def cmd_risk_demo_soak(args: argparse.Namespace) -> None:
+    from .backtest.engine.runtime.live import run_demo_soak
+
+    summary = asyncio.run(run_demo_soak(
+        symbol=args.symbol,
+        interval=args.interval,
+        duration_seconds=args.duration_seconds,
+        poll_seconds=args.poll_seconds,
+        output_dir=args.output_dir,
+        checkpoint_every_cycles=args.checkpoint_every_cycles,
+        sync_timeout_seconds=args.sync_timeout_seconds,
+        resume_run_dir=args.resume_run,
+        enable_user_stream=args.user_stream,
+    ))
+    print_json(summary)
+    if not summary["passed"]:
+        raise ConfigError(
+            f"Demo soak did not pass; evidence: {summary['summary']}"
+        )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m liang",
@@ -588,6 +610,37 @@ def build_parser() -> argparse.ArgumentParser:
         help="Required confirmation phrase when LIANG_TRADING_MODE=live",
     )
     set_handler(place_order, cmd_place_order)
+
+    risk = subparsers.add_parser("risk", help="Run risk readiness workflows")
+    risk_subparsers = risk.add_subparsers(dest="risk_command", required=True)
+    demo_soak = risk_subparsers.add_parser(
+        "demo-soak",
+        help="Run read-only Demo account and order reconciliation",
+    )
+    demo_soak.add_argument("--symbol", default="BTCUSDT")
+    demo_soak.add_argument("--interval", default="1m")
+    demo_soak.add_argument("--duration-seconds", type=float, default=300.0)
+    demo_soak.add_argument("--poll-seconds", type=float, default=5.0)
+    demo_soak.add_argument("--sync-timeout-seconds", type=float, default=20.0)
+    demo_soak.add_argument(
+        "--checkpoint-every-cycles",
+        type=int,
+        default=12,
+    )
+    demo_soak.add_argument(
+        "--output-dir",
+        default="reports/risk/demo-soak",
+    )
+    demo_soak.add_argument(
+        "--resume-run",
+        help="Resume an existing soak run directory from checkpoint",
+    )
+    demo_soak.add_argument(
+        "--user-stream",
+        action="store_true",
+        help="Also require the read-only Demo private stream and REST gap barrier",
+    )
+    set_handler(demo_soak, cmd_risk_demo_soak)
 
     backtest = subparsers.add_parser("backtest", help="Run backtests and prepare market data")
     backtest_subparsers = backtest.add_subparsers(dest="backtest_command", required=True)

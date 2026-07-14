@@ -79,6 +79,12 @@ def test_fee_schedule_maker_taker():
     assert fees.taker_fee(100, 2) == 0.13999999999999999
 
 
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), -1.0, 1.0])
+def test_fee_schedule_rejects_invalid_rates(value):
+    with pytest.raises(ValueError):
+        FeeSchedule(maker=value)
+
+
 def test_convert_binance_jsonl_to_hft_npz():
     pytest.importorskip("hftbacktest")
     scratch = Path(".tmp") / "tests" / uuid.uuid4().hex

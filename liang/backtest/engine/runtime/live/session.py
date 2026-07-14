@@ -5,9 +5,10 @@ The live sibling of ``run_runtime_backtest``: same ``RuntimeContext`` + ``Orders
 state from ``FuturesExchangeAdapter`` each ``sync()`` (klines + mark + funding +
 account + positions + …) and hands the strategy the same ``ctx.*``.
 
-Precision (this increment): bar-close **pull** model (no WS tick stream), single
-symbol, MARKET/LIMIT, float money. Order submission is dry-run unless
-``allow_orders=True`` (demo only; mainnet gated at the adapter).
+Precision (this increment): bar-close pull remains the strategy clock; an optional
+private user stream accelerates order facts and gates risk across reconnect gaps.
+The session is single-symbol, MARKET/LIMIT, float money. Order submission is
+dry-run unless ``allow_orders=True`` (mainnet remains gated at the adapter).
 
 Migration-ready driver: ``run`` is cancellable/stepwise — it checks ``should_stop``
 each iteration and honors ``max_steps``, never a buried ``while True``. A future
@@ -21,7 +22,9 @@ import asyncio
 from collections.abc import Mapping
 from decimal import Decimal
 import json
+import os
 from pathlib import Path
+from threading import Lock
 import time
 from typing import Any, Callable
 
@@ -32,11 +35,22 @@ from ..checkpoint import json_clone
 from ..dispatcher import RuntimeEventDispatcher
 from ..risk_gate import RuntimeRiskLimits, positive_limit
 from .orders import LiveOrderGateway
+from .event_log import LiveEventLog, LiveEventLogError
 from .providers import (
     LiveAccountProvider,
     LiveDataProvider,
     LivePositionProvider,
     position_view_from_dict,
+)
+from .user_stream import (
+    LiveUserStreamStatus,
+    LiveUserStreamSupervisor,
+    USER_STREAM_STATE_CONNECTING,
+    USER_STREAM_STATE_HEALTHY,
+    USER_STREAM_STATE_RECONCILING,
+    USER_STREAM_STATE_STALE,
+    USER_STREAM_STATE_STOPPED,
+    disabled_user_stream_status,
 )
 
 
@@ -61,12 +75,40 @@ class LiveRuntimeSession:
                  unknown_order_kill_threshold: int = 1,
                  strategy_id: str = "runtime-strategy",
                  risk_mode: RiskMode = RiskMode.GUARDRAIL_ONLY,
-                 clip_policy: ClipPolicy = ClipPolicy.ALL_OR_NONE) -> None:
+                 clip_policy: ClipPolicy = ClipPolicy.ALL_OR_NONE,
+                 reconcile_venue: bool | None = None,
+                 event_log_path: str | Path | None = None,
+                 event_log_fsync: bool = True,
+                 enable_user_stream: bool | None = None,
+                 user_stream_reconnect_seconds: float = 5.0) -> None:
         self.symbol = str(symbol).upper()
         normalized_environment = str(environment).strip().lower()
         if normalized_environment not in {"demo", "live"}:
             raise ValueError("live runtime environment must be demo or live")
         self.environment = normalized_environment
+        self._reconcile_venue = (
+            bool(allow_orders)
+            if reconcile_venue is None
+            else bool(reconcile_venue)
+        )
+        if allow_orders and not self._reconcile_venue:
+            raise ValueError("order-enabled live sessions require venue reconciliation")
+        self._user_stream_enabled = (
+            self.environment == "live" and bool(allow_orders)
+            if enable_user_stream is None
+            else bool(enable_user_stream)
+        )
+        if self._user_stream_enabled and not self._reconcile_venue:
+            raise ValueError("user-stream sessions require venue reconciliation")
+        if self.environment == "live" and allow_orders and event_log_path is None:
+            raise ValueError("live order submission requires a durable event log path")
+        self._event_log = (
+            None
+            if event_log_path is None
+            else LiveEventLog(event_log_path, fsync=event_log_fsync)
+        )
+        self._session_start_lock = Lock()
+        self._session_started_logged = False
         self._interval = interval
         self._klines_limit = klines_limit
         self._drop_unclosed = drop_unclosed
@@ -86,23 +128,34 @@ class LiveRuntimeSession:
                 MarketType.USDM_FUTURES,
                 mode=self.environment,
             )
-        if allow_orders:
-            required = (
-                "place_order",
-                "cancel_order",
-                "cancel_all_orders",
+        if self._user_stream_enabled and not callable(
+            getattr(adapter, "open_user_stream", None)
+        ):
+            raise TypeError(
+                "user-stream live sessions require adapter method: open_user_stream"
+            )
+        if self._reconcile_venue:
+            required = [
                 "position_mode",
                 "open_orders",
                 "order_history",
                 "trades",
-            )
+            ]
+            if allow_orders:
+                required.extend((
+                    "instrument_trading_rules",
+                    "place_order",
+                    "cancel_order",
+                    "cancel_all_orders",
+                ))
             missing = [name for name in required if not callable(getattr(adapter, name, None))]
             if missing:
                 raise TypeError(
-                    "order-enabled live sessions require venue reconciliation methods: "
+                    "venue-reconciled live sessions require adapter methods: "
                     + ", ".join(missing)
                 )
         self._adapter = adapter
+        self._venue_trading_rules_loaded = False
 
         self._data = LiveDataProvider(self.symbol)
         self._account = LiveAccountProvider(fee_maker=fee_maker, fee_taker=fee_taker)
@@ -142,7 +195,19 @@ class LiveRuntimeSession:
             strategy_id=strategy_id,
             risk_mode=risk_mode,
             clip_policy=clip_policy,
+            audit_sink=self._append_event,
         )
+        self._user_stream = (
+            LiveUserStreamSupervisor(
+                self._adapter.open_user_stream,
+                on_event=self._on_user_stream_event,
+                on_state=self._on_user_stream_state,
+                reconnect_seconds=user_stream_reconnect_seconds,
+            )
+            if self._user_stream_enabled
+            else None
+        )
+        self._refresh_user_stream_block()
         self._orders_facade = OrdersFacade(self._gateway)
         self._ctx = RuntimeContext(
             data=self._data, account=self._account, positions=self._positions,
@@ -178,6 +243,24 @@ class LiveRuntimeSession:
         return not self._gateway.dry_run
 
     @property
+    def reconcile_venue(self) -> bool:
+        return self._reconcile_venue
+
+    @property
+    def event_log(self) -> LiveEventLog | None:
+        return self._event_log
+
+    @property
+    def user_stream_enabled(self) -> bool:
+        return self._user_stream_enabled
+
+    @property
+    def user_stream_status(self) -> dict[str, Any]:
+        if self._user_stream is None:
+            return disabled_user_stream_status()
+        return self._user_stream.status.to_dict()
+
+    @property
     def kill_switch_active(self) -> bool:
         return self._gateway.kill_switch_active
 
@@ -189,12 +272,19 @@ class LiveRuntimeSession:
             if not isinstance(value, Mapping):
                 raise ValueError("strategy runtime checkpoint hook must return an object")
             strategy_runtime = dict(value)
+        self._ensure_session_started()
         return json_clone({
             "version": 1,
             "engine": "liang-runtime-live",
             "symbol": self.symbol,
             "environment": self.environment,
             "allowOrders": self.allow_orders,
+            "reconcileVenue": self.reconcile_venue,
+            "userStreamEnabled": self.user_stream_enabled,
+            "userStream": self.user_stream_status,
+            "eventLog": (
+                None if self._event_log is None else self._event_log.watermark()
+            ),
             "lastBarTime": self._last_bar_time,
             "lastTimeRegression": (
                 None
@@ -220,6 +310,8 @@ class LiveRuntimeSession:
             state.get("symbol"),
             state.get("environment"),
             state.get("allowOrders"),
+            state.get("reconcileVenue", state.get("allowOrders")),
+            state.get("userStreamEnabled", False),
         )
         expected = (
             1,
@@ -227,10 +319,29 @@ class LiveRuntimeSession:
             self.symbol,
             self.environment,
             self.allow_orders,
+            self.reconcile_venue,
+            self.user_stream_enabled,
         )
         if identity != expected:
             raise ValueError("live runtime checkpoint identity differs from this session")
+        event_log_watermark = state.get("eventLog")
+        if event_log_watermark is not None:
+            if self._event_log is None:
+                raise LiveEventLogError(
+                    "checkpoint requires its durable live event log"
+                )
+            self._event_log.verify_watermark(event_log_watermark)
+        if self._user_stream is not None:
+            user_stream_state = state.get("userStream")
+            if not isinstance(user_stream_state, Mapping):
+                raise ValueError("live checkpoint is missing user-stream state")
+            if self._user_stream.running:
+                raise RuntimeError(
+                    "live user stream must be stopped before checkpoint restore"
+                )
+            self._user_stream.restore_state(user_stream_state)
         self._assert_strategy_allowed(strategy)
+        self._ensure_session_started()
         initialize = getattr(strategy, "initialize_context", None)
         if not callable(initialize):
             initialize = getattr(strategy, "initialize", None)
@@ -247,6 +358,7 @@ class LiveRuntimeSession:
                 raise ValueError("strategy runtime checkpoint cannot be restored")
             restore(dict(runtime_state))
         self._gateway.restore_state(state["gateway"])
+        self._refresh_user_stream_block()
         self.runtime_events.clear()
         self.runtime_events.extend(state.get("runtimeEvents") or [])
         self.safety_events.clear()
@@ -278,13 +390,28 @@ class LiveRuntimeSession:
             sort_keys=True,
             separators=(",", ":"),
         )
+        target.parent.mkdir(parents=True, exist_ok=True)
         temporary = target.with_name(f"{target.name}.tmp")
-        temporary.write_text(payload, encoding="utf-8")
+        with temporary.open("w", encoding="utf-8", newline="\n") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
         temporary.replace(target)
+        self._append_event(
+            "system.checkpoint_saved",
+            {
+                "checkpoint": target.name,
+                "eventLogWatermark": (
+                    None
+                    if self._event_log is None
+                    else self._event_log.watermark()
+                ),
+            },
+        )
         return target
 
     def load_checkpoint(self, path: str | Path, strategy: Any) -> None:
-        state = json.loads(Path(path).read_text(encoding="utf-8"))
+        state = _load_checkpoint_json(Path(path))
         if not isinstance(state, dict):
             raise ValueError("live runtime checkpoint root must be an object")
         self.restore_state(state, strategy)
@@ -292,6 +419,23 @@ class LiveRuntimeSession:
     # --- pull + drive --------------------------------------------------------
     async def sync(self) -> int | None:
         """Pull the latest venue state into the providers. Returns the current closed-bar time."""
+        self._ensure_session_started()
+        await self.start_user_stream()
+        if self.allow_orders and not self._venue_trading_rules_loaded:
+            rules = await self._adapter.instrument_trading_rules(symbol=self.symbol)
+            self._gateway.update_trading_rules(rules)
+            self._venue_trading_rules_loaded = True
+        user_stream_boundary = (
+            None
+            if self._user_stream is None
+            else self._user_stream.boundary()
+        )
+        task_labels = [
+            "market.klines",
+            "market.mark_price",
+            "account.snapshot",
+            "position.snapshot",
+        ]
         tasks = [
             self._adapter.klines(
                 symbol=self.symbol,
@@ -302,7 +446,13 @@ class LiveRuntimeSession:
             asyncio.to_thread(self._adapter.account),
             asyncio.to_thread(self._adapter.positions),
         ]
-        if self.allow_orders:
+        if self.reconcile_venue:
+            task_labels.extend([
+                "account.position_mode",
+                "order.open",
+                "order.history",
+                "trade.history",
+            ])
             tasks.extend([
                 asyncio.to_thread(self._adapter.position_mode),
                 asyncio.to_thread(self._adapter.open_orders),
@@ -317,14 +467,33 @@ class LiveRuntimeSession:
                     limit=100,
                 ),
             ])
-        snapshot = await asyncio.gather(*tasks)
+        snapshot = await asyncio.gather(*tasks, return_exceptions=True)
+        failed_components = [
+            {
+                "component": label,
+                "errorType": type(result).__name__,
+            }
+            for label, result in zip(task_labels, snapshot, strict=True)
+            if isinstance(result, BaseException)
+        ]
+        if failed_components:
+            self._append_event(
+                "venue.sync_failed",
+                {"failures": failed_components},
+            )
+            first_failure = next(
+                result
+                for result in snapshot
+                if isinstance(result, BaseException)
+            )
+            raise first_failure
         klines = list(snapshot[0])
         mark = dict(snapshot[1])
         account = dict(snapshot[2])
         positions = list(snapshot[3])
         venue_now_ms = _snapshot_time_ms(mark)
 
-        if self.allow_orders:
+        if self.reconcile_venue:
             position_mode = dict(snapshot[4])
             if position_mode.get("dualSidePosition") is not False:
                 raise RuntimeError(
@@ -352,19 +521,63 @@ class LiveRuntimeSession:
             else venue_now_ms // 1000
         )
         reconcile_result: dict[str, int] | None = None
-        if self.allow_orders:
+        if self.reconcile_venue:
             reconcile_result = self._gateway.reconcile(
                 open_orders=list(snapshot[5]),
                 order_history=list(snapshot[6]),
                 trades=list(snapshot[7]),
                 now=snapshot_now,
             )
+        account_view = self._account.snapshot()
+        position_views = self._positions.list()
         self._gateway.update_risk_snapshot(
-            self._account.snapshot(),
-            self._positions.list(),
+            account_view,
+            position_views,
             position_configs=[position_view_from_dict(item) for item in positions],
             observed_at=venue_now_ms,
         )
+        self._append_event(
+            "market.snapshot",
+            {
+                "symbol": self.symbol,
+                "barTime": (None if not klines else int(klines[-1].get("time") or 0)),
+                "markPrice": float(mark.get("markPrice") or 0.0),
+                "fundingRate": float(mark.get("lastFundingRate") or 0.0),
+            },
+            event_time_ns=venue_now_ms * 1_000_000,
+        )
+        self._append_event(
+            "account.snapshot",
+            _account_event_payload(account_view),
+            event_time_ns=venue_now_ms * 1_000_000,
+        )
+        self._append_event(
+            "position.snapshot",
+            {
+                "positions": [
+                    _position_event_payload(item) for item in position_views
+                ],
+            },
+            event_time_ns=venue_now_ms * 1_000_000,
+        )
+        if reconcile_result is not None:
+            self._append_event(
+                "venue.reconciled",
+                reconcile_result,
+                event_time_ns=venue_now_ms * 1_000_000,
+            )
+        if (
+            self._user_stream is not None
+            and user_stream_boundary is not None
+            and self._user_stream.mark_reconciled(user_stream_boundary)
+        ):
+            self._alert(
+                "INFO",
+                "LIVE_USER_STREAM_RECONCILED",
+                "User stream is healthy after a stable REST gap reconciliation.",
+                time_value=snapshot_now,
+                details=self.user_stream_status,
+            )
         if self._gateway.restart_reconcile_required:
             self._gateway.mark_restart_reconciled()
             self._alert(
@@ -414,6 +627,11 @@ class LiveRuntimeSession:
         )
         self._ctx.scheduler.advance(scheduler_previous, self._data.now, self._ctx)
         strategy.on_bar(self._ctx)
+        self._append_event(
+            "strategy.bar_dispatched",
+            {"symbol": self.symbol, "barTime": self._data.now},
+            event_time_ns=int(self._data.now) * 1_000_000_000,
+        )
 
     def _should_dispatch_bar(self, bar_time: int) -> bool:
         if self._last_bar_time is None:
@@ -424,13 +642,19 @@ class LiveRuntimeSession:
         if bar_time < self._last_bar_time:
             regression = (bar_time, self._last_bar_time)
             if regression != self._last_time_regression:
-                self.safety_events.append({
+                safety_event = {
                     "time": bar_time,
                     "event": "bar-time-regression-ignored",
                     "observedBarTime": bar_time,
                     "lastBarTime": self._last_bar_time,
                     "action": "ignored",
-                })
+                }
+                self.safety_events.append(safety_event)
+                self._append_event(
+                    "system.safety",
+                    safety_event,
+                    event_time_ns=bar_time * 1_000_000_000,
+                )
                 self._alert(
                     "WARNING",
                     "LIVE_BAR_TIME_REGRESSION",
@@ -449,14 +673,19 @@ class LiveRuntimeSession:
         try:
             bar_time = await self.sync()
         except BaseException as exc:
-            self._alert(
-                "CRITICAL",
-                "LIVE_SYNC_FAILURE",
-                "Live session synchronization failed.",
-                time_value=int(time.time()),
-                details={"error": f"{type(exc).__name__}: {exc}"},
-            )
-            await self._cleanup_orders("session-sync-failure-order-cleanup", exc)
+            try:
+                self._alert(
+                    "CRITICAL",
+                    "LIVE_SYNC_FAILURE",
+                    "Live session synchronization failed.",
+                    time_value=int(time.time()),
+                    details={"errorType": type(exc).__name__},
+                )
+            finally:
+                await self._cleanup_orders(
+                    "session-sync-failure-order-cleanup",
+                    exc,
+                )
             raise
         if bar_time is None:
             return None
@@ -465,17 +694,27 @@ class LiveRuntimeSession:
         try:
             await asyncio.to_thread(self._dispatch, strategy)
         except BaseException as exc:
-            self._alert(
-                "CRITICAL",
-                "LIVE_STRATEGY_FAILURE",
-                "Strategy dispatch failed and active orders require cleanup.",
-                time_value=self._data.now or int(time.time()),
-                details={"error": f"{type(exc).__name__}: {exc}"},
-            )
-            await self._cleanup_after_strategy_failure(exc)
+            try:
+                self._alert(
+                    "CRITICAL",
+                    "LIVE_STRATEGY_FAILURE",
+                    "Strategy dispatch failed and active orders require cleanup.",
+                    time_value=self._data.now or int(time.time()),
+                    details={"errorType": type(exc).__name__},
+                )
+            finally:
+                await self._cleanup_after_strategy_failure(exc)
             raise
         self._last_bar_time = bar_time
         return bar_time
+
+    async def start_user_stream(self) -> None:
+        if self._user_stream is not None:
+            await self._user_stream.start()
+
+    async def stop_user_stream(self) -> None:
+        if self._user_stream is not None:
+            await self._user_stream.stop()
 
     async def run(self, strategy: Any, *, poll_seconds: float = 5.0, max_steps: int | None = None,
                   should_stop: Callable[[], bool] | None = None) -> int:
@@ -506,18 +745,23 @@ class LiveRuntimeSession:
                 await asyncio.sleep(poll_seconds)
         except BaseException as exc:
             failed = True
-            self._alert(
-                "CRITICAL",
-                "LIVE_SESSION_FAILURE",
-                "Live session stopped after an exception.",
-                time_value=self._data.now or int(time.time()),
-                details={"error": f"{type(exc).__name__}: {exc}"},
-            )
-            await self._cleanup_orders("session-failure-order-cleanup", exc)
+            try:
+                self._alert(
+                    "CRITICAL",
+                    "LIVE_SESSION_FAILURE",
+                    "Live session stopped after an exception.",
+                    time_value=self._data.now or int(time.time()),
+                    details={"errorType": type(exc).__name__},
+                )
+            finally:
+                await self._cleanup_orders("session-failure-order-cleanup", exc)
             raise
         finally:
-            if not failed:
-                await self._cleanup_orders("session-stop-order-cleanup")
+            try:
+                if not failed:
+                    await self._cleanup_orders("session-stop-order-cleanup")
+            finally:
+                await self.stop_user_stream()
         return steps
 
     async def engage_kill_switch(
@@ -575,6 +819,178 @@ class LiveRuntimeSession:
             details={"symbols": missing},
         )
 
+    def _on_user_stream_event(
+        self,
+        payload: dict[str, Any],
+        cursor: int,
+        out_of_order: bool,
+    ) -> None:
+        _assert_user_stream_payload_is_safe(payload)
+        event_type = str(payload.get("eventType") or "").upper()
+        if not event_type:
+            raise ValueError("normalized user-stream event type is missing")
+        event_time_ms = payload.get("eventTimeMs")
+        if event_time_ms is not None and (
+            type(event_time_ms) is not int or event_time_ms < 0
+        ):
+            raise ValueError("normalized user-stream event time is invalid")
+        now = (
+            event_time_ms // 1000
+            if isinstance(event_time_ms, int) and event_time_ms > 0
+            else int(time.time())
+        )
+        self._append_event(
+            "venue.user_stream",
+            payload,
+            event_time_ns=(
+                None if event_time_ms is None else event_time_ms * 1_000_000
+            ),
+            source_sequence=cursor,
+        )
+
+        if out_of_order and self._user_stream is not None:
+            self._user_stream.require_reconcile("user-stream-time-regression")
+            self._alert(
+                "WARNING",
+                "LIVE_USER_STREAM_TIME_REGRESSION",
+                "Out-of-order user-stream event requires a REST gap reconciliation.",
+                time_value=now,
+                details={"cursor": cursor, "eventTimeMs": event_time_ms},
+            )
+
+        if event_type == "LISTENKEYEXPIRED":
+            raise RuntimeError("exchange user-stream listen key expired")
+
+        if event_type in {
+            "ACCOUNT_UPDATE",
+            "ACCOUNT_CONFIG_UPDATE",
+            "MARGIN_CALL",
+        } and self._user_stream is not None:
+            self._user_stream.require_reconcile(
+                f"user-stream-{event_type.lower()}"
+            )
+
+        if event_type == "MARGIN_CALL":
+            self._gateway.engage_kill_switch("venue-margin-call")
+            self._alert(
+                "CRITICAL",
+                "LIVE_USER_STREAM_MARGIN_CALL",
+                "Venue margin call engaged the persistent kill switch.",
+                time_value=now,
+                details={"cursor": cursor},
+            )
+
+        order_value = payload.get("order")
+        trade_value = payload.get("trade")
+        order = dict(order_value) if isinstance(order_value, Mapping) else None
+        trades = [dict(trade_value)] if isinstance(trade_value, Mapping) else []
+        if order is None and not trades:
+            return
+        result = self._gateway.reconcile_user_stream_event(
+            order=order,
+            trades=trades,
+            now=now,
+        )
+        self._append_event(
+            "venue.user_stream_reconciled",
+            result,
+            event_time_ns=(
+                None if event_time_ms is None else event_time_ms * 1_000_000
+            ),
+            source_sequence=cursor,
+        )
+        if result["unmatchedTrades"] > 0 and self._user_stream is not None:
+            self._user_stream.require_reconcile("user-stream-unmatched-trade")
+        if (
+            result["unresolvedOrders"] >= self._unknown_order_kill_threshold
+            and not self.kill_switch_active
+        ):
+            self._gateway.engage_kill_switch("unknown-order-threshold")
+            self._alert(
+                "CRITICAL",
+                "LIVE_UNKNOWN_ORDER_THRESHOLD",
+                "Unresolved user-stream orders locked new risk.",
+                time_value=now,
+                details=result,
+            )
+
+    def _on_user_stream_state(self, status: LiveUserStreamStatus) -> None:
+        self._refresh_user_stream_block(status)
+        self._append_event("venue.user_stream_state", status.to_dict())
+        if status.state == USER_STREAM_STATE_RECONCILING:
+            self._alert(
+                "WARNING",
+                "LIVE_USER_STREAM_RECONCILE_REQUIRED",
+                "User stream connected or changed; REST gap reconciliation is required.",
+                time_value=self._data.now or int(time.time()),
+                details=status.to_dict(),
+            )
+        elif status.state == USER_STREAM_STATE_STALE:
+            self._alert(
+                "CRITICAL",
+                "LIVE_USER_STREAM_STALE",
+                "User stream disconnected; new risk remains locked through reconnect.",
+                time_value=self._data.now or int(time.time()),
+                details=status.to_dict(),
+            )
+
+    def _refresh_user_stream_block(
+        self,
+        status: LiveUserStreamStatus | None = None,
+    ) -> None:
+        if self._user_stream is None:
+            self._gateway.set_external_blocking_reason("")
+            return
+        current = status or self._user_stream.status
+        reasons = {
+            USER_STREAM_STATE_STOPPED: "user-stream-stopped",
+            USER_STREAM_STATE_CONNECTING: "user-stream-connecting",
+            USER_STREAM_STATE_RECONCILING: "user-stream-reconcile-required",
+            USER_STREAM_STATE_STALE: "user-stream-stale",
+        }
+        self._gateway.set_external_blocking_reason(
+            "" if current.state == USER_STREAM_STATE_HEALTHY else reasons.get(
+                current.state,
+                "user-stream-unhealthy",
+            )
+        )
+
+    def _append_event(
+        self,
+        event_type: str,
+        payload: Mapping[str, Any],
+        *,
+        event_time_ns: int | None = None,
+        source_sequence: int | None = None,
+    ) -> None:
+        if self._event_log is None:
+            return
+        self._ensure_session_started()
+        self._event_log.append(
+            event_type,
+            payload,
+            event_time_ns=event_time_ns,
+            source_sequence=source_sequence,
+        )
+
+    def _ensure_session_started(self) -> None:
+        if self._event_log is None or self._session_started_logged:
+            return
+        with self._session_start_lock:
+            if self._session_started_logged:
+                return
+            self._event_log.append(
+                "system.session_started",
+                {
+                    "environment": self.environment,
+                    "symbol": self.symbol,
+                    "allowOrders": self.allow_orders,
+                    "reconcileVenue": self.reconcile_venue,
+                    "userStreamEnabled": self.user_stream_enabled,
+                },
+            )
+            self._session_started_logged = True
+
     def _alert(
         self,
         severity: str,
@@ -585,7 +1001,7 @@ class LiveRuntimeSession:
         details: Mapping[str, Any] | None = None,
     ) -> None:
         self._alert_sequence += 1
-        self.alerts.append({
+        alert = {
             "schemaVersion": 1,
             "alertId": f"live-alert-{self._alert_sequence:06d}",
             "time": int(time_value),
@@ -593,7 +1009,13 @@ class LiveRuntimeSession:
             "code": str(code),
             "message": str(message),
             "details": dict(details or {}),
-        })
+        }
+        self.alerts.append(alert)
+        self._append_event(
+            "system.alert",
+            alert,
+            event_time_ns=int(time_value) * 1_000_000_000,
+        )
 
     async def _cleanup_after_strategy_failure(self, exc: BaseException) -> None:
         await self._cleanup_orders("strategy-failure-order-cleanup", exc)
@@ -615,16 +1037,22 @@ class LiveRuntimeSession:
                 now=now,
             )
         except BaseException as cleanup_exc:  # noqa: BLE001 - preserve original strategy error
-            cleanup_error = str(cleanup_exc)
+            cleanup_error = type(cleanup_exc).__name__
         remaining = self._gateway.open_order_count(self.symbol)
-        self.safety_events.append({
+        safety_event = {
             "time": now,
             "event": event,
-            "error": "" if exc is None else f"{type(exc).__name__}: {exc}",
+            "error": "" if exc is None else type(exc).__name__,
             "canceled": canceled,
             "remainingActive": remaining,
             "cleanupError": cleanup_error,
-        })
+        }
+        self.safety_events.append(safety_event)
+        self._append_event(
+            "system.safety",
+            safety_event,
+            event_time_ns=now * 1_000_000_000,
+        )
 
     def _assert_strategy_allowed(self, strategy: Any) -> None:
         from ..facade.strategy import ScriptStrategy
@@ -647,6 +1075,82 @@ def _snapshot_time_ms(mark: dict[str, Any]) -> int:
     except (TypeError, ValueError):
         pass
     return int(time.time() * 1000)
+
+
+def _load_checkpoint_json(path: Path) -> Any:
+    try:
+        return json.loads(
+            path.read_text(encoding="utf-8"),
+            object_pairs_hook=_reject_duplicate_checkpoint_fields,
+            parse_constant=_reject_non_finite_checkpoint_value,
+        )
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"invalid live runtime checkpoint JSON: {exc}") from exc
+
+
+def _reject_duplicate_checkpoint_fields(
+    pairs: list[tuple[str, Any]],
+) -> dict[str, Any]:
+    value: dict[str, Any] = {}
+    for key, item in pairs:
+        if key in value:
+            raise ValueError(f"duplicate live runtime checkpoint field: {key}")
+        value[key] = item
+    return value
+
+
+def _reject_non_finite_checkpoint_value(value: str) -> None:
+    raise ValueError(f"non-finite live runtime checkpoint value: {value}")
+
+
+def _assert_user_stream_payload_is_safe(value: Any) -> None:
+    if isinstance(value, Mapping):
+        for key, item in value.items():
+            if str(key).lower() in {
+                "apikey",
+                "api_key",
+                "listenkey",
+                "listen_key",
+                "secret",
+                "signature",
+            }:
+                raise ValueError(
+                    "normalized user-stream payload contains credential material"
+                )
+            _assert_user_stream_payload_is_safe(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _assert_user_stream_payload_is_safe(item)
+
+
+def _account_event_payload(account: Any) -> dict[str, Any]:
+    return {
+        "accountType": str(account.account_type.value),
+        "equity": float(account.equity),
+        "walletBalance": float(account.wallet_balance),
+        "availableBalance": float(account.available_balance),
+        "initialMargin": float(account.initial_margin),
+        "maintenanceMargin": float(account.maint_margin),
+        "unrealizedPnl": float(account.unrealized_pnl),
+    }
+
+
+def _position_event_payload(position: Any) -> dict[str, Any]:
+    return {
+        "symbol": str(position.symbol),
+        "kind": str(position.kind),
+        "positionSide": str(position.position_side),
+        "quantity": float(position.qty),
+        "entryPrice": float(position.entry_price),
+        "markPrice": (
+            None if position.mark_price is None else float(position.mark_price)
+        ),
+        "notional": float(position.notional),
+        "unrealizedPnl": float(position.unrealized_pnl),
+        "leverage": float(position.leverage),
+        "marginMode": str(position.margin_mode),
+        "updatedAt": int(position.updated_at),
+    }
 
 
 def _bar_is_closed(

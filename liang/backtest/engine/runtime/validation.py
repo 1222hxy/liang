@@ -59,7 +59,6 @@ BAR_ORDER_CAPABILITIES = OrderValidationCapabilities(order_types=BAR_ORDER_TYPES
 L1_ORDER_CAPABILITIES = OrderValidationCapabilities()
 LIVE_ORDER_CAPABILITIES = OrderValidationCapabilities(
     order_types=frozenset({"MARKET", "LIMIT"}),
-    allow_close_position_without_quantity=True,
 )
 
 

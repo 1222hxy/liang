@@ -3846,7 +3846,7 @@ def hft_round_trips_from_fills(fills: list[dict[str, Any]]) -> list[dict[str, An
             "exitReason": "position-flattened",
             "entryReason": "reconstructed-from-hft",
             "barsHeld": 0,
-            "status": "WIN" if pnl >= 0 else "LOSS",
+            "status": "WIN" if pnl > 0 else ("LOSS" if pnl < 0 else "BREAKEVEN"),
             "maePct": 0.0,
             "mfePct": 0.0,
             "netCapitalAfterTrade": 0.0,
@@ -3882,7 +3882,7 @@ def summarize_report(
         pass
     gross_profit = sum(max(0.0, float(trade["pnl"])) for trade in trades)
     gross_loss = abs(sum(min(0.0, float(trade["pnl"])) for trade in trades))
-    win_count = sum(1 for trade in trades if float(trade["pnl"]) >= 0)
+    win_count = sum(1 for trade in trades if float(trade["pnl"]) > 0)
     net_profit = final_capital - initial_capital
     total_trading_cost = total_fees + total_slippage
     gross_return = 0.0 if initial_capital == 0 else (final_capital + total_trading_cost) / initial_capital - 1

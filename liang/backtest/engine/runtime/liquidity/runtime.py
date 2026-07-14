@@ -66,14 +66,20 @@ from .types import (
 )
 
 
-L1_BACKEND_CAPABILITIES = {"multi_symbol": False}
+L1_BACKEND_CAPABILITIES = {
+    "multi_symbol": False,
+    "spot": False,
+    "futures": True,
+}
 
 
 @dataclass(slots=True)
 class L1EngineConfig:
     initial_capital: float = 10_000.0
     rules: ExchangeRules = field(default_factory=ExchangeRules)
+    rules_by_symbol: dict[str, ExchangeRules] = field(default_factory=dict)
     cost: CostModel = field(default_factory=CostModel)
+    market_type: str = "futures"
     position_mode: str = "one_way"
     margin_mode: str = "isolated"
     submit_latency_ms: float = 0.0
@@ -140,8 +146,13 @@ class _EventExecutionBudget:
 
 
 class EventDataProvider(DataProvider):
-    def __init__(self, symbol: str, precision: InstrumentPrecision) -> None:
-        super().__init__([], symbol, "usdm_futures")
+    def __init__(
+        self,
+        symbol: str,
+        precision: InstrumentPrecision,
+        instrument_type: str = "usdm_futures",
+    ) -> None:
+        super().__init__([], symbol, instrument_type)
         self._precision = precision
         self._now_ns = 0
         self._current_event: MarketEvent | None = None
@@ -226,14 +237,14 @@ class EventAccountProvider(AccountRead):
     def __init__(self, account: ObservedFuturesAccount, cost: CostModel) -> None:
         self._account = account
         self._cost = cost
-        self._mark_price = 0.0
+        self._mark_price: float | dict[str, float] = 0.0
 
-    def advance(self, mark_price: float) -> None:
+    def advance(self, mark_price: float | dict[str, float]) -> None:
         self._mark_price = mark_price
 
     @property
     def account_type(self) -> AccountType:
-        return AccountType.USDM_FUTURES
+        return AccountType.SPOT if self._account.is_spot else AccountType.USDM_FUTURES
 
     @property
     def equity(self) -> float:
@@ -245,7 +256,7 @@ class EventAccountProvider(AccountRead):
 
     @property
     def available_balance(self) -> float:
-        return self.equity
+        return self.wallet_balance if self._account.is_spot else self.equity
 
     @property
     def initial_margin(self) -> float:
@@ -257,6 +268,13 @@ class EventAccountProvider(AccountRead):
 
     @property
     def unrealized_pnl(self) -> float:
+        if self._account.is_spot:
+            return sum(
+                position.unrealized_pnl(
+                    self._account._mark(self._mark_price, position.symbol)
+                )
+                for position in self._account.positions.values()
+            )
         return self.equity - self.wallet_balance
 
     @property
@@ -283,13 +301,19 @@ class EventAccountProvider(AccountRead):
 
 
 class EventPositionProvider(PositionRead):
-    def __init__(self, account: ObservedFuturesAccount, symbol: str) -> None:
+    def __init__(
+        self,
+        account: ObservedFuturesAccount,
+        symbol: str | Iterable[str],
+    ) -> None:
         self._account = account
-        self._symbol = str(symbol).upper()
-        self._mark_price = 0.0
+        configured = [symbol] if isinstance(symbol, str) else list(symbol)
+        self._symbols = tuple(dict.fromkeys(str(item).upper() for item in configured))
+        self._symbol = self._symbols[0]
+        self._mark_price: float | dict[str, float] = 0.0
         self._now = 0
 
-    def advance(self, mark_price: float, now: int) -> None:
+    def advance(self, mark_price: float | dict[str, float], now: int) -> None:
         self._mark_price = mark_price
         self._now = now
 
@@ -307,22 +331,31 @@ class EventPositionProvider(PositionRead):
 
     def net_exposure(self, quote_asset: str = "USDT") -> float:
         del quote_asset
-        return sum(position.quantity * self._mark_price for position in self._account.positions.values())
+        return sum(
+            position.quantity * self._mark_for(position.symbol)
+            for position in self._account.positions.values()
+        )
 
     def _view(self, position: Any) -> PositionView:
+        mark_price = self._mark_for(position.symbol)
         return PositionView(
-            symbol=self._symbol,
-            kind="futures",
+            symbol=position.symbol,
+            kind="synthetic_spot" if self._account.is_spot else "futures",
             qty=position.quantity,
             entry_price=position.entry_price,
-            mark_price=self._mark_price,
-            unrealized_pnl=position.unrealized_pnl(self._mark_price),
-            notional=abs(position.quantity) * self._mark_price,
+            mark_price=mark_price,
+            unrealized_pnl=position.unrealized_pnl(mark_price),
+            notional=abs(position.quantity) * mark_price,
             position_side=position.position_side if position.position_side != "BOTH" else position.side,
-            margin_mode="isolated",
+            margin_mode="cash" if self._account.is_spot else "isolated",
             leverage=1.0,
             updated_at=self._now,
         )
+
+    def _mark_for(self, symbol: str) -> float:
+        if isinstance(self._mark_price, dict):
+            return float(self._mark_price.get(str(symbol).upper(), 0.0))
+        return float(self._mark_price)
 
 
 class EventOrderGateway(OrderGatewayLike):
@@ -391,7 +424,7 @@ class EventOrderGateway(OrderGatewayLike):
         return PositionConfigView(
             symbol=target,
             leverage=1.0,
-            margin_mode="isolated",
+            margin_mode="cash" if self._account.is_spot else "isolated",
             updated_at=self._now_ns // 1_000_000_000,
         )
 
@@ -781,8 +814,9 @@ class EventOrderGateway(OrderGatewayLike):
         *,
         reference_price: float | None,
     ) -> str:
-        if intent.margin_mode and intent.margin_mode.lower() != "isolated":
-            return "l1-replay-requires-isolated-margin"
+        allowed_margin_mode = "cash" if self._account.is_spot else "isolated"
+        if intent.margin_mode and intent.margin_mode.lower() != allowed_margin_mode:
+            return f"l1-replay-requires-{allowed_margin_mode}-margin"
         quantity_lots = self._precision.quantity_to_lots(intent.quantity)
         if quantity_lots <= 0:
             return "quantity-below-lot-step"
@@ -801,7 +835,10 @@ class EventOrderGateway(OrderGatewayLike):
             or intent.reduce_only
             or intent.close_position
         ):
-            position = self._account.position(intent.position_side)
+            position = self._account.position(
+                intent.position_side,
+                symbol=self._symbol,
+            )
             if position is None:
                 return "no-position-to-close"
             available_lots = self._precision.quantity_to_lots(abs(position.quantity))
@@ -828,11 +865,11 @@ class EventOrderGateway(OrderGatewayLike):
     def _resolved_quantity(self, intent: OrderIntent) -> float:
         if not intent.close_position:
             return float(intent.quantity or 0.0)
-        position = self._account.position(intent.position_side)
+        position = self._account.position(intent.position_side, symbol=self._symbol)
         return abs(position.quantity) if position is not None else 0.0
 
     def _is_reducing(self, intent: OrderIntent) -> bool:
-        position = self._account.position(intent.position_side)
+        position = self._account.position(intent.position_side, symbol=self._symbol)
         if position is None:
             return False
         if self._account.position_mode == "hedge":
@@ -873,7 +910,7 @@ class EventOrderGateway(OrderGatewayLike):
                     for side in ("LONG", "SHORT")
                 },
             )
-        position = self._account.position("BOTH")
+        position = self._account.position("BOTH", symbol=self._symbol)
         signed_lots = 0
         if position is not None:
             magnitude = self._precision.quantity_to_lots(abs(position.quantity))
@@ -884,7 +921,7 @@ class EventOrderGateway(OrderGatewayLike):
         )
 
     def _position_lots(self, position_side: str) -> int:
-        position = self._account.position(position_side)
+        position = self._account.position(position_side, symbol=self._symbol)
         if position is None:
             return 0
         return self._precision.quantity_to_lots(abs(position.quantity))
@@ -906,7 +943,7 @@ class EventOrderGateway(OrderGatewayLike):
         else:
             if not (order.reduce_only or order.close_position):
                 return
-            position = self._account.position("BOTH")
+            position = self._account.position("BOTH", symbol=self._symbol)
             reducing = (
                 position is not None
                 and (

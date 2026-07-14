@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from collections.abc import Mapping
+import math
 from typing import Any
 
 from ..broker import Fill
@@ -97,6 +98,8 @@ class FuturesAccount:
     _legacy_symbol: str = field(default="", init=False, repr=False)
 
     def __post_init__(self) -> None:
+        if not math.isfinite(self.initial_capital) or self.initial_capital <= 0:
+            raise ValueError("initial_capital must be positive and finite")
         self.market_type = str(self.market_type).strip().lower()
         if self.market_type not in {"spot", "futures"}:
             raise ValueError("market_type must be spot or futures")
@@ -105,6 +108,14 @@ class FuturesAccount:
             self.margin_mode = "cash"
             self.max_total_exposure = min(float(self.max_total_exposure), 1.0)
         self.margin_mode = str(self.margin_mode).lower()
+        if not math.isfinite(self.leverage) or not 1.0 <= self.leverage <= 125.0:
+            raise ValueError("leverage must be finite and between 1 and 125")
+        for label, value in (
+            ("max_position_fraction", self.max_position_fraction),
+            ("max_total_exposure", self.max_total_exposure),
+        ):
+            if not math.isfinite(value) or value < 0:
+                raise ValueError(f"{label} must be non-negative and finite")
         if self.market_type == "futures" and self.margin_mode != "cross":
             raise ValueError(
                 "bar futures liquidation currently supports cross margin only"
@@ -664,7 +675,9 @@ class FuturesAccount:
             "barsHeld": index - pos.entry_index,
             "entryReason": pos.entry_reason,
             "exitReason": exit_reason,
-            "status": "WIN" if net_pnl >= 0 else "LOSS",
+            "status": (
+                "WIN" if net_pnl > 0 else ("LOSS" if net_pnl < 0 else "BREAKEVEN")
+            ),
             "maePct": round(mae_pct, 8),
             "mfePct": round(mfe_pct, 8),
             "rMultiple": round(r_multiple, 4),
@@ -812,7 +825,9 @@ class FuturesAccount:
             "barsHeld": index - pos.entry_index,
             "entryReason": pos.entry_reason,
             "exitReason": exit_reason,
-            "status": "WIN" if net_pnl >= 0 else "LOSS",
+            "status": (
+                "WIN" if net_pnl > 0 else ("LOSS" if net_pnl < 0 else "BREAKEVEN")
+            ),
             "maePct": round(mae_pct, 8),
             "mfePct": round(mfe_pct, 8),
             "rMultiple": round(r_multiple, 4),

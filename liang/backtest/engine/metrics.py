@@ -120,7 +120,7 @@ def trade_stats(trades: list[dict[str, Any]]) -> dict[str, Any]:
             "maxConsecutiveWins": 0, "maxConsecutiveLosses": 0,
             "avgRMultiple": 0.0,
         }
-    wins = [t for t in trades if t["pnl"] >= 0]
+    wins = [t for t in trades if t["pnl"] > 0]
     losses = [t for t in trades if t["pnl"] < 0]
     gross_profit = sum(t["pnl"] for t in wins)
     gross_loss = abs(sum(t["pnl"] for t in losses))
@@ -149,12 +149,15 @@ def trade_stats(trades: list[dict[str, Any]]) -> dict[str, Any]:
 def _streaks(trades: list[dict[str, Any]]) -> tuple[int, int]:
     max_win = max_loss = cur_win = cur_loss = 0
     for trade in trades:
-        if trade["pnl"] >= 0:
+        if trade["pnl"] > 0:
             cur_win += 1
             cur_loss = 0
-        else:
+        elif trade["pnl"] < 0:
             cur_loss += 1
             cur_win = 0
+        else:
+            cur_win = 0
+            cur_loss = 0
         max_win = max(max_win, cur_win)
         max_loss = max(max_loss, cur_loss)
     return max_win, max_loss

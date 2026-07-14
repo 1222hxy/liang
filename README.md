@@ -177,8 +177,11 @@ other manual trading controls.
 
 Backend data and execution boundaries are:
 
-- **Public market data** (`/api/futures/*` klines, depth, ticker24, mark-price,
-  symbols, symbol-info) reads from production `https://fapi.binance.com`.
+- **Research public market data** (`/api/futures/*` klines, depth, ticker24,
+  mark-price, symbols, symbol-info) reads from production
+  `https://fapi.binance.com`. A `LiveRuntimeSession` instead routes both public
+  and signed requests through its selected adapter mode; Demo stays on
+  `https://demo-fapi.binance.com`.
 - **Signed account/order calls** (account, positions, orders, leverage,
   margin-type, position-mode) use the configured futures adapter. Demo mode uses
   `https://demo-fapi.binance.com`; live mode uses the separately gated live
@@ -193,6 +196,18 @@ order-enabled runtime supports one-way mode only and fails closed when the venue
 reports hedge mode or an unknown mode. Orders require `confirm=true`; live writes additionally
 require the live confirmation phrase and configured safety limits. Live mode is
 off by default.
+
+Run a read-only Demo reconciliation soak without exposing order write methods:
+
+```powershell
+.\.venv\Scripts\python.exe -m liang risk demo-soak --duration-seconds 300
+```
+
+The command writes a hash-chained EventLog, checkpoint, and summary below
+`reports/risk/demo-soak/`. Use `--resume-run <run-directory>` to verify a
+checkpoint in a new process before the first venue reconcile unlocks runtime
+progress. Add `--user-stream` to require the mode-bound Demo private stream and
+its stable REST gap barrier. This workflow never submits or cancels orders.
 
 ## Archived HftBacktest Backend
 

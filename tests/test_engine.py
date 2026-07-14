@@ -10,10 +10,13 @@ from __future__ import annotations
 
 import math
 
+import pytest
+
 from liang.backtest.engine import EngineConfig, run_backtest
+from liang.backtest.analysis import summarize_report
 from liang.backtest.engine.broker import Broker, CostModel, ExchangeRules
 from liang.backtest.engine import indicators
-from liang.backtest.engine.metrics import calmar_ratio
+from liang.backtest.engine.metrics import calmar_ratio, trade_stats
 from liang.backtest.engine.strategy import Decision, Strategy
 
 
@@ -24,6 +27,47 @@ def test_calmar_ratio_stays_finite_for_extreme_short_period_returns():
     assert math.isfinite(positive)
     assert positive > 0
     assert wiped_out == -2.0
+
+
+def test_break_even_trades_do_not_count_as_wins_or_extend_win_streak():
+    trades = [
+        {"pnl": 0.0, "holdingMinutes": 1.0, "rMultiple": 0.0}
+        for _ in range(3)
+    ]
+
+    stats = trade_stats(trades)
+
+    assert stats["winRate"] == 0.0
+    assert stats["maxConsecutiveWins"] == 0
+    summary = summarize_report(
+        initial_capital=1000.0,
+        final_capital=1000.0,
+        equity_series=[
+            {"time": 0, "value": 1000.0},
+            {"time": 3600, "value": 1000.0},
+        ],
+        trades=trades,
+        total_fees=0.0,
+        total_slippage=0.0,
+    )
+    assert summary["winRate"] == 0.0
+
+
+@pytest.mark.parametrize(
+    "factory",
+    [
+        lambda: ExchangeRules(tick_size=0.0),
+        lambda: ExchangeRules(step_size=float("nan")),
+        lambda: ExchangeRules(min_notional=-1.0),
+        lambda: CostModel(taker_fee=float("nan")),
+        lambda: CostModel(taker_fee=-1.0),
+        lambda: CostModel(slippage_rate=-0.1),
+        lambda: CostModel(slippage_model="unknown"),
+    ],
+)
+def test_execution_financial_configuration_rejects_invalid_values(factory):
+    with pytest.raises(ValueError):
+        factory()
 
 
 def _bars(closes, *, start=1_700_000_000, step=3600, spread=0.5, volume=1000.0):

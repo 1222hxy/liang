@@ -19,10 +19,22 @@ in a later pass; the normalized dicts returned here are their single source.
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Mapping
+from contextlib import suppress
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from decimal import Decimal
+import json
+import math
+import re
 from threading import Lock
-from typing import Any
+import time
+from typing import Any, Callable
+from urllib.parse import quote
+
+import binance_common.utils as _binance_utils
+import websockets
 
 from .cli import to_jsonable
 from .exchange.modes import MarketType, TradingMode
@@ -35,12 +47,48 @@ from .futures_gateway import (
     FUTURES_DEMO_REST_BASE_URL,
     FUTURES_CREDENTIAL_ENVS,
     FUTURES_REST_BASE_URLS,
+    FUTURES_USER_STREAM_BASE_URLS,
+    FUTURES_USER_STREAM_URL_TEMPLATES,
     build_futures_client,
     futures_response_payload,
     futures_public_rest_gateway,
     place_futures_order,
 )
-from .risk import ExecutionBackend, GateDecision, RiskDecision, RiskOrderIntent
+from .network import ensure_binance_no_proxy
+from .risk import (
+    ExecutionBackend,
+    GateDecision,
+    InstrumentTradingRules,
+    RiskDecision,
+    RiskOrderIntent,
+)
+
+
+_SDK_TIMESTAMP_OFFSET_MS: ContextVar[int] = ContextVar(
+    "liang_futures_sdk_timestamp_offset_ms",
+    default=0,
+)
+_ORIGINAL_SDK_GET_TIMESTAMP = getattr(
+    _binance_utils,
+    "_liang_original_get_timestamp",
+    _binance_utils.get_timestamp,
+)
+setattr(
+    _binance_utils,
+    "_liang_original_get_timestamp",
+    _ORIGINAL_SDK_GET_TIMESTAMP,
+)
+
+
+def _local_timestamp_ms() -> int:
+    return int(_ORIGINAL_SDK_GET_TIMESTAMP())
+
+
+def _offset_aware_sdk_timestamp() -> int:
+    return _local_timestamp_ms() + _SDK_TIMESTAMP_OFFSET_MS.get()
+
+
+_binance_utils.get_timestamp = _offset_aware_sdk_timestamp
 
 
 def _optional_float(value: Any) -> float | None:
@@ -90,6 +138,44 @@ def normalize_futures_income(data: dict[str, Any]) -> dict[str, Any]:
         "tranId": data.get("tranId"),
         "raw": data,
     }
+
+
+def instrument_trading_rules_from_exchange_info(
+    payload: Mapping[str, Any],
+    *,
+    symbol: str,
+) -> InstrumentTradingRules:
+    normalized_symbol = str(symbol).strip().upper()
+    symbols = payload.get("symbols")
+    rows = symbols if isinstance(symbols, list) else []
+    instrument = next(
+        (
+            item
+            for item in rows
+            if isinstance(item, Mapping)
+            and str(item.get("symbol") or "").upper() == normalized_symbol
+        ),
+        None,
+    )
+    if instrument is None:
+        raise ValueError(f"exchange info has no rules for {normalized_symbol}")
+    raw_filters = instrument.get("filters")
+    filters = {
+        str(item.get("filterType")): item
+        for item in (raw_filters if isinstance(raw_filters, list) else [])
+        if isinstance(item, Mapping)
+    }
+    lot_size = filters.get("LOT_SIZE")
+    notional = filters.get("MIN_NOTIONAL") or filters.get("NOTIONAL")
+    if lot_size is None or notional is None:
+        raise ValueError("exchange info is missing LOT_SIZE or notional filter")
+    minimum_notional = notional.get("notional") or notional.get("minNotional")
+    return InstrumentTradingRules(
+        contract_multiplier=Decimal(1),
+        quantity_step=Decimal(str(lot_size["stepSize"])),
+        minimum_quantity=Decimal(str(lot_size["minQty"])),
+        minimum_notional_amount=Decimal(str(minimum_notional)),
+    )
 
 
 def normalize_futures_leverage_bracket(data: dict[str, Any]) -> dict[str, Any]:
@@ -258,6 +344,338 @@ def normalize_futures_kline_bar(item: list[Any]) -> dict[str, Any]:
     }
 
 
+def normalize_futures_user_stream_event(
+    data: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Normalize one Binance futures private-stream event without credentials."""
+    source = dict(data)
+    if isinstance(source.get("data"), Mapping):
+        source = dict(source["data"])
+    event_type = str(source.get("e") or source.get("eventType") or "").upper()
+    if not event_type:
+        raise ValueError("futures user-stream event type is missing")
+    event_time_ms = _optional_non_negative_int(
+        source.get("E", source.get("eventTimeMs")),
+        label="event time",
+    )
+    transaction_time_ms = _optional_non_negative_int(
+        source.get("T", source.get("transactionTimeMs")),
+        label="transaction time",
+    )
+    normalized: dict[str, Any] = {
+        "schemaVersion": 1,
+        "eventType": event_type,
+        "eventTimeMs": event_time_ms,
+        "transactionTimeMs": transaction_time_ms,
+    }
+    if event_type == "ORDER_TRADE_UPDATE":
+        order_payload = source.get("o")
+        if not isinstance(order_payload, Mapping):
+            raise ValueError("ORDER_TRADE_UPDATE is missing its order payload")
+        order_source = dict(order_payload)
+        normalized["order"] = _normalize_user_stream_order(
+            order_source,
+            transaction_time_ms=transaction_time_ms or event_time_ms,
+        )
+        trade = _normalize_user_stream_trade(order_source)
+        if trade is not None:
+            normalized["trade"] = trade
+    elif event_type == "TRADE_LITE":
+        trade = _normalize_trade_lite(source)
+        if trade is not None:
+            normalized["trade"] = trade
+    elif event_type == "ACCOUNT_UPDATE":
+        account = source.get("a")
+        if not isinstance(account, Mapping):
+            raise ValueError("ACCOUNT_UPDATE is missing its account payload")
+        normalized["account"] = {
+            "reason": account.get("m"),
+            "balances": [
+                {
+                    "asset": row.get("a"),
+                    "walletBalance": row.get("wb"),
+                    "crossWalletBalance": row.get("cw"),
+                    "balanceChange": row.get("bc"),
+                }
+                for row in account.get("B") or []
+                if isinstance(row, Mapping)
+            ],
+            "positions": [
+                {
+                    "symbol": row.get("s"),
+                    "quantity": row.get("pa"),
+                    "entryPrice": row.get("ep"),
+                    "breakEvenPrice": row.get("bep"),
+                    "accumulatedRealized": row.get("cr"),
+                    "unrealizedPnl": row.get("up"),
+                    "marginType": row.get("mt"),
+                    "isolatedWallet": row.get("iw"),
+                    "positionSide": row.get("ps"),
+                }
+                for row in account.get("P") or []
+                if isinstance(row, Mapping)
+            ],
+        }
+    elif event_type == "MARGIN_CALL":
+        normalized["marginCall"] = {
+            "crossWalletBalance": source.get("cw"),
+            "positions": _sanitize_user_stream_value(source.get("p") or []),
+        }
+    elif event_type == "LISTENKEYEXPIRED":
+        normalized["expired"] = True
+    else:
+        normalized["payload"] = _sanitize_user_stream_value(source)
+    return normalized
+
+
+class BinanceFuturesUserStreamConnection:
+    """One authenticated futures stream plus its listen-key keepalive."""
+
+    def __init__(
+        self,
+        adapter: "FuturesExchangeAdapter",
+        websocket: Any,
+        *,
+        keepalive_seconds: float,
+    ) -> None:
+        if not math.isfinite(keepalive_seconds) or keepalive_seconds <= 0:
+            raise ValueError("user-stream keepalive_seconds must be positive")
+        self._adapter = adapter
+        self._websocket = websocket
+        self._keepalive_seconds = float(keepalive_seconds)
+        self._closed = False
+        self._keepalive_task = asyncio.create_task(
+            self._keepalive_loop(),
+            name="liang-binance-user-stream-keepalive",
+        )
+
+    async def receive(self) -> dict[str, Any]:
+        if self._closed:
+            raise RuntimeError("futures user stream is closed")
+        receive_task = asyncio.create_task(self._websocket.recv())
+        try:
+            done, _ = await asyncio.wait(
+                {receive_task, self._keepalive_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+        except asyncio.CancelledError:
+            receive_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await receive_task
+            raise
+        if self._keepalive_task in done:
+            receive_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await receive_task
+            await self._keepalive_task
+            raise RuntimeError("futures user-stream keepalive stopped unexpectedly")
+        raw = await receive_task
+        return normalize_futures_user_stream_event(
+            _loads_user_stream_message(raw)
+        )
+
+    async def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._keepalive_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await self._keepalive_task
+        websocket_error: Exception | None = None
+        try:
+            await self._websocket.close()
+        except Exception as exc:  # noqa: BLE001 - preserve cleanup attempt
+            websocket_error = exc
+        try:
+            await asyncio.to_thread(self._adapter.close_user_data_stream)
+        except Exception:
+            if websocket_error is None:
+                raise
+        if websocket_error is not None:
+            raise websocket_error
+
+    async def _keepalive_loop(self) -> None:
+        while True:
+            await asyncio.sleep(self._keepalive_seconds)
+            await asyncio.to_thread(self._adapter.keepalive_user_data_stream)
+
+
+def _normalize_user_stream_order(
+    source: Mapping[str, Any],
+    *,
+    transaction_time_ms: int | None,
+) -> dict[str, Any]:
+    normalized = normalize_futures_order({
+        "orderId": source.get("i"),
+        "clientOrderId": source.get("c"),
+        "time": source.get("T") or transaction_time_ms,
+        "updateTime": source.get("T") or transaction_time_ms,
+        "symbol": source.get("s"),
+        "type": source.get("o") or source.get("ot"),
+        "side": source.get("S"),
+        "positionSide": source.get("ps") or "BOTH",
+        "status": source.get("X"),
+        "price": source.get("p"),
+        "avgPrice": source.get("ap"),
+        "origQty": source.get("q"),
+        "executedQty": source.get("z"),
+        "reduceOnly": source.get("R"),
+        "closePosition": source.get("cp"),
+        "timeInForce": source.get("f"),
+        "stopPrice": source.get("sp"),
+        "workingType": source.get("wt"),
+    })
+    normalized.pop("raw", None)
+    return normalized
+
+
+def _normalize_user_stream_trade(
+    source: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    if str(source.get("x") or "").upper() != "TRADE":
+        return None
+    return _normalized_stream_trade(
+        trade_id=source.get("t"),
+        order_id=source.get("i"),
+        symbol=source.get("s"),
+        side=source.get("S"),
+        position_side=source.get("ps"),
+        price=source.get("L") or source.get("ap"),
+        quantity=source.get("l"),
+        realized_pnl=source.get("rp"),
+        commission=source.get("n"),
+        commission_asset=source.get("N"),
+        maker=source.get("m"),
+        trade_time=source.get("T"),
+    )
+
+
+def _normalize_trade_lite(source: Mapping[str, Any]) -> dict[str, Any] | None:
+    return _normalized_stream_trade(
+        trade_id=source.get("t"),
+        order_id=source.get("i"),
+        symbol=source.get("s"),
+        side=source.get("S"),
+        position_side="BOTH",
+        price=source.get("L") or source.get("p"),
+        quantity=source.get("l") or source.get("q"),
+        realized_pnl=None,
+        commission=None,
+        commission_asset=None,
+        maker=source.get("m"),
+        trade_time=source.get("T"),
+    )
+
+
+def _normalized_stream_trade(
+    *,
+    trade_id: Any,
+    order_id: Any,
+    symbol: Any,
+    side: Any,
+    position_side: Any,
+    price: Any,
+    quantity: Any,
+    realized_pnl: Any,
+    commission: Any,
+    commission_asset: Any,
+    maker: Any,
+    trade_time: Any,
+) -> dict[str, Any] | None:
+    parsed_price = _optional_float(price)
+    parsed_quantity = _optional_float(quantity)
+    if (
+        parsed_price is None
+        or parsed_price <= 0
+        or parsed_quantity is None
+        or parsed_quantity <= 0
+    ):
+        return None
+    normalized = normalize_futures_trade({
+        "id": trade_id,
+        "orderId": order_id,
+        "symbol": symbol,
+        "side": side,
+        "positionSide": position_side or "BOTH",
+        "price": parsed_price,
+        "qty": parsed_quantity,
+        "quoteQty": parsed_price * parsed_quantity,
+        "realizedPnl": realized_pnl,
+        "commission": commission,
+        "commissionAsset": commission_asset,
+        "maker": maker,
+        "time": trade_time,
+    })
+    normalized.pop("raw", None)
+    return normalized
+
+
+def _loads_user_stream_message(value: Any) -> dict[str, Any]:
+    if isinstance(value, bytes):
+        value = value.decode("utf-8")
+    if not isinstance(value, str):
+        raise ValueError("futures user-stream message must be text or UTF-8 bytes")
+    try:
+        payload = json.loads(
+            value,
+            object_pairs_hook=_reject_duplicate_user_stream_fields,
+            parse_constant=_reject_non_finite_user_stream_value,
+        )
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"invalid futures user-stream JSON: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise ValueError("futures user-stream JSON root must be an object")
+    return payload
+
+
+def _reject_duplicate_user_stream_fields(
+    pairs: list[tuple[str, Any]],
+) -> dict[str, Any]:
+    value: dict[str, Any] = {}
+    for key, item in pairs:
+        if key in value:
+            raise ValueError(f"duplicate futures user-stream field: {key}")
+        value[key] = item
+    return value
+
+
+def _reject_non_finite_user_stream_value(value: str) -> None:
+    raise ValueError(f"non-finite futures user-stream value: {value}")
+
+
+def _optional_non_negative_int(value: Any, *, label: str) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError(f"futures user-stream {label} is invalid")
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"futures user-stream {label} is invalid") from exc
+    if parsed < 0:
+        raise ValueError(f"futures user-stream {label} is invalid")
+    return parsed
+
+
+def _sanitize_user_stream_value(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {
+            str(key): _sanitize_user_stream_value(item)
+            for key, item in value.items()
+            if str(key).lower() not in {
+                "apikey",
+                "api_key",
+                "listenkey",
+                "listen_key",
+                "secret",
+                "signature",
+            }
+        }
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_user_stream_value(item) for item in value]
+    return value
+
+
 
 # ─── Adapter ────────────────────────────────────────────────────────────────
 
@@ -277,6 +695,9 @@ class FuturesExchangeAdapter:
     market: MarketType = field(default=MarketType.USDM_FUTURES, init=False)
     _consumed_risk_decisions: set[str] = field(default_factory=set, init=False, repr=False)
     _approval_lock: Lock = field(default_factory=Lock, init=False, repr=False)
+    _clock_sync_lock: Lock = field(default_factory=Lock, init=False, repr=False)
+    _clock_offset_ms: int = field(default=0, init=False, repr=False)
+    _clock_synced_at: float = field(default=0.0, init=False, repr=False)
 
     def __post_init__(self) -> None:
         self.environment = TradingMode.parse(self.environment)
@@ -306,7 +727,127 @@ class FuturesExchangeAdapter:
         return self.client(require_credentials=True)
 
     def public(self):
-        return futures_public_rest_gateway()
+        return futures_public_rest_gateway(self.mode)
+
+    async def instrument_trading_rules(
+        self,
+        *,
+        symbol: str,
+    ) -> InstrumentTradingRules:
+        payload = await self.public().exchange_info(symbol=str(symbol).upper())
+        return instrument_trading_rules_from_exchange_info(
+            payload,
+            symbol=symbol,
+        )
+
+    @property
+    def user_stream_base_url(self) -> str:
+        return FUTURES_USER_STREAM_BASE_URLS[self.mode.value]
+
+    def start_user_data_stream(self) -> str:
+        payload = to_jsonable(
+            self._client().rest_api.start_user_data_stream().data()
+        )
+        listen_key = (
+            payload.get("listenKey") if isinstance(payload, dict) else None
+        )
+        if not isinstance(listen_key, str) or not listen_key.strip():
+            raise RuntimeError("exchange user-stream listen key is unavailable")
+        return listen_key.strip()
+
+    def keepalive_user_data_stream(self) -> None:
+        self._client().rest_api.keepalive_user_data_stream().data()
+
+    def close_user_data_stream(self) -> None:
+        self._client().rest_api.close_user_data_stream().data()
+
+    async def open_user_stream(
+        self,
+        *,
+        keepalive_seconds: float = 30 * 60,
+        open_timeout_seconds: float = 5.0,
+    ) -> BinanceFuturesUserStreamConnection:
+        """Open one mode-bound private stream without exposing its listen key."""
+        if (
+            isinstance(open_timeout_seconds, bool)
+            or not math.isfinite(open_timeout_seconds)
+            or open_timeout_seconds <= 0
+        ):
+            raise ValueError("user-stream open_timeout_seconds must be positive")
+        ensure_binance_no_proxy()
+        listen_key = await asyncio.to_thread(self.start_user_data_stream)
+        encoded_key = quote(listen_key, safe="")
+        websocket = None
+        for template in FUTURES_USER_STREAM_URL_TEMPLATES[self.mode.value]:
+            try:
+                websocket = await websockets.connect(
+                    template.format(listen_key=encoded_key),
+                    ping_interval=20,
+                    ping_timeout=20,
+                    open_timeout=float(open_timeout_seconds),
+                    close_timeout=10,
+                    max_size=1_048_576,
+                    proxy=None,
+                )
+                break
+            except Exception:  # noqa: BLE001 - endpoint fallback
+                pass
+        if websocket is None:
+            with suppress(Exception):
+                await asyncio.to_thread(self.close_user_data_stream)
+            raise RuntimeError(
+                "exchange user-stream endpoints are unavailable"
+            ) from None
+        return BinanceFuturesUserStreamConnection(
+            self,
+            websocket,
+            keepalive_seconds=keepalive_seconds,
+        )
+
+    @property
+    def clock_offset_ms(self) -> int:
+        return self._clock_offset_ms
+
+    def _signed_call(self, call: Callable[[Any], Any]) -> Any:
+        self._ensure_clock_sync()
+
+        def invoke() -> Any:
+            token = _SDK_TIMESTAMP_OFFSET_MS.set(self._clock_offset_ms)
+            try:
+                return call(self._client())
+            finally:
+                _SDK_TIMESTAMP_OFFSET_MS.reset(token)
+
+        try:
+            return invoke()
+        except Exception as exc:
+            if not _is_timestamp_error(exc):
+                raise
+            self._ensure_clock_sync(force=True)
+            return invoke()
+
+    def _ensure_clock_sync(self, *, force: bool = False) -> None:
+        now = time.monotonic()
+        if not force and self._clock_synced_at and now - self._clock_synced_at < 300:
+            return
+        with self._clock_sync_lock:
+            now = time.monotonic()
+            if not force and self._clock_synced_at and now - self._clock_synced_at < 300:
+                return
+            client = self._client()
+            server_time = getattr(client.rest_api, "check_server_time", None)
+            if not callable(server_time):
+                self._clock_offset_ms = 0
+                self._clock_synced_at = now
+                return
+            before = _local_timestamp_ms()
+            payload = to_jsonable(server_time().data())
+            after = _local_timestamp_ms()
+            if not isinstance(payload, dict) or "serverTime" not in payload:
+                raise RuntimeError("exchange server time response is invalid")
+            midpoint = before + (after - before) // 2
+            self._clock_offset_ms = int(payload["serverTime"]) - midpoint - 250
+            self._clock_synced_at = time.monotonic()
 
     def response_payload(self, response: Any) -> dict[str, Any]:
         return futures_response_payload(response, environment=self.mode)
@@ -331,7 +872,9 @@ class FuturesExchangeAdapter:
 
     # --- signed account/position/order reads ---------------------------------
     def account(self) -> dict[str, Any]:
-        data = to_jsonable(self._client().rest_api.account_information_v3().data())
+        data = to_jsonable(self._signed_call(
+            lambda client: client.rest_api.account_information_v3()
+        ).data())
         return normalize_futures_account(
             data if isinstance(data, dict) else {},
             base_url=self.base_url,
@@ -340,23 +883,31 @@ class FuturesExchangeAdapter:
 
     def positions(self, *, symbol: str | None = None) -> list[dict[str, Any]]:
         kwargs = {"symbol": symbol} if symbol else {}
-        rows = to_jsonable(self._client().rest_api.position_information_v3(**kwargs).data())
+        rows = to_jsonable(self._signed_call(
+            lambda client: client.rest_api.position_information_v3(**kwargs)
+        ).data())
         rows = rows if isinstance(rows, list) else []
         return [normalize_futures_position(item) for item in rows]
 
     def open_orders(self, *, symbol: str | None = None) -> list[dict[str, Any]]:
         kwargs = {"symbol": symbol} if symbol else {}
-        rows = to_jsonable(self._client().rest_api.current_all_open_orders(**kwargs).data())
+        rows = to_jsonable(self._signed_call(
+            lambda client: client.rest_api.current_all_open_orders(**kwargs)
+        ).data())
         rows = rows if isinstance(rows, list) else []
         return [normalize_futures_order(item) for item in rows]
 
     def position_mode(self) -> dict[str, Any]:
-        data = to_jsonable(self._client().rest_api.get_current_position_mode().data())
+        data = to_jsonable(self._signed_call(
+            lambda client: client.rest_api.get_current_position_mode()
+        ).data())
         data = data if isinstance(data, dict) else {}
         return {"dualSidePosition": bool(data.get("dualSidePosition"))}
 
     def order_history(self, *, symbol: str, limit: int = 100) -> list[dict[str, Any]]:
-        rows = to_jsonable(self._client().rest_api.all_orders(symbol=symbol, limit=limit).data())
+        rows = to_jsonable(self._signed_call(
+            lambda client: client.rest_api.all_orders(symbol=symbol, limit=limit)
+        ).data())
         rows = rows if isinstance(rows, list) else []
         return [normalize_futures_order(item) for item in rows]
 
@@ -371,7 +922,12 @@ class FuturesExchangeAdapter:
 
     # --- signed reads ---------------------------------------------------------
     def trades(self, *, symbol: str, limit: int = 100) -> list[dict[str, Any]]:
-        rows = to_jsonable(self._client().rest_api.account_trade_list(symbol=symbol, limit=limit).data())
+        rows = to_jsonable(self._signed_call(
+            lambda client: client.rest_api.account_trade_list(
+                symbol=symbol,
+                limit=limit,
+            )
+        ).data())
         rows = rows if isinstance(rows, list) else []
         return [normalize_futures_trade(item) for item in rows]
 
@@ -383,12 +939,18 @@ class FuturesExchangeAdapter:
             kwargs["symbol"] = symbol
         if income_type:
             kwargs["income_type"] = income_type
-        rows = to_jsonable(self._client().rest_api.get_income_history(**kwargs).data())
+        rows = to_jsonable(self._signed_call(
+            lambda client: client.rest_api.get_income_history(**kwargs)
+        ).data())
         rows = rows if isinstance(rows, list) else []
         return [normalize_futures_income(item) for item in rows]
 
     def leverage_brackets(self, *, symbol: str) -> list[dict[str, Any]]:
-        rows = to_jsonable(self._client().rest_api.notional_and_leverage_brackets(symbol=symbol).data())
+        rows = to_jsonable(self._signed_call(
+            lambda client: client.rest_api.notional_and_leverage_brackets(
+                symbol=symbol
+            )
+        ).data())
         # Single-symbol queries may return one object or a one-item list.
         if isinstance(rows, dict):
             rows = [rows]
@@ -436,9 +998,13 @@ class FuturesExchangeAdapter:
                 payload,
                 order_notional=notional,
             )
-        client = self._client()
         if decision_id is not None:
-            leverage = _current_symbol_leverage(client, payload.get("symbol"))
+            leverage = self._signed_call(
+                lambda client: _current_symbol_leverage(
+                    client,
+                    payload.get("symbol"),
+                )
+            )
             self.validate_write(
                 confirmation=live_confirmation,
                 order_notional=notional,
@@ -450,7 +1016,9 @@ class FuturesExchangeAdapter:
                         "Live opening order refused: canonical risk approval was already consumed."
                     )
                 self._consumed_risk_decisions.add(decision_id)
-        return place_futures_order(client, payload)
+        return self._signed_call(
+            lambda client: place_futures_order(client, payload)
+        )
 
     def cancel_order(
         self,
@@ -461,8 +1029,12 @@ class FuturesExchangeAdapter:
         live_confirmation: str | None = None,
     ) -> Any:
         self.validate_write(confirmation=live_confirmation, reduces_exposure=True)
-        return self._client().rest_api.cancel_order(
-            symbol=symbol, order_id=order_id, recv_window=recv_window
+        return self._signed_call(
+            lambda client: client.rest_api.cancel_order(
+                symbol=symbol,
+                order_id=order_id,
+                recv_window=recv_window,
+            )
         )
 
     def cancel_all_orders(
@@ -473,9 +1045,11 @@ class FuturesExchangeAdapter:
         live_confirmation: str | None = None,
     ) -> Any:
         self.validate_write(confirmation=live_confirmation, reduces_exposure=True)
-        return self._client().rest_api.cancel_all_open_orders(
-            symbol=symbol,
-            recv_window=recv_window,
+        return self._signed_call(
+            lambda client: client.rest_api.cancel_all_open_orders(
+                symbol=symbol,
+                recv_window=recv_window,
+            )
         )
 
     def change_leverage(
@@ -491,14 +1065,16 @@ class FuturesExchangeAdapter:
             leverage=leverage,
             requires_order_notional=False,
         )
-        client = self._client()
-        if self.mode is TradingMode.LIVE:
-            _require_no_open_orders(client, symbol=symbol)
-        return client.rest_api.change_initial_leverage(
-            symbol=symbol,
-            leverage=leverage,
-            recv_window=recv_window,
-        )
+        def change(client: Any) -> Any:
+            if self.mode is TradingMode.LIVE:
+                _require_no_open_orders(client, symbol=symbol)
+            return client.rest_api.change_initial_leverage(
+                symbol=symbol,
+                leverage=leverage,
+                recv_window=recv_window,
+            )
+
+        return self._signed_call(change)
 
     def change_margin_type(
         self,
@@ -512,15 +1088,17 @@ class FuturesExchangeAdapter:
             confirmation=live_confirmation,
             requires_order_notional=False,
         )
-        client = self._client()
-        if self.mode is TradingMode.LIVE:
-            _require_no_open_orders(client, symbol=symbol)
-            _require_flat_positions(client, symbol=symbol)
-        return client.rest_api.change_margin_type(
-            symbol=symbol,
-            margin_type=margin_type,
-            recv_window=recv_window,
-        )
+        def change(client: Any) -> Any:
+            if self.mode is TradingMode.LIVE:
+                _require_no_open_orders(client, symbol=symbol)
+                _require_flat_positions(client, symbol=symbol)
+            return client.rest_api.change_margin_type(
+                symbol=symbol,
+                margin_type=margin_type,
+                recv_window=recv_window,
+            )
+
+        return self._signed_call(change)
 
     def change_position_mode(
         self,
@@ -533,14 +1111,25 @@ class FuturesExchangeAdapter:
             confirmation=live_confirmation,
             requires_order_notional=False,
         )
-        client = self._client()
-        if self.mode is TradingMode.LIVE:
-            _require_no_open_orders(client)
-            _require_flat_positions(client)
-        return client.rest_api.change_position_mode(
-            dual_side_position=("true" if dual_side_position else "false"),
-            recv_window=recv_window,
-        )
+        def change(client: Any) -> Any:
+            if self.mode is TradingMode.LIVE:
+                _require_no_open_orders(client)
+                _require_flat_positions(client)
+            return client.rest_api.change_position_mode(
+                dual_side_position=("true" if dual_side_position else "false"),
+                recv_window=recv_window,
+            )
+
+        return self._signed_call(change)
+
+
+def _is_timestamp_error(exc: BaseException) -> bool:
+    codes = (
+        getattr(exc, "status_code", None),
+        getattr(exc, "code", None),
+        getattr(exc, "error_code", None),
+    )
+    return -1021 in codes or re.search(r"(?<!\d)-1021(?!\d)", str(exc)) is not None
 
 
 def _truthy(value: Any) -> bool:

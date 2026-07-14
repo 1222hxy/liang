@@ -51,11 +51,17 @@
 | [14-local-strategy-workflow-delivery-plan.md](./14-local-strategy-workflow-delivery-plan.md) | 本地策略工作流交付记录；顶层 `*.py` 现为兼容入口 |
 | [15-bar-warehouse-and-collector.md](./15-bar-warehouse-and-collector.md) | 1m Bar 仓库、采集、重采样与数据源迁移 |
 | [16-quick-test-playground-and-progress.md](./16-quick-test-playground-and-progress.md) | Quick Test Playground 与策略进步查看器的当前规格/交付记录 |
-| [17-risk-system-convergence-roadmap.md](./17-risk-system-convergence-roadmap.md) | 从临时 RiskEngine 收敛到完整风险系统的持续交付路线图 |
+| [17-risk-system-convergence-roadmap.md](./17-risk-system-convergence-roadmap.md) | canonical Gate 已切换，R8 Demo/Live 验收继续推进的风险路线图 |
 | [18-risk-contract-r0.md](./18-risk-contract-r0.md) | 已冻结的风险领域对象、单位、版本规则、能力矩阵和 R0 验收证据 |
 | [19-risk-kernel-r1.md](./19-risk-kernel-r1.md) | 已完成的纯风险规则、聚合、状态迁移、确定性和 R1 验收证据 |
 | [20-risk-ledger-r2.md](./20-risk-ledger-r2.md) | 已完成的四层预算、原子预占、UNKNOWN 对账、持仓释放和 checkpoint 证据 |
 | [21-strategy-bundle-contract-and-roadmap.md](./21-strategy-bundle-contract-and-roadmap.md) | 当前 Bundle-first 契约、`ctx-v1`、冻结快照、迁移与 Agent Skill 路线图 |
+| [22-risk-gate-r3.md](./22-risk-gate-r3.md) | 已完成的双路径风险、ProtectionPlan、安全 CLIP 和原子 Gate 证据 |
+| [23-risk-strategy-api-r4.md](./23-risk-strategy-api-r4.md) | 已完成的只读 `ctx.risk` 契约与决定解释接口 |
+| [24-risk-product-evidence-r5.md](./24-risk-product-evidence-r5.md) | 已完成的 staged 报告、只读 API、风险工作区和 AI Context |
+| [25-risk-backend-parity-r6-progress.md](./25-risk-backend-parity-r6-progress.md) | 已完成的 R6 场所对账、四后端 Gate parity 与多策略调度证据 |
+| [26-risk-cutover-and-live-readiness-r7-r8.md](./26-risk-cutover-and-live-readiness-r7-r8.md) | R7 单 Gate 切换证据与 R8 离线恢复、熔断及外部待办 |
+| [27-unified-strategy-backend-convergence-plan.md](./27-unified-strategy-backend-convergence-plan.md) | A-I 阶段统一策略后端、共享交易内核、保证金政策与四后端切换计划 |
 
 ## 当前顶层对象
 
@@ -69,6 +75,7 @@ ctx.orders
 ctx.universe
 ctx.state
 ctx.scheduler
+ctx.risk
 ctx.symbol
 ctx.instrument_type
 ctx.params
@@ -88,11 +95,11 @@ ctx.index
 | `ctx.params` | **当前可用** | 运行时传入的策略参数字典；目前未强制不可变 |
 | `ctx.now` / `ctx.index` | **当前可用** | 当前决策点的时间整数和 bar 索引 |
 | `ctx.clock` | **已设计** | 统一事件时间、可见时间和 bar 边界 |
-| `ctx.state` | **当前可用** | 严格 JSON-native 策略状态；Bar runtime 支持确定性 checkpoint/resume，尚无任务落盘或 live 重启恢复 |
+| `ctx.state` | **当前可用** | 严格 JSON-native 策略状态；Bar runtime 支持确定性 checkpoint/resume，Live session 支持原子 checkpoint、EventLog 水位绑定和首次 reconcile 锁；应用任务服务仍未持久化 |
 | `ctx.portfolio` | **已设计** | 原生对象尚未加入；脚本 façade 已有当前 cross-margin 账户的多 symbol 组合投影 |
 | `ctx.accounts` | **规划中** | Spot、USD-M 等账户注册表 |
-| `ctx.risk` | **已设计** | 只读风险状态和预检结果；当前风险引擎位于订单链路内部 |
-| `ctx.scheduler` | **当前可用** | UTC bar event time 驱动的 daily/weekly/monthly 调度；尚无 live misfire 持久化 |
+| `ctx.risk` | **当前可用** | Bar、L1、Demo/Live 标准 runtime 使用唯一 canonical Gate，并暴露只读快照、限制、预检和决定；多策略共享账户预算与隔离已验收 |
+| `ctx.scheduler` | **当前可用** | UTC bar event time 驱动的 daily/weekly/monthly 调度；Bar 与 Live checkpoint 保存 occurrence 状态，尚无应用级常驻任务恢复编排 |
 | `ctx.log` | **已设计** | 结构化策略日志；脚本 façade 当前注入全局 `log` |
 | `ctx.environment` | **已设计** | `backtest` / `demo` / `live`、市场和能力声明 |
 
