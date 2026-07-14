@@ -11,6 +11,7 @@ const mocks = vi.hoisted(() => ({
   useUpdateL1WatchlistMutation: vi.fn(),
   useUploadCsvMutation: vi.fn(),
   useValidateL1DatasetMutation: vi.fn(),
+  watchBacktestEvents: vi.fn(),
 }))
 
 vi.mock('@/lib/api', () => mocks)

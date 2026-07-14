@@ -589,6 +589,7 @@ def fetch_klines(
     *,
     market: str = "spot",
     adapter: PublicKlineAdapter | None = None,
+    on_progress: Callable[[int, int], None] | None = None,
 ) -> dict[str, Any]:
     """Fetch public K-lines through a swappable adapter and report all gaps."""
     if interval != "1m":
@@ -609,6 +610,7 @@ def fetch_klines(
     )
     cursor = start_seconds * 1000
     end_ms = end_seconds * 1000
+    total = (end_seconds - start_seconds) // 60 + 1
     by_time: dict[int, dict[str, Any]] = {}
     while cursor <= end_ms:
         raw = boundary.fetch_page(
@@ -630,6 +632,8 @@ def fetch_klines(
         last_time = int(page[-1]["time"])
         if last_time * 1000 < cursor:
             raise RuntimeError("public K-line pagination did not advance")
+        if on_progress is not None:
+            on_progress(min(total, (last_time - start_seconds) // 60 + 1), total)
         cursor = (last_time + 60) * 1000
     rows = [by_time[key] for key in sorted(by_time)]
     return {

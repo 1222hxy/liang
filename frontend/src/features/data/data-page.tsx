@@ -9,11 +9,12 @@ import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import { Progress } from '@/components/ui/progress'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
-import { useBacktestStatusQuery, useBarWarehouseSyncMutation, useDatasetsQuery, useL1CollectorQuery, usePrepareDataMutation, useUpdateL1WatchlistMutation, useUploadCsvMutation, useValidateL1DatasetMutation } from '@/lib/api'
+import { useBacktestStatusQuery, useBarWarehouseSyncMutation, useDatasetsQuery, useL1CollectorQuery, usePrepareDataMutation, useUpdateL1WatchlistMutation, useUploadCsvMutation, useValidateL1DatasetMutation, watchBacktestEvents } from '@/lib/api'
 import { formatNumber, statusLabel } from '@/lib/format'
-import type { KlineInterval } from '@/types'
+import type { BacktestEvent, BacktestProgressEvent, KlineInterval } from '@/types'
 import { CsvImportResult } from './csv-import-result'
 import { DatasetInventoryTable, rowsFromDatasetInventory, type DatasetInventoryRow } from './dataset-inventory-table'
 
@@ -27,6 +28,7 @@ export function DataPage() {
   const syncWarehouse = useBarWarehouseSyncMutation()
   const [syncTaskId, setSyncTaskId] = useState('')
   const [syncingPath, setSyncingPath] = useState('')
+  const [syncProgress, setSyncProgress] = useState<BacktestProgressEvent | null>(null)
   const syncTask = useBacktestStatusQuery(syncTaskId, Boolean(syncTaskId))
   const [csvFile, setCsvFile] = useState<File | null>(null)
   const [csvSymbol, setCsvSymbol] = useState('BTCUSDT')
@@ -50,18 +52,43 @@ export function DataPage() {
       void datasets.refetch()
       setSyncTaskId('')
       setSyncingPath('')
+      setSyncProgress(null)
     } else if (syncTask.data?.status === 'failed' || syncTask.data?.status === 'cancelled') {
       toast.error(syncTask.data.message)
       setSyncTaskId('')
       setSyncingPath('')
+      setSyncProgress(null)
     }
   }, [datasets, syncTask.data?.message, syncTask.data?.status])
+
+  useEffect(() => {
+    if (!syncTaskId) return
+    const controller = new AbortController()
+    let terminal = false
+    void watchBacktestEvents(syncTaskId, {
+      isTerminal: () => terminal,
+      onEvent: (event) => {
+        if (isProgressEvent(event)) setSyncProgress(event)
+        if (event.type === 'completed' || event.type === 'error') {
+          terminal = true
+          void syncTask.refetch()
+        }
+      },
+      onReconnect: async () => {
+        const result = await syncTask.refetch()
+        terminal = ['completed', 'failed', 'cancelled'].includes(result.data?.status || '')
+        return terminal
+      },
+    }, controller.signal)
+    return () => controller.abort()
+  }, [syncTask.refetch, syncTaskId])
 
   async function startWarehouseSync(request: { symbol: string; startTime: string | number; endTime?: string | number; market: 'spot' | 'futures'; mode: 'increment' | 'backfill' }, path = '') {
     try {
       const task = await syncWarehouse.mutateAsync(request)
       setSyncTaskId(task.backtestId)
       setSyncingPath(path)
+      setSyncProgress(null)
       toast.info('Bar 仓库同步任务已创建。')
     } catch (error) {
       setSyncingPath('')
@@ -132,7 +159,7 @@ export function DataPage() {
         <TabsContent value="import" className="grid gap-[var(--section-gap)] xl:grid-cols-2">
           <Card className="shadow-none"><CardHeader><CardTitle className="flex items-center gap-2 text-base"><FileUp className="size-4 text-info" />导入 CSV</CardTitle><CardDescription>上传本地 K 线数据，文件内容仅发送到配置的量化服务。</CardDescription></CardHeader><CardContent className="space-y-5"><div className="grid gap-2"><Label htmlFor="csv-file">CSV 文件</Label><Input id="csv-file" type="file" accept=".csv,text/csv" onChange={(event) => setCsvFile(event.target.files?.[0] ?? null)} /></div><div className="grid gap-4 sm:grid-cols-2"><div className="grid gap-2"><Label htmlFor="csv-symbol">标的</Label><Input id="csv-symbol" value={csvSymbol} onChange={(event) => setCsvSymbol(event.target.value)} className="font-mono uppercase" /></div><IntervalSelect value={csvInterval} onChange={setCsvInterval} /></div><Button onClick={uploadCsv} disabled={upload.isPending || !csvFile}>{upload.isPending ? '导入中…' : '导入数据集'}<FileUp className="size-4" /></Button></CardContent></Card>
           <Card className="shadow-none"><CardHeader><CardTitle className="flex items-center gap-2 text-base"><HardDriveDownload className="size-4 text-success" />适配器数据准备</CardTitle><CardDescription>请求后端数据适配器准备指定区间，不由浏览器直接访问外部服务。</CardDescription></CardHeader><CardContent className="space-y-5"><div className="grid gap-4 sm:grid-cols-2"><div className="grid gap-2"><Label htmlFor="prepare-symbol">标的</Label><Input id="prepare-symbol" value={prepareSymbol} onChange={(event) => setPrepareSymbol(event.target.value)} className="font-mono uppercase" /></div><IntervalSelect value={prepareInterval} onChange={setPrepareInterval} /></div><div className="grid gap-4 sm:grid-cols-2"><div className="grid gap-2"><Label htmlFor="prepare-start">开始日期</Label><Input id="prepare-start" type="date" value={prepareStart} onChange={(event) => setPrepareStart(event.target.value)} /></div><div className="grid gap-2"><Label htmlFor="prepare-end">结束日期</Label><Input id="prepare-end" type="date" value={prepareEnd} onChange={(event) => setPrepareEnd(event.target.value)} /></div></div><Button onClick={prepareData} disabled={prepare.isPending}>{prepare.isPending ? '准备中…' : '准备数据'}<HardDriveDownload className="size-4" /></Button></CardContent></Card>
-          <Card className="shadow-none"><CardHeader><CardTitle className="flex items-center gap-2 text-base"><Database className="size-4 text-info" />1min 仓库同步</CardTitle><CardDescription>按区间回补归档，或通过公共 REST 增量补齐缺口。</CardDescription></CardHeader><CardContent className="space-y-5"><div className="grid gap-4 sm:grid-cols-3"><div className="grid gap-2"><Label htmlFor="bar-symbol">标的</Label><Input id="bar-symbol" value={barSymbol} onChange={(event) => setBarSymbol(event.target.value)} className="font-mono uppercase" /></div><div className="grid gap-2"><Label>市场</Label><Select value={barMarket} onValueChange={(value) => setBarMarket(value as 'spot' | 'futures')}><SelectTrigger><SelectValue /></SelectTrigger><SelectContent><SelectItem value="spot">现货</SelectItem><SelectItem value="futures">U 本位合约</SelectItem></SelectContent></Select></div><div className="grid gap-2"><Label>模式</Label><Select value={barMode} onValueChange={(value) => setBarMode(value as 'increment' | 'backfill')}><SelectTrigger><SelectValue /></SelectTrigger><SelectContent><SelectItem value="increment">增量补缺</SelectItem><SelectItem value="backfill">归档回补</SelectItem></SelectContent></Select></div></div><div className="grid gap-4 sm:grid-cols-2"><div className="grid gap-2"><Label htmlFor="bar-start">开始日期</Label><Input id="bar-start" type="date" value={barStart} onChange={(event) => setBarStart(event.target.value)} /></div><div className="grid gap-2"><Label htmlFor="bar-end">结束日期</Label><Input id="bar-end" type="date" value={barEnd} onChange={(event) => setBarEnd(event.target.value)} /></div></div><Button onClick={syncWarehouseRange} disabled={syncWarehouse.isPending || Boolean(syncTaskId)}><RefreshCw className={syncTaskId ? 'size-4 animate-spin' : 'size-4'} />{syncTaskId ? syncTask.data?.message || '同步中…' : barMode === 'backfill' ? '开始回补' : '开始同步'}</Button></CardContent></Card>
+          <Card className="shadow-none"><CardHeader><CardTitle className="flex items-center gap-2 text-base"><Database className="size-4 text-info" />1min 仓库同步</CardTitle><CardDescription>按区间回补归档，或通过公共 REST 增量补齐缺口。</CardDescription></CardHeader><CardContent className="space-y-5"><div className="grid gap-4 sm:grid-cols-3"><div className="grid gap-2"><Label htmlFor="bar-symbol">标的</Label><Input id="bar-symbol" value={barSymbol} onChange={(event) => setBarSymbol(event.target.value)} className="font-mono uppercase" /></div><div className="grid gap-2"><Label>市场</Label><Select value={barMarket} onValueChange={(value) => setBarMarket(value as 'spot' | 'futures')}><SelectTrigger><SelectValue /></SelectTrigger><SelectContent><SelectItem value="spot">现货</SelectItem><SelectItem value="futures">U 本位合约</SelectItem></SelectContent></Select></div><div className="grid gap-2"><Label>模式</Label><Select value={barMode} onValueChange={(value) => setBarMode(value as 'increment' | 'backfill')}><SelectTrigger><SelectValue /></SelectTrigger><SelectContent><SelectItem value="increment">增量补缺</SelectItem><SelectItem value="backfill">归档回补</SelectItem></SelectContent></Select></div></div><div className="grid gap-4 sm:grid-cols-2"><div className="grid gap-2"><Label htmlFor="bar-start">开始日期</Label><Input id="bar-start" type="date" value={barStart} onChange={(event) => setBarStart(event.target.value)} /></div><div className="grid gap-2"><Label htmlFor="bar-end">结束日期</Label><Input id="bar-end" type="date" value={barEnd} onChange={(event) => setBarEnd(event.target.value)} /></div></div><Button onClick={syncWarehouseRange} disabled={syncWarehouse.isPending || Boolean(syncTaskId)}><RefreshCw className={syncTaskId ? 'size-4 animate-spin' : 'size-4'} />{syncTaskId ? syncProgress?.message || syncTask.data?.message || '同步中…' : barMode === 'backfill' ? '开始回补' : '开始同步'}</Button>{syncTaskId ? <div className="space-y-2" aria-live="polite"><div className="flex justify-between text-xs text-muted-foreground"><span>{syncProgress?.processedBars ?? syncTask.data?.processedBars ?? 0} / {syncProgress?.totalBars ?? syncTask.data?.totalBars ?? 0}</span><span>{syncProgress?.progress ?? syncTask.data?.progress ?? 0}%</span></div><Progress value={syncProgress?.progress ?? syncTask.data?.progress ?? 0} className="h-2" /></div> : null}</CardContent></Card>
           {upload.data ? <CsvImportResult result={upload.data} /> : null}
         </TabsContent>
 
@@ -147,3 +174,11 @@ export function DataPage() {
 
 function DataRow({ label, value }: { label: string; value: string }) { return <div className="flex items-start justify-between gap-4 border-b pb-3 last:border-0 last:pb-0"><span className="text-xs text-muted-foreground">{label}</span><span className="max-w-40 break-words text-right text-xs font-medium">{value}</span></div> }
 function IntervalSelect({ value, onChange }: { value: KlineInterval; onChange: (value: KlineInterval) => void }) { return <div className="grid gap-2"><Label>周期</Label><Select value={value} onValueChange={(next) => onChange(next as KlineInterval)}><SelectTrigger><SelectValue /></SelectTrigger><SelectContent>{['1m','5m','15m','1h','4h','1d'].map((item) => <SelectItem key={item} value={item}>{item}</SelectItem>)}</SelectContent></Select></div> }
+
+function isProgressEvent(event: BacktestEvent): event is BacktestProgressEvent {
+  return event.type === 'progress'
+    && typeof event.message === 'string'
+    && typeof event.processedBars === 'number'
+    && typeof event.progress === 'number'
+    && typeof event.totalBars === 'number'
+}

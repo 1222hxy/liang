@@ -50,6 +50,7 @@ export const analysisCustomSeriesSchema = z.record(
 
 const analysisRecordSchema = z.record(z.string(), z.unknown())
 const analysisRecordArraySchema = z.array(analysisRecordSchema)
+const analysisNamedRecordSeriesSchema = z.record(z.string(), analysisRecordArraySchema)
 
 const runtimeReportSchema = z.object({
   approximations: z.array(z.string()),
@@ -67,7 +68,7 @@ export const analysisSeriesSchema = z
     equityComparison: analysisRecordArraySchema.optional(),
     exposure: analysisRecordArraySchema.optional(),
     funding: analysisRecordArraySchema.optional(),
-    indicators: analysisRecordArraySchema.optional(),
+    indicators: z.union([analysisRecordArraySchema, analysisNamedRecordSeriesSchema]).optional(),
     leverage: analysisRecordArraySchema.optional(),
     liquidations: analysisRecordArraySchema.optional(),
     markers: analysisRecordArraySchema.optional(),

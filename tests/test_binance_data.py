@@ -133,14 +133,17 @@ def test_fetch_klines_paginates_normalizes_and_reports_no_gaps(monkeypatch):
             end = min(kwargs["end_time"], start + 60_000)
             return [_raw_kline(ts, ts // 60_000) for ts in range(start, end + 1, 60_000)]
 
+    progress = []
     result = binance_data.fetch_klines(
-        "btcusdt", "1m", 0, 180, market="spot", adapter=Adapter()
+        "btcusdt", "1m", 0, 180, market="spot", adapter=Adapter(),
+        on_progress=lambda done, total: progress.append((done, total)),
     )
 
     assert [row["time"] for row in result["rows"]] == [0, 60, 120, 180]
     assert result["rows"][0]["quoteVolume"] == 0.0
     assert result["missingRanges"] == []
     assert [call["start_time"] for call in calls] == [0, 120_000]
+    assert progress == [(2, 4), (4, 4)]
 
 
 def test_fetch_klines_reports_precise_missing_ranges():

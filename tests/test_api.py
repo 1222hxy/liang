@@ -1,5 +1,6 @@
 import asyncio
 import json
+import threading
 import time
 import zipfile
 from datetime import date
@@ -11,6 +12,7 @@ from fastapi.testclient import TestClient
 
 from liang.api import (
     BACKTEST_TASKS,
+    BarWarehouseSyncRequest,
     BacktestCreateRequest,
     FuturesOrderRequest,
     _apply_snapshot_strategy_params,
@@ -32,6 +34,8 @@ from liang.api import (
     normalize_order_item,
     normalize_trade_event,
     normalize_trade_history_item,
+    run_bar_warehouse_sync_task,
+    run_validation_task,
 )
 from liang.futures_adapter import (
     normalize_futures_funding_rate,
@@ -149,6 +153,95 @@ def test_bar_warehouse_sync_reuses_task_status_and_stream(monkeypatch):
             item["backtestId"] != task_id
             for item in client.get("/api/backtests").json()["items"]
         )
+
+
+def test_bar_warehouse_sync_emits_progress_before_worker_finishes(monkeypatch):
+    release = threading.Event()
+
+    def blocked_on_demand(*args, **kwargs):
+        kwargs["on_progress"](720, 1440)
+        assert release.wait(timeout=2)
+        return {"writtenRows": 1440, "missingRanges": [], "months": ["2026-07"]}
+
+    monkeypatch.setattr("liang.backtest.bar_collector.on_demand", blocked_on_demand)
+
+    async def scenario() -> None:
+        task_id = "bars_live_progress"
+        queue: asyncio.Queue = asyncio.Queue()
+        BACKTEST_TASKS[task_id] = {
+            "status": "queued", "progress": 0, "message": "queued",
+            "processedBars": 0, "totalBars": 0, "events": [],
+            "subscribers": {queue},
+        }
+        runner = asyncio.create_task(run_bar_warehouse_sync_task(
+            task_id=task_id,
+            request=BarWarehouseSyncRequest(
+                symbol="BTCUSDT", startTime="2026-07-01", endTime="2026-07-01",
+                market="spot", mode="increment",
+            ),
+        ))
+        try:
+            while True:
+                event = await asyncio.wait_for(queue.get(), timeout=1)
+                if event.get("processedBars") == 720:
+                    break
+            assert event["type"] == "progress"
+            assert not runner.done()
+        finally:
+            release.set()
+            await runner
+            BACKTEST_TASKS.pop(task_id, None)
+
+    asyncio.run(scenario())
+
+
+def test_validation_emits_monte_carlo_progress_before_worker_finishes(monkeypatch):
+    release = threading.Event()
+
+    def blocked_validation_bundle(*args, **kwargs):
+        kwargs["on_progress"]("monteCarlo", 72)
+        assert release.wait(timeout=2)
+        raise RuntimeError("controlled validation stop")
+
+    monkeypatch.setattr(
+        "liang.backtest.analysis.generate_validation_bundle",
+        blocked_validation_bundle,
+    )
+
+    async def scenario() -> None:
+        task_id = "btv_live_monte_carlo"
+        queue: asyncio.Queue = asyncio.Queue()
+        BACKTEST_TASKS[task_id] = {
+            "status": "queued", "progress": 0, "message": "queued",
+            "processedBars": 0, "totalBars": 0, "events": [],
+            "subscribers": {queue},
+        }
+        request = BacktestCreateRequest.model_validate({
+            "configSnapshot": {
+                "strategy": {"strategyId": "trend-follow"},
+                "dataset": {
+                    "symbol": "BTCUSDT", "timeframe": "1h",
+                    "startTime": "2026-07-01", "endTime": "2026-07-02",
+                    "dataSource": "mock",
+                },
+                "capital": {"initialBalance": 10_000},
+            },
+        })
+        runner = asyncio.create_task(run_validation_task(task_id=task_id, request=request))
+        try:
+            while True:
+                event = await asyncio.wait_for(queue.get(), timeout=1)
+                if event.get("progress") == 72:
+                    break
+            assert event["type"] == "progress"
+            assert "Monte Carlo" in event["message"]
+            assert not runner.done()
+        finally:
+            release.set()
+            await runner
+            BACKTEST_TASKS.pop(task_id, None)
+
+    asyncio.run(scenario())
 
 
 def test_binance_coverage_lists_backend_data_sources():

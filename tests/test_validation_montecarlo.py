@@ -217,6 +217,19 @@ def test_run_monte_carlo_only_runs_requested_methods():
     assert set(report["methods"]) == {"tradeOrderShuffle"}
 
 
+def test_run_monte_carlo_reports_monotonic_iteration_progress():
+    progress = []
+    run_monte_carlo(
+        bars=_bars(), strategy=_trend_follow_strategy(), initial_capital=10_000,
+        seed=1, iterations=5, methods=("tradeOrderShuffle", "blockBootstrap"),
+        on_progress=lambda done, total: progress.append((done, total)),
+    )
+
+    assert progress[0] == (1, 10)
+    assert progress[-1] == (10, 10)
+    assert progress == sorted(set(progress))
+
+
 def test_run_monte_carlo_rejects_unknown_method():
     bars = _bars()
     strategy = _trend_follow_strategy()

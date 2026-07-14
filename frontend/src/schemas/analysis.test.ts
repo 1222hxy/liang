@@ -30,6 +30,10 @@ describe('analysisReportSchema custom series', () => {
         custom: {
           signal: [{ time: 1_700_000_000, value: 0.75, futureMetadata: true }],
         },
+        indicators: {
+          fast: [{ time: 1_700_000_000, value: 101 }],
+          slow: [{ time: 1_700_000_000, value: 99 }],
+        },
         futureSeries: [{ time: 1_700_000_000, value: 1 }],
       },
     })
@@ -40,6 +44,10 @@ describe('analysisReportSchema custom series', () => {
     expect(report.series.futureSeries).toEqual([
       { time: 1_700_000_000, value: 1 },
     ])
+    expect(report.series.indicators).toEqual({
+      fast: [{ time: 1_700_000_000, value: 101 }],
+      slow: [{ time: 1_700_000_000, value: 99 }],
+    })
     expect(report.runtime?.runConfig).toEqual({ executionMode: 'bar', marginMode: 'isolated' })
     expect(report.riskEnforcementStatus).toBe('enforced')
   })

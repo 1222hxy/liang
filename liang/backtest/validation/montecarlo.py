@@ -17,7 +17,7 @@ from __future__ import annotations
 import math
 import random
 from copy import deepcopy
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 from ..engine.metrics import max_drawdown
 from ..engine.runtime.alignment import align_bars
@@ -26,6 +26,19 @@ from .data import BarsBySymbol, BarsInput, normalize_bars_input
 DEFAULT_ITERATIONS = 200
 DEFAULT_BLOCK_SIZE = 5
 DEFAULT_METHODS: tuple[str, ...] = ("tradeOrderShuffle", "blockBootstrap", "tradeResample")
+ProgressCallback = Callable[[int, int], None]
+
+
+def _emit_iteration_progress(
+    callback: ProgressCallback | None,
+    completed: int,
+    total: int,
+) -> None:
+    if callback is None:
+        return
+    step = max(1, total // 100)
+    if completed % step == 0 or completed == total:
+        callback(completed, total)
 
 
 def _percentile(sorted_values: list[float], q: float) -> float:
@@ -82,6 +95,7 @@ def run_trade_order_shuffle(
     initial_capital: float,
     rng: random.Random,
     iterations: int = 1000,
+    on_progress: ProgressCallback | None = None,
 ) -> dict[str, Any]:
     """Keep each trade's realized pnl, shuffle the order, recompute maxDrawdown.
 
@@ -93,7 +107,7 @@ def run_trade_order_shuffle(
 
     pnls = [trade["pnl"] for trade in trades]
     drawdowns: list[float] = []
-    for _ in range(iterations):
+    for iteration in range(1, iterations + 1):
         shuffled = pnls[:]
         rng.shuffle(shuffled)
         equity = [{"time": 0, "value": initial_capital}]
@@ -103,6 +117,7 @@ def run_trade_order_shuffle(
             equity.append({"time": i, "value": running})
         max_dd, _amount, _duration = max_drawdown(equity)
         drawdowns.append(max_dd)
+        _emit_iteration_progress(on_progress, iteration, iterations)
 
     return _summarize({"maxDrawdown": drawdowns})
 
@@ -289,6 +304,7 @@ def run_block_bootstrap(
     rng: random.Random,
     iterations: int = DEFAULT_ITERATIONS,
     block_size: int = DEFAULT_BLOCK_SIZE,
+    on_progress: ProgressCallback | None = None,
 ) -> dict[str, Any]:
     """Block-bootstrap the bar return series, rerun the engine, collect the
     performance distribution. The only method that re-executes the engine."""
@@ -302,7 +318,7 @@ def run_block_bootstrap(
         returns = _bar_returns(bars)
         return_count = len(returns)
     samples: dict[str, list[float]] = {"sharpeRatio": [], "totalReturn": [], "maxDrawdown": []}
-    for _ in range(iterations):
+    for iteration in range(1, iterations + 1):
         indices = _block_bootstrap_indices(
             return_count,
             block_size=block_size,
@@ -324,6 +340,7 @@ def run_block_bootstrap(
         samples["sharpeRatio"].append(metrics.get("sharpeRatio", 0.0))
         samples["totalReturn"].append(metrics.get("totalReturn", 0.0))
         samples["maxDrawdown"].append(metrics.get("maxDrawdown", 0.0))
+        _emit_iteration_progress(on_progress, iteration, iterations)
 
     return _summarize(samples)
 
@@ -334,6 +351,7 @@ def run_trade_resample(
     initial_capital: float,
     rng: random.Random,
     iterations: int = 1000,
+    on_progress: ProgressCallback | None = None,
 ) -> dict[str, Any]:
     """Bootstrap trades with replacement -> expected-return / trade-level
     Sharpe-like statistic distribution. Not annualized: trades have no fixed
@@ -345,13 +363,14 @@ def run_trade_resample(
     n = len(pnls)
     expected_returns: list[float] = []
     sharpe_like: list[float] = []
-    for _ in range(iterations):
+    for iteration in range(1, iterations + 1):
         sample = [pnls[rng.randrange(n)] for _ in range(n)]
         expected_returns.append((sum(sample) / initial_capital) if initial_capital else 0.0)
         mean = sum(sample) / n
         variance = sum((p - mean) ** 2 for p in sample) / (n - 1) if n > 1 else 0.0
         std = math.sqrt(variance)
         sharpe_like.append((mean / std) if std > 0 else 0.0)
+        _emit_iteration_progress(on_progress, iteration, iterations)
 
     return _summarize({"expectedReturn": expected_returns, "sharpeRatio": sharpe_like})
 
@@ -366,6 +385,7 @@ def run_monte_carlo(
     iterations: int = DEFAULT_ITERATIONS,
     block_size: int = DEFAULT_BLOCK_SIZE,
     methods: Sequence[str] = DEFAULT_METHODS,
+    on_progress: ProgressCallback | None = None,
 ) -> dict[str, Any]:
     """Run the requested Monte Carlo methods and return the `monteCarlo`
     validation block, organized per method (see module docstring for why a
@@ -387,19 +407,27 @@ def run_monte_carlo(
 
     rng = random.Random(seed)
     results: dict[str, Any] = {}
-    for method in methods:
+    total = iterations * len(methods)
+    for method_index, method in enumerate(methods):
+        def report_method_progress(done: int, _method_total: int, *, offset: int = method_index * iterations) -> None:
+            if on_progress is not None:
+                on_progress(offset + done, total)
+
         if method == "tradeOrderShuffle":
             results[method] = run_trade_order_shuffle(
-                trades=trades, initial_capital=initial_capital, rng=rng, iterations=iterations
+                trades=trades, initial_capital=initial_capital, rng=rng,
+                iterations=iterations, on_progress=report_method_progress,
             )
         elif method == "blockBootstrap":
             results[method] = run_block_bootstrap(
                 bars=bars, strategy=strategy, initial_capital=initial_capital, rng=rng,
                 iterations=iterations, block_size=block_size,
+                on_progress=report_method_progress,
             )
         elif method == "tradeResample":
             results[method] = run_trade_resample(
-                trades=trades, initial_capital=initial_capital, rng=rng, iterations=iterations
+                trades=trades, initial_capital=initial_capital, rng=rng,
+                iterations=iterations, on_progress=report_method_progress,
             )
         else:
             raise ValueError(f"Unknown monte carlo method: {method}")

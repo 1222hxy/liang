@@ -17,6 +17,7 @@ from .warehouse import missing_ranges, timestamp_seconds, write_month
 
 
 FetchKlines = Callable[..., dict[str, Any]]
+ProgressCallback = Callable[[int, int], None]
 
 
 def _closed_minute_now() -> int:
@@ -52,6 +53,7 @@ def backfill(
     root: Path = Path("data/bars"),
     download_root: Path = Path("data/binance/klines"),
     market: str = "spot",
+    on_progress: ProgressCallback | None = None,
 ) -> dict[str, Any]:
     """Backfill 1m bars from immutable public daily archives."""
     start_time, end_time = timestamp_seconds(start), timestamp_seconds(end)
@@ -62,7 +64,9 @@ def backfill(
     end_day = datetime.fromtimestamp(end_time, tz=timezone.utc).date()
     collected: list[dict[str, Any]] = []
     files: list[str] = []
-    for day in date_range(start_day, end_day):
+    days = date_range(start_day, end_day)
+    total = (end_time - start_time) // 60 + 1
+    for day_index, day in enumerate(days):
         path = download_public_zip(
             dataset="klines",
             symbol=normalized_symbol,
@@ -78,6 +82,10 @@ def backfill(
             )
             if start_time <= int(row["time"]) <= end_time
         )
+        if on_progress is not None:
+            day_end = int(datetime.combine(day, datetime.max.time(), tzinfo=timezone.utc).timestamp()) // 60 * 60
+            processed = min(total, max(0, (day_end - start_time) // 60 + 1))
+            on_progress(processed, total)
     written, months = _write_grouped(
         normalized_symbol, collected, root=Path(root), market=market
     )
@@ -103,6 +111,7 @@ def on_demand(
     root: Path = Path("data/bars"),
     market: str = "spot",
     fetcher: FetchKlines = fetch_klines,
+    on_progress: ProgressCallback | None = None,
 ) -> dict[str, Any]:
     """Fill only warehouse gaps with public REST 1m pages."""
     normalized_symbol = str(symbol).strip().upper()
@@ -114,16 +123,39 @@ def on_demand(
     )
     fetched_rows: list[dict[str, Any]] = []
     upstream_gaps: list[list[int]] = []
+    total = sum((gap_end - gap_start) // 60 + 1 for gap_start, gap_end in gaps)
+    processed = 0
     for gap_start, gap_end in gaps:
-        payload = fetcher(
-            normalized_symbol,
-            "1m",
-            gap_start,
-            gap_end,
-            market=market,
-        )
+        gap_total = (gap_end - gap_start) // 60 + 1
+        reported_for_gap = 0
+        if fetcher is fetch_klines:
+            def report_gap_progress(done: int, _gap_total: int, *, offset: int = processed) -> None:
+                nonlocal reported_for_gap
+                reported_for_gap = max(reported_for_gap, done)
+                if on_progress is not None:
+                    on_progress(offset + done, total)
+
+            payload = fetcher(
+                normalized_symbol,
+                "1m",
+                gap_start,
+                gap_end,
+                market=market,
+                on_progress=report_gap_progress if on_progress is not None else None,
+            )
+        else:
+            payload = fetcher(
+                normalized_symbol,
+                "1m",
+                gap_start,
+                gap_end,
+                market=market,
+            )
         fetched_rows.extend(payload.get("rows") or [])
         upstream_gaps.extend(payload.get("missingRanges") or [])
+        processed += gap_total
+        if on_progress is not None and reported_for_gap < gap_total:
+            on_progress(processed, total)
     written, months = _write_grouped(
         normalized_symbol, fetched_rows, root=Path(root), market=market
     )

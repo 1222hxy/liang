@@ -27,7 +27,7 @@ export function ReportPerformanceCharts({ drawdown = [], equity = [], pnl = [], 
   const leverage = rows(series.leverage)
   const riskRows = mergeTimedSeries(exposure, leverage)
   const funding = rows(series.funding)
-  const indicators = rows(series.indicators)
+  const indicators = indicatorRows(series.indicators)
   const liquidations = rows(series.liquidations)
   const mainEquity = comparison.length ? comparison : equityRows
   const activeEquitySeries = comparison.length ? equitySeries.filter(([key]) => comparison.some((item) => finite(item[key]) !== null)) : [['value', '权益', 'var(--success)'] as const]
@@ -135,6 +135,19 @@ function GenericTimeSeries({ data, description, title }: { data: ChartRow[]; des
 
 function rows(value: unknown): ChartRow[] {
   return Array.isArray(value) ? value.filter((item): item is ChartRow => Boolean(item && typeof item === 'object' && !Array.isArray(item))) : []
+}
+
+function indicatorRows(value: unknown): ChartRow[] {
+  const directRows = rows(value)
+  if (directRows.length || !value || typeof value !== 'object' || Array.isArray(value)) return directRows
+  const merged = new Map<unknown, ChartRow>()
+  for (const [name, points] of Object.entries(value)) {
+    for (const point of rows(points)) {
+      const time = point.time
+      merged.set(time, { ...(merged.get(time) || { time }), [name]: point.value })
+    }
+  }
+  return [...merged.values()].sort((left, right) => Number(left.time) - Number(right.time))
 }
 
 function mergeTimedSeries(exposure: ChartRow[], leverage: ChartRow[]) {

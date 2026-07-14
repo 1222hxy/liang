@@ -2335,7 +2335,11 @@ def _emit_backtest_event(task: dict[str, Any], task_id: str, event_type: str, **
         "timestamp": _iso_utc(int(time.time())),
         **payload,
     }
-    task["events"].append(event)
+    events = task["events"]
+    if event_type == "progress" and events and events[-1].get("type") == "progress":
+        events[-1] = event
+    else:
+        events.append(event)
     for queue in tuple(task.setdefault("subscribers", set())):
         queue.put_nowait(event)
 
@@ -2649,16 +2653,44 @@ async def run_bar_warehouse_sync_task(
             end_time = timestamp_seconds(request.end_time)
             if isinstance(request.end_time, str) and len(request.end_time.strip()) == 10:
                 end_time += 86400 - 60
+        expected_bars = max(0, (end_time - start_time) // 60 + 1)
         task.update(
             status="loading",
             progress=10,
+            processedBars=0,
+            totalBars=expected_bars,
             message="loading: 正在检查仓库覆盖与缺口",
         )
         _emit_backtest_event(
             task, task_id, "progress", progress=10, processedBars=0,
-            totalBars=max(0, (end_time - start_time) // 60 + 1),
+            totalBars=expected_bars,
             message=task["message"],
         )
+        loop = asyncio.get_running_loop()
+        last_progress_bucket = -1
+
+        def emit_collection_progress(done: int, total: int) -> None:
+            nonlocal last_progress_bucket
+            effective_total = total or expected_bars
+            ratio = done / max(effective_total, 1)
+            progress = min(90, 10 + int(80 * ratio))
+            bucket = progress // 5
+            if bucket <= last_progress_bucket:
+                return
+            last_progress_bucket = bucket
+            message = f"loading: 已处理 {done}/{effective_total} 根 1min Bar"
+            task.update(
+                status="loading", progress=progress, processedBars=done,
+                totalBars=effective_total, message=message,
+            )
+            _emit_backtest_event(
+                task, task_id, "progress", progress=progress,
+                processedBars=done, totalBars=effective_total, message=message,
+            )
+
+        def on_progress(done: int, total: int) -> None:
+            loop.call_soon_threadsafe(emit_collection_progress, done, total)
+
         if request.mode == "backfill":
             result = await asyncio.to_thread(
                 backfill,
@@ -2668,6 +2700,7 @@ async def run_bar_warehouse_sync_task(
                 root=DATA_ROOT / "bars",
                 download_root=DATA_ROOT / "binance" / "klines",
                 market=request.market,
+                on_progress=on_progress,
             )
         else:
             result = await asyncio.to_thread(
@@ -2677,6 +2710,7 @@ async def run_bar_warehouse_sync_task(
                 end_time,
                 root=DATA_ROOT / "bars",
                 market=request.market,
+                on_progress=on_progress,
             )
         written = int(result.get("writtenRows", 0))
         missing = result.get("missingRanges") or []
@@ -2689,8 +2723,8 @@ async def run_bar_warehouse_sync_task(
         task.update(
             status=status,
             progress=100 if status == "completed" else 0,
-            processedBars=written,
-            totalBars=written,
+            processedBars=written if status == "completed" else task["processedBars"],
+            totalBars=written if status == "completed" else expected_bars,
             message=message,
             barResult=result,
         )
@@ -2775,13 +2809,35 @@ async def run_validation_task(*, task_id: str, request: BacktestCreateRequest) -
         _emit_backtest_event(task, task_id, "log", level="info", message=f"Loading validation dataset: {symbol} {interval}")
 
         loop = asyncio.get_running_loop()
+        last_validation_phase = ""
+        last_validation_progress = -1
 
         def _emit_validation_phase(phase: str, pct: int) -> None:
+            nonlocal last_validation_phase, last_validation_progress
+            if pct <= last_validation_progress:
+                return
+            phase_changed = phase != last_validation_phase
+            last_validation_phase = phase
+            last_validation_progress = pct
+            phase_label = {
+                "costSensitivity": "成本敏感性",
+                "walkForward": "Walk-forward",
+                "paramSensitivity": "参数敏感性",
+                "monteCarlo": "Monte Carlo",
+                "overfitting": "过拟合分析",
+                "complete": "报告整理",
+            }.get(phase, phase)
+            message = f"validating: {phase_label} ({pct}%)"
             update_task(
                 status="validating",
                 progress=pct,
-                message=f"validating: {phase}",
+                message=message,
             )
+            if phase_changed:
+                _emit_backtest_event(
+                    task, task_id, "log", level="info",
+                    message=f"Validation phase: {phase_label}",
+                )
             _emit_backtest_event(
                 task,
                 task_id,
@@ -2789,9 +2845,8 @@ async def run_validation_task(*, task_id: str, request: BacktestCreateRequest) -
                 progress=pct,
                 processedBars=task.get("processedBars", 0),
                 totalBars=task.get("totalBars", 0),
-                message=f"validating: {phase}",
+                message=message,
             )
-            _emit_backtest_event(task, task_id, "log", level="info", message=f"Validation phase: {phase}")
 
         def on_validation_progress(phase: str, pct: int) -> None:
             loop.call_soon_threadsafe(_emit_validation_phase, phase, pct)

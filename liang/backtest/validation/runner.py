@@ -94,6 +94,10 @@ def run_validation(
     mc_methods = list(cfg.get("monteCarloMethods") or ("tradeOrderShuffle", "blockBootstrap", "tradeResample"))
     if trades is not None and not trades:
         mc_methods = [method for method in mc_methods if method == "blockBootstrap"]
+
+    def emit_monte_carlo_progress(done: int, total: int) -> None:
+        emit("monteCarlo", 68 + int(16 * done / max(total, 1)))
+
     monte_carlo = run_monte_carlo(
         bars=bars,
         strategy=strategy,
@@ -103,6 +107,7 @@ def run_validation(
         iterations=int(cfg["monteCarloIterations"]),
         block_size=int(cfg["monteCarloBlockSize"]),
         methods=mc_methods,
+        on_progress=emit_monte_carlo_progress,
     )
 
     emit("overfitting", 84)

@@ -42,6 +42,28 @@ def test_on_demand_fetches_only_holes_and_is_idempotent(tmp_path):
     assert second["writtenRows"] == 0
 
 
+def test_on_demand_forwards_page_progress_without_per_bar_events(monkeypatch, tmp_path):
+    start = int(datetime(2026, 1, 1, tzinfo=timezone.utc).timestamp())
+    progress = []
+
+    def fetcher(symbol, interval, gap_start, gap_end, **kwargs):
+        callback = kwargs["on_progress"]
+        callback(1000, 2000)
+        callback(2000, 2000)
+        return {
+            "rows": [_row(timestamp) for timestamp in range(gap_start, gap_end + 1, 60)],
+            "missingRanges": [],
+        }
+
+    monkeypatch.setattr(bar_collector, "fetch_klines", fetcher)
+    bar_collector.on_demand(
+        "BTCUSDT", start, start + 1999 * 60, root=tmp_path,
+        fetcher=fetcher, on_progress=lambda done, total: progress.append((done, total)),
+    )
+
+    assert progress == [(1000, 2000), (2000, 2000)]
+
+
 def test_on_demand_preserves_explicit_upstream_gap(tmp_path):
     start = int(datetime(2026, 1, 1, tzinfo=timezone.utc).timestamp())
 

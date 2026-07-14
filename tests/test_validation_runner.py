@@ -65,11 +65,13 @@ def test_infer_param_axes_builds_small_two_dimensional_grid():
 
 
 def test_run_validation_returns_all_report_blocks():
+    phases = []
     report = run_validation(
         bars=_bars(),
         strategy=_strategy(),
         initial_capital=10_000,
         config={"monteCarloIterations": 5, "pboBlocks": 4},
+        on_phase=lambda phase, progress: phases.append((phase, progress)),
     )
 
     assert report["trials"] == 9
@@ -88,6 +90,10 @@ def test_run_validation_returns_all_report_blocks():
     assert report["costSensitivity"]["curves"]
     assert report["monteCarlo"]["methods"]
     assert 0.0 <= report["overfitting"]["pbo"] <= 1.0
+    monte_carlo_progress = [progress for phase, progress in phases if phase == "monteCarlo"]
+    assert monte_carlo_progress[0] == 68
+    assert monte_carlo_progress[-1] == 84
+    assert len(set(monte_carlo_progress)) > 2
 
 
 def test_build_validation_report_is_strict_json_serializable():
