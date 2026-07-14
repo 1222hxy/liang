@@ -1,13 +1,15 @@
 import { render, screen } from '@testing-library/react'
+import { MemoryRouter } from 'react-router-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { riskWorkspaceFixture } from '@/test/risk-fixture'
 import { RiskWorkspacePage } from './risk-workspace-page'
 
-const mocks = vi.hoisted(() => ({ useRiskWorkspaceQuery: vi.fn() }))
+const mocks = vi.hoisted(() => ({ useRiskReportsQuery: vi.fn(), useRiskWorkspaceQuery: vi.fn() }))
 vi.mock('@/lib/api', () => mocks)
 
 describe('RiskWorkspacePage', () => {
   beforeEach(() => {
+    mocks.useRiskReportsQuery.mockReturnValue({ data: { schemaVersion: 1, reports: [] }, error: null, isFetching: false, refetch: vi.fn() })
     mocks.useRiskWorkspaceQuery.mockReturnValue({
       data: riskWorkspaceFixture,
       error: null,
@@ -18,7 +20,7 @@ describe('RiskWorkspacePage', () => {
   })
 
   it('renders server decisions, modes, and separate dynamic/disaster states', () => {
-    render(<RiskWorkspacePage />)
+    render(<MemoryRouter><RiskWorkspacePage /></MemoryRouter>)
 
     expect(screen.getByText('独立验证阶段')).toBeInTheDocument()
     expect(screen.getAllByText('去杠杆').length).toBeGreaterThan(0)
@@ -37,7 +39,7 @@ describe('RiskWorkspacePage', () => {
       isLoading: false,
       refetch: vi.fn(),
     })
-    render(<RiskWorkspacePage />)
+    render(<MemoryRouter><RiskWorkspacePage /></MemoryRouter>)
     expect(screen.getByText('暂无风险证据')).toBeInTheDocument()
   })
 })

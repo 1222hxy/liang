@@ -126,11 +126,13 @@ Playwright 同样不写死地址，E2E 目标由 `PLAYWRIGHT_BASE_URL` 提供。
 | `/strategies` | 策略目录与能力元数据 |
 | `/strategies/:strategyId` | 本地策略详情、Quick Test Playground 与历史进步记录 |
 | `/experiments/new` | 多步骤回测实验配置 |
-| `/experiments/:taskId` | 任务状态、进度和 SSE 事件 |
+| `/experiments/:taskId` | 任务状态、指标图、SSE 事件与完整事件 payload |
 | `/data` | 数据集库存、CSV 导入、数据准备、L1 采集状态/校验 |
 | `/tasks` | 自动任务列表、刷新、取消、删除 |
 | `/reports` | 报告检索、导出与删除 |
-| `/reports/detail?path=...` | KPI、曲线、价格信号、只读成交审计、验证和参数快照 |
+| `/reports/detail?path=...` | 完整摘要、绩效/风险图、价格信号、成交与执行审计、验证和原始报告 |
+| `/risk` | 最新风险状态、预算、决定和风险报告档案 |
+| `/risk/reports/detail?path=...` | 风险策略、规则结果、快照、预占、账本与完整原始证据 |
 | `/settings` | 环境、安全门与配置状态 |
 | `/themes` | 完整主题中心 |
 
@@ -146,7 +148,7 @@ Playwright 同样不写死地址，E2E 目标由 `PLAYWRIGHT_BASE_URL` 提供。
 |---|---|
 | `client.ts` | same-origin 请求、base URL 处理、错误与下载 |
 | `sse.ts` | `event:` / `data:` 帧解析、JSON/文本事件、AbortController |
-| `endpoints.ts` | `healthApi`、`backtestsApi`、`analysisApi`、`l1Api` |
+| `endpoints.ts` | `healthApi`、`backtestsApi`、`analysisApi`、`riskApi`、`l1Api` |
 | `queries.ts` | TanStack Query keys、queries 与 mutations |
 | `index.ts` | 对 feature 层的公共出口 |
 
@@ -158,11 +160,14 @@ L1 的 `/api/market-data/l1/*` 是量化数据采集与质量校验接口，不�
 
 ## 7. 报告图表与 TradingView【现状】
 
-- KPI、权益、回撤、PnL 分布使用 Recharts；
+- KPI、权益对比、回撤、PnL、月度收益、敞口/杠杆和风险证据图使用 Recharts；
 - 价格与信号使用 `lightweight-charts`，只读且仅出现在报告详情；
+- `ChartFrame` 统一标题、图例、坐标轴、tooltip、空态和图表/数据表切换；
 - 图表背景、网格、边框和文字从当前 CSS 主题令牌读取；
 - 涨跌、警告仍使用稳定的语义色；主报告曲线跟随当前 palette；
 - Lightweight Charts 配置 `attributionLogo: false`，不显示内置图形 logo；图下保留最小文本链接 `Charts by TradingView`。
+
+已知报告字段使用指标组、图表和可搜索审计表结构化展示；每条记录可下钻全部字段，完整报告同时进入可搜索树形/JSON 检查器。未知增量字段由 Zod `catchall` 保留并通过原始检查器访问，不因前端尚未提供专用组件而静默丢失。凭据名称匹配 API key、secret、token 或 password 时只显示脱敏值。
 
 不得把报告图表扩展为人工下单、画线交易或实时交易终端。
 

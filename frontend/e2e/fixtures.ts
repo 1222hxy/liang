@@ -1,4 +1,5 @@
 import { expect, test as base, type Page } from '@playwright/test'
+import { rawRiskReportFixture, riskWorkspaceFixture } from '../src/test/risk-fixture'
 
 const reportPath = 'research/alpha-momentum.json'
 
@@ -126,6 +127,13 @@ const analysisReport = {
     strategy: { strategyId: 'alpha-momentum', strategyName: 'Alpha Momentum' },
   },
   generatedAt: '2026-07-12T10:00:00Z',
+  costAudit: { afterFeesAndSlippageReturn: 0.042, costToProfitRatio: 0.059, totalFees: 18, totalSlippageCost: 7, totalTradingCost: 25, warnings: [] },
+  engineOrders: [{ clientOrderId: 'client-1', engineOrderId: 'engine-1', orderType: 'MARKET', quantity: 1, requestedQuantity: 1, side: 'BUY', time: 1_719_792_000 }],
+  logs: [{ context: { phase: 'backtest' }, id: 'log-1', level: 'info', message: 'Research complete', time: 1_719_799_200 }],
+  orderFills: [{ clientOrderId: 'client-1', engineOrderId: 'engine-1', fee: 2, fillId: 'fill-1', price: 100, quantity: 1, side: 'BUY', symbol: 'BTCUSDT', time: 1_719_792_000 }],
+  orderLifecycle: [{ clientOrderId: 'client-1', engineOrderId: 'engine-1', eventType: 'FILLED', orderType: 'MARKET', quantity: 1, side: 'BUY', status: 'FILLED', symbol: 'BTCUSDT', time: 1_719_792_000 }],
+  orders: [{ filledTime: 1_719_792_000, orderId: 'order-1', orderType: 'MARKET', quantity: 1, side: 'BUY', status: 'FILLED', symbol: 'BTCUSDT' }],
+  positions: [{ assetQuantity: 1, cashBalance: 9_900, exposurePercent: 0.01, positionValue: 100, time: 1_719_792_000, totalEquity: 10_000, unrealizedPnl: 0 }],
   reportId: 'alpha-report',
   series: {
     custom: {
@@ -145,10 +153,18 @@ const analysisReport = {
       { time: 1_719_795_600, value: 9_680 },
       { time: 1_719_799_200, value: 10_420 },
     ],
+    equityComparison: [
+      { benchmarkEquity: 10_000, grossEquity: 10_000, netEquity: 10_000, time: 1_719_792_000 },
+      { benchmarkEquity: 10_050, grossEquity: 9_700, netEquity: 9_680, time: 1_719_795_600 },
+      { benchmarkEquity: 10_120, grossEquity: 10_445, netEquity: 10_420, time: 1_719_799_200 },
+    ],
+    exposure: [{ time: 1_719_792_000, value: 0.2 }, { time: 1_719_799_200, value: 0.6 }],
+    leverage: [{ time: 1_719_792_000, value: 1 }, { time: 1_719_799_200, value: 2 }],
     markers: [
       { action: 'entry', label: 'Entry', side: 'long', time: 1_719_792_000 },
       { action: 'exit', label: 'Exit', side: 'long', time: 1_719_799_200 },
     ],
+    monthlyReturns: [{ endEquity: 10_420, endTime: 1_719_799_200, month: '2026-06', returnPct: 0.042, startEquity: 10_000, startTime: 1_719_792_000 }],
     pnlDistribution: [
       { pnl: 210, tradeId: 1 },
       { pnl: -80, tradeId: 2 },
@@ -163,9 +179,17 @@ const analysisReport = {
   source: { interval: '1h', mode: 'mock', symbol: 'BTCUSDT' },
   strategy: { id: 'alpha-momentum', name: 'Alpha Momentum' },
   summary: {
+    annualizedReturn: 0.64,
+    avgHoldingMinutes: 120,
+    costToProfitRatio: 0.059,
     finalCapital: 10_420,
     initialCapital: 10_000,
     maxDrawdown: -0.032,
+    netProfit: 420,
+    profitFactor: 1.8,
+    sharpeRatio: 1.42,
+    sortinoRatio: 1.9,
+    totalTradingCost: 25,
     totalReturn: 0.042,
     tradeCount: 3,
     winRate: 2 / 3,
@@ -255,7 +279,14 @@ async function installApiFixtures(page: Page): Promise<ApiFixtureState> {
         venue: 'swappable-adapter',
       })
     }
+    if (method === 'GET' && path === '/api/risk/workspace') return json(riskWorkspaceFixture)
+    if (method === 'GET' && path === '/api/risk/reports') return json({ schemaVersion: 1, reports: [{ reportId: rawRiskReportFixture.reportId, runId: rawRiskReportFixture.runId, activationStatus: rawRiskReportFixture.activationStatus, generatedAtMs: rawRiskReportFixture.generatedAtMs, path: 'visual-fixture.risk.json', totalDecisions: 3, clipCount: 1, rejectCount: 1 }] })
+    if (method === 'GET' && path === '/api/risk/report') return json(rawRiskReportFixture)
     if (method === 'GET' && path === '/api/backtests/strategies') return json({ strategies: [strategy, runtimeStrategy] })
+    if (method === 'GET' && path === '/api/strategies/local') return json({ schemaVersion: 2, strategies: [] })
+    if (method === 'GET' && path === '/api/strategies/local/runs') return json({ runs: [] })
+    if (method === 'GET' && path === '/api/backtests/playground/defaults') return json({ cost: { commissionBps: 4, slippageBps: 2 }, execution: { matchingMode: 'bar' }, futures: null, intervals: ['1m', '5m', '15m', '1h', '4h', '1d'], market: 'spot', profile: 'research', risk: { maxPositionPercent: 25 } })
+    if (method === 'GET' && path === '/api/market-data/l1/datasets') return json({ datasets: [l1Dataset] })
     if (method === 'GET' && path === '/api/backtests/analysis/datasets') {
       return json({ datasets: [...datasetItems, csvDataset, l1Dataset, rawDataset, hftDataset], inventory })
     }

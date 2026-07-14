@@ -18,6 +18,8 @@ import {
   playgroundDefaultsSchema,
   prepareDataResponseSchema,
   riskWorkspaceResponseSchema,
+  rawRiskReportSchema,
+  riskReportsResponseSchema,
   strategiesResponseSchema,
   strategyRunsResponseSchema,
   uploadCsvResponseSchema,
@@ -40,6 +42,8 @@ export const healthApi = {
 
 export const riskApi = {
   workspace: (signal?: AbortSignal) => apiGet('/api/risk/workspace', riskWorkspaceResponseSchema, undefined, signal),
+  reports: (signal?: AbortSignal) => apiGet('/api/risk/reports', riskReportsResponseSchema, undefined, signal),
+  report: (path: string, signal?: AbortSignal) => apiGet('/api/risk/report', rawRiskReportSchema, { path }, signal),
 }
 
 export const backtestsApi = {

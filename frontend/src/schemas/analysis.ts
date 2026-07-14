@@ -48,9 +48,24 @@ export const analysisCustomSeriesSchema = z.record(
   z.array(analysisCustomSeriesPointSchema),
 )
 
-const analysisSeriesSchema = z
+const analysisRecordSchema = z.record(z.string(), z.unknown())
+const analysisRecordArraySchema = z.array(analysisRecordSchema)
+
+export const analysisSeriesSchema = z
   .object({
     custom: analysisCustomSeriesSchema.optional(),
+    drawdown: analysisRecordArraySchema.optional(),
+    equity: analysisRecordArraySchema.optional(),
+    equityComparison: analysisRecordArraySchema.optional(),
+    exposure: analysisRecordArraySchema.optional(),
+    funding: analysisRecordArraySchema.optional(),
+    indicators: analysisRecordArraySchema.optional(),
+    leverage: analysisRecordArraySchema.optional(),
+    liquidations: analysisRecordArraySchema.optional(),
+    markers: analysisRecordArraySchema.optional(),
+    monthlyReturns: analysisRecordArraySchema.optional(),
+    pnlDistribution: analysisRecordArraySchema.optional(),
+    price: analysisRecordArraySchema.optional(),
   })
   .catchall(z.unknown())
 
@@ -72,8 +87,16 @@ export const analysisReportSchema = z
       })
       .catchall(z.unknown()),
     series: analysisSeriesSchema.optional().default({}),
-    events: z.array(z.record(z.string(), z.unknown())).optional().default([]),
-    trades: z.array(z.record(z.string(), z.unknown())).optional().default([]),
+    costAudit: analysisRecordSchema.optional(),
+    engineOrders: analysisRecordArraySchema.optional().default([]),
+    events: analysisRecordArraySchema.optional().default([]),
+    logs: analysisRecordArraySchema.optional().default([]),
+    meta: analysisRecordSchema.optional(),
+    orderFills: analysisRecordArraySchema.optional().default([]),
+    orderLifecycle: analysisRecordArraySchema.optional().default([]),
+    orders: analysisRecordArraySchema.optional().default([]),
+    positions: analysisRecordArraySchema.optional().default([]),
+    trades: analysisRecordArraySchema.optional().default([]),
   })
   .catchall(z.unknown())
 

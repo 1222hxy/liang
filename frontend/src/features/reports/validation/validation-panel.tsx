@@ -1,4 +1,5 @@
 import { RefreshCw, ShieldCheck } from 'lucide-react'
+import { EvidenceInspector } from '@/components/evidence/evidence-inspector'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -51,6 +52,7 @@ export function ValidationPanel({ disabledReason, isRunning = false, onRun, vali
       {evidence.monteCarlo ? <MonteCarloDistribution monteCarlo={evidence.monteCarlo} /> : null}
       {evidence.costSensitivity ? <CostSensitivityCurves curves={evidence.costSensitivity.curves} /> : null}
       {!hasSections ? <Alert><ShieldCheck className="size-4" /><AlertTitle>验证结果为部分态</AlertTitle><AlertDescription>当前报告没有可识别的证据区块；未知增量字段已安全保留，不影响报告其他内容。</AlertDescription></Alert> : null}
+      <EvidenceInspector data={validation} label="完整验证证据" defaultExpandedDepth={2} />
     </div>
   )
 }

@@ -1,6 +1,5 @@
 import { Bar, BarChart, CartesianGrid, Legend, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
-import { Badge } from '@/components/ui/badge'
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
+import { ChartFrame } from '@/components/charts/chart-frame'
 import { formatNumber, formatPercent } from '@/lib/format'
 import type { ValidationWalkForward } from './validation-types'
 
@@ -11,18 +10,15 @@ export function WalkForwardFolds({ walkForward }: { walkForward: ValidationWalkF
   const chartData = folds.map((fold) => ({
     fold: `Fold ${fold.foldIndex + 1}`,
     is: metricValue(fold.is[metricName]),
+    isRange: fold.isRange,
     oos: metricValue(fold.oos[metricName]),
+    oosRange: fold.oosRange,
+    params: fold.params,
   }))
 
   return (
-    <Card className="shadow-none">
-      <CardHeader className="border-b">
-        <div className="flex flex-wrap items-start justify-between gap-3">
-          <div><CardTitle className="text-sm">Walk-forward 折验证</CardTitle><CardDescription className="mt-1">{walkForward.window || 'rolling'} 窗口 · 比较样本内与样本外 {metricName}</CardDescription></div>
-          {walkForward.oosConsistency == null ? null : <Badge variant="outline">OOS 一致性 {formatPercent(walkForward.oosConsistency)}</Badge>}
-        </div>
-      </CardHeader>
-      <CardContent className="space-y-5">
+    <ChartFrame title="Walk-forward 折验证" description={`${walkForward.window || 'rolling'} 窗口 · 比较样本内与样本外 ${metricName}${walkForward.oosConsistency == null ? '' : ` · OOS 一致性 ${formatPercent(walkForward.oosConsistency)}`}`} data={chartData} preferredColumns={['fold', 'is', 'oos', 'isRange', 'oosRange', 'params']}>
+      <div className="space-y-5">
         <div className="grid gap-2" style={{ gridTemplateColumns: `repeat(${Math.min(folds.length, 6)}, minmax(0, 1fr))` }} aria-label="Walk-forward 时间轴">
           {folds.slice(0, 6).map((fold) => (
             <div key={fold.foldIndex} className="min-w-0" title={`${formatRange(fold.isRange)} / ${formatRange(fold.oosRange)}`}>
@@ -41,8 +37,8 @@ export function WalkForwardFolds({ walkForward }: { walkForward: ValidationWalkF
               <YAxis width={54} tick={{ fontSize: 10 }} />
               <Tooltip contentStyle={tooltipStyle} formatter={(value) => formatMetric(metricName, value)} />
               <Legend wrapperStyle={{ fontSize: 11 }} />
-              <Bar name="IS" dataKey="is" fill="var(--info)" radius={[3, 3, 0, 0]} />
-              <Bar name="OOS" dataKey="oos" fill="var(--success)" radius={[3, 3, 0, 0]} />
+              <Bar name="IS" dataKey="is" fill="var(--info)" radius={[3, 3, 0, 0]} isAnimationActive={false} />
+              <Bar name="OOS" dataKey="oos" fill="var(--success)" radius={[3, 3, 0, 0]} isAnimationActive={false} />
             </BarChart>
           </ResponsiveContainer>
         </div>
@@ -50,8 +46,8 @@ export function WalkForwardFolds({ walkForward }: { walkForward: ValidationWalkF
         <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
           {folds.map((fold) => <div key={fold.foldIndex} className="rounded-lg border px-3 py-2 text-xs"><div className="flex items-center justify-between gap-2"><span className="font-medium">Fold {fold.foldIndex + 1}</span><span className="font-mono text-muted-foreground">OOS {formatMetric(metricName, fold.oos[metricName])}</span></div><p className="mt-1 truncate font-mono text-[0.65rem] text-muted-foreground" title={formatParams(fold.params)}>{formatParams(fold.params)}</p></div>)}
         </div>
-      </CardContent>
-    </Card>
+      </div>
+    </ChartFrame>
   )
 }
 

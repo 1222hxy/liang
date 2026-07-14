@@ -2,20 +2,20 @@ import { ArrowLeft, Download, FileJson, RotateCcw, ShieldCheck, TrendingDown, Tr
 import { lazy, Suspense } from 'react'
 import { Link, useNavigate, useSearchParams } from 'react-router-dom'
 import { toast } from 'sonner'
+import { ChartFrame } from '@/components/charts/chart-frame'
 import type { ResearchCandle, ResearchCustomSeries, ResearchMarker } from '@/components/charts/research-candlestick-chart'
 import { PageHeader } from '@/components/layout/page-header'
 import { StatTile } from '@/components/layout/stat-tile'
 import { WorkspacePage } from '@/components/layout/workspace-page'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { saveDownload, useAnalysisRunQuery, useCreateValidationMutation, useExportAnalysisMutation } from '@/lib/api'
 import { formatDateTime, formatNumber, formatPercent } from '@/lib/format'
 import type { BacktestConfigSnapshot } from '@/types'
+import { ReportExecutionEvidence, ReportReproductionEvidence, ReportSummaryEvidence } from './report-evidence-sections'
 import { ReportPerformanceCharts } from './report-performance-charts'
-import { TradeAuditTable } from './trade-audit-table'
 import { ValidationPanel } from './validation/validation-panel'
 
 type Row = Record<string, unknown>
@@ -45,13 +45,10 @@ export function ReportDetailPage() {
   const data = report.data
   const summary = data?.summary
   const series = data?.series ?? {}
-  const equity = rows(series.equity)
-  const drawdown = rows(series.drawdown)
-  const pnl = rows(series.pnlDistribution)
-  const candles = rows(series.price).map((item) => ({ time: number(item.time), open: number(item.open), high: number(item.high), low: number(item.low), close: number(item.close) })).filter((item) => item.time && item.open) as ResearchCandle[]
+  const priceRows = rows(series.price)
+  const candles = priceRows.map((item) => ({ time: number(item.time), open: number(item.open), high: number(item.high), low: number(item.low), close: number(item.close) })).filter((item) => item.time && item.open) as ResearchCandle[]
   const markers = rows(series.markers).map((item) => ({ time: number(item.time), action: String(item.action || ''), label: String(item.label || ''), side: String(item.side || '') })).filter((item) => item.time) as ResearchMarker[]
   const customSeries = Object.entries(series.custom ?? {}).map(([name, points]) => ({ name, points: points.map((point) => ({ time: point.time, value: point.value })) })) as ResearchCustomSeries[]
-  const trades = data?.trades ?? []
   const strategyName = String(data?.strategy?.name || data?.strategy?.strategyName || '量化策略报告')
   const sourceSymbol = String(data?.source?.symbol || (Array.isArray(data?.source?.symbols) ? data.source.symbols.join(', ') : ''))
   const validationDisabledReason = l1ValidationReason(row(data?.configSnapshot?.dataset), data?.source)
@@ -109,19 +106,16 @@ export function ReportDetailPage() {
       </section>
 
       <Tabs defaultValue="performance" className="space-y-[var(--section-gap)]">
-        <TabsList className="max-w-full justify-start overflow-x-auto"><TabsTrigger value="performance">绩效</TabsTrigger><TabsTrigger value="price">价格与信号</TabsTrigger><TabsTrigger value="trades">成交审计</TabsTrigger><TabsTrigger value="validation">稳健性验证</TabsTrigger><TabsTrigger value="snapshot">参数快照</TabsTrigger></TabsList>
-        <TabsContent value="performance"><ReportPerformanceCharts equity={equity} drawdown={drawdown} pnl={pnl} /></TabsContent>
-        <TabsContent value="price"><Card className="shadow-none"><CardHeader className="border-b"><CardTitle className="text-sm">回测价格与策略标记</CardTitle><CardDescription>自定义研究序列显示在价格下方独立面板；仅用于只读报告回放。</CardDescription></CardHeader><CardContent>{candles.length ? <Suspense fallback={<div className="h-[390px] animate-pulse rounded-lg bg-muted" />}><ResearchCandlestickChart candles={candles} markers={markers} customSeries={customSeries} /></Suspense> : <Empty text="当前报告没有价格序列。" />}</CardContent></Card></TabsContent>
-        <TabsContent value="trades"><TradeAuditTable trades={trades} /></TabsContent>
+        <TabsList className="max-w-full justify-start overflow-x-auto" variant="line"><TabsTrigger value="overview">完整概览</TabsTrigger><TabsTrigger value="performance">绩效与风险</TabsTrigger><TabsTrigger value="price">价格与信号</TabsTrigger><TabsTrigger value="execution">成交与执行</TabsTrigger><TabsTrigger value="validation">稳健性验证</TabsTrigger><TabsTrigger value="raw">复现与原始</TabsTrigger></TabsList>
+        <TabsContent value="overview"><ReportSummaryEvidence summary={summary} /></TabsContent>
+        <TabsContent value="performance"><ReportPerformanceCharts series={series as Record<string, unknown>} /></TabsContent>
+        <TabsContent value="price"><ChartFrame title="回测价格与策略标记" description="自定义研究序列显示在价格下方独立面板；仅用于只读报告回放。" data={priceRows} preferredColumns={['time', 'open', 'high', 'low', 'close', 'volume']}><Suspense fallback={<div className="h-[390px] animate-pulse rounded-lg bg-muted" />}><ResearchCandlestickChart candles={candles} markers={markers} customSeries={customSeries} /></Suspense></ChartFrame></TabsContent>
+        <TabsContent value="execution"><ReportExecutionEvidence report={data} /></TabsContent>
         <TabsContent value="validation"><ValidationPanel validation={data.validation} onRun={runValidation} isRunning={validationTask.isPending} disabledReason={validationDisabledReason} /></TabsContent>
-        <TabsContent value="snapshot"><Card className="shadow-none"><CardHeader className="border-b"><CardTitle className="text-sm">实验参数快照</CardTitle><CardDescription>用于复现本次研究，不包含浏览器凭据。</CardDescription></CardHeader><CardContent><pre className="max-h-[36rem] overflow-auto rounded-lg border bg-muted/35 p-[var(--card-padding)] font-mono text-xs leading-5">{JSON.stringify(data.configSnapshot, null, 2)}</pre></CardContent></Card></TabsContent>
+        <TabsContent value="raw"><ReportReproductionEvidence report={data} /></TabsContent>
       </Tabs>
     </WorkspacePage>
   )
-}
-
-function Empty({ text }: { text: string }) {
-  return <div className="py-16 text-center text-sm text-muted-foreground">{text}</div>
 }
 
 function l1ValidationReason(dataset: Record<string, unknown> | undefined, source: Record<string, unknown> | undefined) {

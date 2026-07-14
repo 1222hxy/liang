@@ -1,4 +1,4 @@
-import type { RiskWorkspaceResponse } from '@/schemas/risk'
+import type { RawRiskReport, RiskWorkspaceResponse } from '@/schemas/risk'
 
 export const riskWorkspaceFixture: RiskWorkspaceResponse = {
   schemaVersion: 1,
@@ -71,4 +71,36 @@ export const riskWorkspaceFixture: RiskWorkspaceResponse = {
     stateEvents: [{ sequence: 1, snapshotId: 'gate-snapshot-1', previousDynamicLevel: null, dynamicLevel: 'DELEVERAGE', previousDisasterState: null, disasterState: 'CLEAR', dynamicMultiplier: '0.1', reasonCodes: ['risk.drawdown.deleverage'], occurredAtMs: 1_704_067_200_000 }],
     backendApproximations: ['bar_intrabar_path_modeled', 'bar_liquidity_modeled'],
   },
+}
+
+export const rawRiskReportFixture: RawRiskReport = {
+  schema: 'liang.risk.report',
+  schemaVersion: 1,
+  reportId: 'risk-report-fixture',
+  runId: 'gate-run-1',
+  activationStatus: 'staged',
+  generatedAtMs: 1_704_067_200_100,
+  backendApproximations: ['bar_intrabar_path_modeled', 'bar_liquidity_modeled'],
+  budgetSnapshots: riskWorkspaceFixture.report?.budgets || [],
+  decisions: [{
+    sequence: 2,
+    publishedAtMs: 1_704_067_200_011,
+    reservationEventId: 'event-clip',
+    intent: { auditReason: 'strategy-signal', intentId: 'intent-clip', strategyId: 'alpha', symbol: 'BTCUSDT' },
+    decision: {
+      contract_type: 'RiskDecision', schema: 'liang.risk', schema_version: 1,
+      payload: {
+        approved_quantity: '6', approved_risk_amount: '600', decided_at_ms: 1_704_067_200_011,
+        decision_id: 'decision-clip', decisive_rule_id: 'gate.dynamic-budget', intent_id: 'intent-clip',
+        outcome: 'CLIP', requested_quantity: '10', requested_risk_amount: '1000', strategy_id: 'alpha', symbol: 'BTCUSDT',
+        rule_results: [{ rule_id: 'gate.dynamic-budget', observed_value: '10', threshold_value: '6', triggered: true }],
+      },
+    },
+  }],
+  ledgerEvents: [{ ledgerSequence: 1, occurredAtMs: 1_704_067_200_011, eventType: 'RESERVED', eventId: 'event-clip', recordType: 'reservation', decision: { payload: { decision_id: 'decision-clip' } } }],
+  policySnapshot: { contract_type: 'RiskPolicy', schema: 'liang.risk', schema_version: 1, payload: { policy_id: 'gate-policy', policy_version: 'gate-v1', model_version: 'risk-kernel-r1', risk_currency: 'USDT', budgets: { account_risk_budget_amount: '1000' }, hard_limits: { max_leverage_multiple: '20' } } },
+  reservations: [{ contract_type: 'RiskReservation', schema: 'liang.risk', schema_version: 1, payload: { reservation_id: 'reservation-clip', decision_id: 'decision-clip', engine_order_id: 'engine-clip', status: 'HELD', held_risk_amount: '600', remaining_quantity: '6', updated_at_ms: 1_704_067_200_011 } }],
+  riskSnapshots: [{ contract_type: 'RiskSnapshot', schema: 'liang.risk', schema_version: 1, payload: { snapshot_id: 'gate-snapshot-1', backend: 'BAR', generated_at_ms: 1_704_067_200_000, recovery_epoch: 0, reconciliation_id: 'reconcile-1', account: { equity_amount: '10000' }, data_quality: { status: 'HEALTHY' } } }],
+  stateEvents: riskWorkspaceFixture.report?.stateEvents || [],
+  summary: riskWorkspaceFixture.report?.summary || {},
 }

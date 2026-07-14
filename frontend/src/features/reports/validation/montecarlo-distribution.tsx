@@ -1,7 +1,8 @@
 import { useState } from 'react'
 import { Bar, BarChart, CartesianGrid, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
+import { ChartFrame } from '@/components/charts/chart-frame'
+import { SectionToolbar } from '@/components/layout/section-toolbar'
 import { Badge } from '@/components/ui/badge'
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { formatNumber, formatPercent } from '@/lib/format'
 import { validationQuantilesSchema } from '@/schemas'
@@ -23,34 +24,21 @@ export function MonteCarloDistribution({ monteCarlo }: { monteCarlo: NonNullable
   })) : []
 
   return (
-    <Card className="shadow-none">
-      <CardHeader className="border-b">
-        <div className="flex flex-wrap items-start justify-between gap-3">
-          <div><CardTitle className="text-sm">Monte Carlo 分布</CardTitle><CardDescription className="mt-1">重采样结果只展示后端返回的真实分位数与直方图。</CardDescription></div>
-          <div className="flex flex-wrap gap-2"><Badge variant="outline">seed {monteCarlo.seed ?? '—'}</Badge><Badge variant="outline">{monteCarlo.iterations ?? '—'} 次</Badge></div>
-        </div>
-      </CardHeader>
-      <CardContent className="space-y-4">
-        <div className="flex flex-col gap-2 sm:flex-row">
-          <Select value={methodName} onValueChange={(value) => { setMethodName(value); setMetricName(distributionMetrics(monteCarlo.methods[value])[0] || '') }}><SelectTrigger className="sm:w-56" aria-label="Monte Carlo 方法"><SelectValue /></SelectTrigger><SelectContent>{methodNames.map((name) => <SelectItem key={name} value={name}>{methodLabel(name)}</SelectItem>)}</SelectContent></Select>
-          <Select value={activeMetric} onValueChange={setMetricName}><SelectTrigger className="sm:w-48" aria-label="Monte Carlo 指标"><SelectValue /></SelectTrigger><SelectContent>{metricNames.map((name) => <SelectItem key={name} value={name}>{metricLabel(name)}</SelectItem>)}</SelectContent></Select>
-        </div>
+    <section className="space-y-3">
+      <SectionToolbar title="Monte Carlo 分布" description="重采样结果只展示后端返回的真实分位数与直方图。" actions={<div className="flex flex-wrap gap-2"><Badge variant="outline">seed {monteCarlo.seed ?? '—'}</Badge><Badge variant="outline">{monteCarlo.iterations ?? '—'} 次</Badge></div>} />
+      <div className="flex flex-col gap-2 sm:flex-row">
+        <Select value={methodName} onValueChange={(value) => { setMethodName(value); setMetricName(distributionMetrics(monteCarlo.methods[value])[0] || '') }}><SelectTrigger className="sm:w-56" aria-label="Monte Carlo 方法"><SelectValue /></SelectTrigger><SelectContent>{methodNames.map((name) => <SelectItem key={name} value={name}>{methodLabel(name)}</SelectItem>)}</SelectContent></Select>
+        <Select value={activeMetric} onValueChange={setMetricName}><SelectTrigger className="sm:w-48" aria-label="Monte Carlo 指标"><SelectValue /></SelectTrigger><SelectContent>{metricNames.map((name) => <SelectItem key={name} value={name}>{metricLabel(name)}</SelectItem>)}</SelectContent></Select>
+      </div>
 
-        {quantiles.success ? (
-          <dl className="grid grid-cols-3 divide-x rounded-lg border">
-            <Quantile label="P05" value={formatDistributionMetric(activeMetric, quantiles.data.p05)} />
-            <Quantile label="P50" value={formatDistributionMetric(activeMetric, quantiles.data.p50)} />
-            <Quantile label="P95" value={formatDistributionMetric(activeMetric, quantiles.data.p95)} />
-          </dl>
-        ) : null}
+      {quantiles.success ? <dl className="grid grid-cols-3 divide-x rounded-lg border bg-card"><Quantile label="P05" value={formatDistributionMetric(activeMetric, quantiles.data.p05)} /><Quantile label="P50" value={formatDistributionMetric(activeMetric, quantiles.data.p50)} /><Quantile label="P95" value={formatDistributionMetric(activeMetric, quantiles.data.p95)} /></dl> : null}
 
-        {chartData.length ? (
-          <div className="h-64" aria-label="Monte Carlo 直方图">
-            <ResponsiveContainer width="100%" height="100%"><BarChart data={chartData}><CartesianGrid stroke="var(--border)" strokeDasharray="3 3" vertical={false} /><XAxis dataKey="value" type="number" domain={['dataMin', 'dataMax']} tick={{ fontSize: 10 }} tickFormatter={(value) => formatDistributionMetric(activeMetric, value)} /><YAxis allowDecimals={false} width={42} tick={{ fontSize: 10 }} /><Tooltip contentStyle={tooltipStyle} labelFormatter={(value) => formatDistributionMetric(activeMetric, value)} formatter={(value) => [formatNumber(value, 0), '样本数']} /><Bar dataKey="count" fill="var(--info)" radius={[3, 3, 0, 0]} />{quantiles.success && quantiles.data.p05 != null ? <ReferenceLine x={quantiles.data.p05} stroke="var(--warning)" strokeDasharray="3 3" /> : null}{quantiles.success && quantiles.data.p50 != null ? <ReferenceLine x={quantiles.data.p50} stroke="var(--foreground)" /> : null}{quantiles.success && quantiles.data.p95 != null ? <ReferenceLine x={quantiles.data.p95} stroke="var(--success)" strokeDasharray="3 3" /> : null}</BarChart></ResponsiveContainer>
-          </div>
-        ) : <p className="py-8 text-center text-xs text-muted-foreground">当前方法没有返回 {metricLabel(activeMetric)} 直方图。</p>}
-      </CardContent>
-    </Card>
+      <ChartFrame title={`${methodLabel(methodName)} · ${metricLabel(activeMetric)}`} description="柱表示后端直方图样本数；参考线分别为 P05、P50 与 P95。" data={chartData} preferredColumns={['value', 'count']}>
+        <div className="h-64" aria-label="Monte Carlo 直方图">
+          <ResponsiveContainer width="100%" height="100%"><BarChart data={chartData}><CartesianGrid stroke="var(--border)" strokeDasharray="3 3" vertical={false} /><XAxis dataKey="value" type="number" domain={['dataMin', 'dataMax']} tick={{ fontSize: 10 }} tickFormatter={(value) => formatDistributionMetric(activeMetric, value)} /><YAxis allowDecimals={false} width={42} tick={{ fontSize: 10 }} /><Tooltip contentStyle={tooltipStyle} labelFormatter={(value) => formatDistributionMetric(activeMetric, value)} formatter={(value) => [formatNumber(value, 0), '样本数']} /><Bar dataKey="count" fill="var(--info)" radius={[3, 3, 0, 0]} isAnimationActive={false} />{quantiles.success && quantiles.data.p05 != null ? <ReferenceLine x={quantiles.data.p05} stroke="var(--warning)" strokeDasharray="3 3" /> : null}{quantiles.success && quantiles.data.p50 != null ? <ReferenceLine x={quantiles.data.p50} stroke="var(--foreground)" /> : null}{quantiles.success && quantiles.data.p95 != null ? <ReferenceLine x={quantiles.data.p95} stroke="var(--success)" strokeDasharray="3 3" /> : null}</BarChart></ResponsiveContainer>
+        </div>
+      </ChartFrame>
+    </section>
   )
 }
 

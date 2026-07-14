@@ -1,16 +1,20 @@
-import { ArrowLeft, Ban, CheckCircle2, FileChartColumn, LoaderCircle, Radio, TerminalSquare, WifiOff, XCircle } from 'lucide-react'
+import { ArrowLeft, Ban, CheckCircle2, FileChartColumn, LoaderCircle, Radio, WifiOff, XCircle } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { Line, LineChart, ResponsiveContainer, Tooltip, YAxis } from 'recharts'
 import { toast } from 'sonner'
+import { ChartFrame } from '@/components/charts/chart-frame'
+import { EvidenceInspector } from '@/components/evidence/evidence-inspector'
+import { EvidenceTable } from '@/components/evidence/evidence-table'
 import { PageHeader } from '@/components/layout/page-header'
+import { SectionToolbar } from '@/components/layout/section-toolbar'
 import { WorkspacePage } from '@/components/layout/workspace-page'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Progress } from '@/components/ui/progress'
-import { ScrollArea } from '@/components/ui/scroll-area'
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { backtestEventKey, watchBacktestEvents, useBacktestStatusQuery, useCancelBacktestMutation } from '@/lib/api'
 import type { BacktestStreamState } from '@/lib/api'
 import { formatNumber, formatPercent, statusLabel } from '@/lib/format'
@@ -32,6 +36,7 @@ export function ExperimentTaskPage() {
   const cancelTask = useCancelBacktestMutation()
   const [events, setEvents] = useState<BacktestEvent[]>([])
   const [metrics, setMetrics] = useState<BacktestMetricEvent[]>([])
+  const [receivedEvents, setReceivedEvents] = useState(0)
   const [connection, setConnection] = useState<ConnectionState>({ attempt: 0, phase: 'idle' })
   const statusRef = useRef(current?.status)
 
@@ -42,9 +47,11 @@ export function ExperimentTaskPage() {
     const controller = new AbortController()
     setEvents([])
     setMetrics([])
+    setReceivedEvents(0)
     void watchBacktestEvents(taskId, {
       isTerminal: () => terminal.has(statusRef.current || ''),
       onEvent: (event) => {
+        setReceivedEvents((count) => count + 1)
         setEvents((items) => appendCapped(items, event, maxEvents))
         if (isMetricEvent(event)) setMetrics((items) => appendCapped(items, event, maxMetricPoints))
         if (event.type === 'completed' || event.type === 'error') void refetch()
@@ -72,6 +79,7 @@ export function ExperimentTaskPage() {
   const isTerminal = terminal.has(current?.status || '')
   const progress = Math.max(0, Math.min(100, current?.progress ?? 0))
   const connectionPresentation = streamPresentation(connection, isTerminal)
+  const droppedEvents = Math.max(0, receivedEvents - events.length)
 
   return (
     <WorkspacePage>
@@ -110,23 +118,26 @@ export function ExperimentTaskPage() {
           <CardContent className="space-y-3 text-xs">
             <div className="flex items-center justify-between gap-3"><span className="text-muted-foreground">状态</span><Badge variant="outline" className={connectionPresentation.className}>{connectionPresentation.label}</Badge></div>
             <div className="flex items-center justify-between gap-3"><span className="text-muted-foreground">重连次数</span><span className="numeric font-medium">{connection.attempt}</span></div>
+            <div className="flex items-center justify-between gap-3"><span className="text-muted-foreground">接收事件</span><span className="numeric font-medium">{receivedEvents}</span></div>
             <div className="flex items-center justify-between gap-3"><span className="text-muted-foreground">保留事件</span><span className="numeric font-medium">{events.length} / {maxEvents}</span></div>
+            <div className="flex items-center justify-between gap-3"><span className="text-muted-foreground">已截断</span><span className={`numeric font-medium ${droppedEvents ? 'text-warning' : ''}`}>{droppedEvents}</span></div>
             <p className="border-t pt-3 leading-5 text-muted-foreground">断流后指数退避重连，并先补读服务端任务状态。</p>
           </CardContent>
         </Card>
       </section>
 
-      <Card className="shadow-none">
-        <CardHeader className="border-b"><CardTitle className="text-sm">实时研究指标</CardTitle><CardDescription>最近 {maxMetricPoints} 个 metric 事件；权益与回撤分别自适应刻度。</CardDescription></CardHeader>
-        <CardContent>
-          {metrics.length ? <MetricSparklines metrics={metrics} /> : <p className="py-8 text-center text-xs text-muted-foreground">等待服务端发送权益与回撤指标…</p>}
-        </CardContent>
-      </Card>
+      <section className="space-y-3">
+        <SectionToolbar title="实时研究指标" description={`最近 ${maxMetricPoints} 个 metric 事件；权益与回撤分别自适应刻度。`} />
+        {metrics.length ? <MetricSparklines metrics={metrics} /> : <div className="grid h-40 place-items-center rounded-lg border border-dashed text-xs text-muted-foreground">等待服务端发送权益与回撤指标…</div>}
+      </section>
 
-      <Card className="overflow-hidden border-code-foreground/10 bg-code-surface text-code-foreground shadow-none">
-        <CardHeader className="border-b border-code-foreground/10"><div className="flex items-center justify-between gap-3"><div><CardTitle className="flex items-center gap-2 text-sm text-inherit"><TerminalSquare className="size-4 text-code-accent" />任务事件</CardTitle><CardDescription className="text-code-muted">去重后的 SSE 日志、进度、成交与指标事件</CardDescription></div><Badge variant="outline" className="border-code-foreground/20 text-code-muted">{events.length}</Badge></div></CardHeader>
-        <CardContent className="p-0"><ScrollArea className="h-72"><div className="space-y-1 p-4 font-mono text-xs leading-5">{events.length ? events.map((event) => <div key={backtestEventKey(event)} className="grid grid-cols-[4.5rem_5rem_minmax(0,1fr)] gap-2"><span className="text-code-muted/70">{String(event.timestamp || '').slice(11, 19) || '—'}</span><span className="text-code-accent">{event.type}</span><span className="break-words text-code-foreground/80">{eventMessage(event)}</span></div>) : <p className="text-code-muted">等待任务事件…</p>}</div></ScrollArea></CardContent>
-      </Card>
+      {droppedEvents ? <Alert className="border-warning/45 bg-warning/5"><WifiOff className="size-4 text-warning" /><AlertTitle>任务事件已截断</AlertTitle><AlertDescription>本次页面会话已接收 {receivedEvents} 条事件，当前保留最近 {events.length} 条，共 {droppedEvents} 条较早事件不再驻留浏览器内存。</AlertDescription></Alert> : null}
+
+      <Tabs defaultValue="events" className="space-y-3">
+        <TabsList variant="line"><TabsTrigger value="events">结构化事件</TabsTrigger><TabsTrigger value="status">原始任务状态</TabsTrigger></TabsList>
+        <TabsContent value="events"><EvidenceTable title="任务事件" description="去重后的 SSE 日志、进度、成交与指标事件；最新事件优先" records={events.slice().reverse().map((event) => ({ ...event, summary: 'message' in event ? undefined : eventMessage(event), eventKey: backtestEventKey(event) }))} preferredColumns={['timestamp', 'type', 'message', 'summary', 'progress', 'equity']} /></TabsContent>
+        <TabsContent value="status"><EvidenceInspector data={current || { backtestId: taskId, status: 'unknown' }} label="任务状态响应" defaultExpandedDepth={2} /></TabsContent>
+      </Tabs>
     </WorkspacePage>
   )
 }
@@ -139,7 +150,7 @@ function MetricSparklines({ metrics }: { metrics: BacktestMetricEvent[] }) {
   const data = metrics.map((metric, index) => ({ ...metric, index }))
   const latest = metrics.at(-1)
   return (
-    <div className="grid gap-4 sm:grid-cols-2">
+    <div className="grid gap-[var(--section-gap)] sm:grid-cols-2">
       <MetricSparkline data={data} dataKey="equity" color="var(--success)" label="权益" value={formatNumber(latest?.equity, 2)} />
       <MetricSparkline data={data} dataKey="maxDrawdownPercent" color="var(--destructive)" label="最大回撤" value={formatPercent(latest?.maxDrawdownPercent)} />
     </div>
@@ -148,12 +159,9 @@ function MetricSparklines({ metrics }: { metrics: BacktestMetricEvent[] }) {
 
 function MetricSparkline({ color, data, dataKey, label, value }: { color: string; data: Array<Record<string, number | string | null | undefined>>; dataKey: string; label: string; value: string }) {
   return (
-    <div className="rounded-lg border p-3">
-      <div className="mb-2 flex items-center justify-between text-xs"><span className="text-muted-foreground">{label}</span><span className="numeric font-medium">{value}</span></div>
-      <div className="h-24" aria-label={`${label}实时曲线`}>
-        <ResponsiveContainer width="100%" height="100%"><LineChart data={data}><YAxis hide domain={['auto', 'auto']} /><Tooltip formatter={(number) => formatNumber(number, 4)} labelFormatter={() => label} /><Line type="monotone" dataKey={dataKey} stroke={color} strokeWidth={1.5} dot={false} isAnimationActive={false} /></LineChart></ResponsiveContainer>
-      </div>
-    </div>
+    <ChartFrame title={`${label}实时曲线`} description={`当前值 ${value}`} data={data} preferredColumns={['timestamp', dataKey]}>
+      <ResponsiveContainer width="100%" height={160}><LineChart data={data}><YAxis hide domain={['auto', 'auto']} /><Tooltip formatter={(number) => formatNumber(number, 4)} labelFormatter={() => label} /><Line type="monotone" dataKey={dataKey} stroke={color} strokeWidth={1.5} dot={false} isAnimationActive={false} /></LineChart></ResponsiveContainer>
+    </ChartFrame>
   )
 }
 

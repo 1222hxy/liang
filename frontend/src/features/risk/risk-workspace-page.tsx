@@ -3,12 +3,15 @@ import {
   AlertTriangle,
   Ban,
   CircleGauge,
+  FileSearch,
+  History,
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
   Split,
   WalletCards,
 } from 'lucide-react'
+import { Link } from 'react-router-dom'
 import { PageHeader } from '@/components/layout/page-header'
 import { SectionToolbar } from '@/components/layout/section-toolbar'
 import { StatTile } from '@/components/layout/stat-tile'
@@ -20,12 +23,14 @@ import { Card, CardContent } from '@/components/ui/card'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
-import { useRiskWorkspaceQuery } from '@/lib/api'
+import { useRiskReportsQuery, useRiskWorkspaceQuery } from '@/lib/api'
 import { formatDateTime, formatNumber, formatPercent } from '@/lib/format'
 import type { RiskDecisionView, RiskWorkspaceReport } from '@/schemas/risk'
 
 export function RiskWorkspacePage() {
   const workspace = useRiskWorkspaceQuery()
+  const reports = useRiskReportsQuery()
+  const latestReport = reports.data?.reports[0]
 
   if (workspace.isLoading) return <RiskWorkspaceLoading />
 
@@ -34,11 +39,7 @@ export function RiskWorkspacePage() {
       <PageHeader
         title="风险工作区"
         meta={workspace.data?.report ? `报告 ${workspace.data.report.reportId} · ${formatDateTime(workspace.data.report.generatedAtMs)}` : undefined}
-        actions={(
-          <Button variant="outline" size="icon" onClick={() => workspace.refetch()} disabled={workspace.isFetching} aria-label="刷新风险证据" title="刷新风险证据">
-            <RefreshCw className={workspace.isFetching ? 'size-4 animate-spin' : 'size-4'} />
-          </Button>
-        )}
+        actions={<>{latestReport ? <Button variant="outline" asChild><Link to={`/risk/reports/detail?path=${encodeURIComponent(latestReport.path)}`}><FileSearch className="size-4" />完整风险报告</Link></Button> : null}<Button variant="outline" size="icon" onClick={() => { void workspace.refetch(); void reports.refetch() }} disabled={workspace.isFetching || reports.isFetching} aria-label="刷新风险证据" title="刷新风险证据"><RefreshCw className={workspace.isFetching || reports.isFetching ? 'size-4 animate-spin' : 'size-4'} /></Button></>}
       />
 
       {workspace.error ? (
@@ -50,7 +51,22 @@ export function RiskWorkspacePage() {
       ) : (
         <RiskWorkspaceContent report={workspace.data.report} activationStatus={workspace.data.activationStatus} />
       )}
+      {reports.data?.reports.length ? <RiskReportArchive reports={reports.data.reports} /> : null}
     </WorkspacePage>
+  )
+}
+
+function RiskReportArchive({ reports }: { reports: Array<{ activationStatus: 'active' | 'staged'; clipCount: number; generatedAtMs: number; path: string; rejectCount: number; reportId: string; runId: string; totalDecisions: number }> }) {
+  return (
+    <section className="min-w-0 space-y-3">
+      <SectionToolbar title="风险证据档案" description={`${reports.length} 份不可变报告`} actions={<History className="size-4 text-muted-foreground" />} />
+      <div className="overflow-hidden rounded-lg border bg-card">
+        <Table aria-label="风险证据档案">
+          <TableHeader><TableRow className="hover:bg-transparent"><TableHead>报告 / 运行</TableHead><TableHead>生成时间</TableHead><TableHead>阶段</TableHead><TableHead className="text-right">决定</TableHead><TableHead className="text-right">缩量 / 拒绝</TableHead><TableHead className="w-12" /></TableRow></TableHeader>
+          <TableBody>{reports.map((report) => <TableRow key={report.path}><TableCell><p className="font-mono text-xs font-medium">{report.reportId}</p><p className="mt-0.5 font-mono text-[0.65rem] text-muted-foreground">{report.runId}</p></TableCell><TableCell className="numeric text-xs">{formatDateTime(report.generatedAtMs)}</TableCell><TableCell><Badge variant={report.activationStatus === 'active' ? 'default' : 'outline'}>{report.activationStatus === 'active' ? '已激活' : '验证中'}</Badge></TableCell><TableCell className="numeric text-right">{report.totalDecisions}</TableCell><TableCell className="numeric text-right">{report.clipCount} / {report.rejectCount}</TableCell><TableCell><Button variant="ghost" size="icon-sm" asChild><Link to={`/risk/reports/detail?path=${encodeURIComponent(report.path)}`} aria-label={`打开风险报告 ${report.reportId}`}><FileSearch className="size-3.5" /></Link></Button></TableCell></TableRow>)}</TableBody>
+        </Table>
+      </div>
+    </section>
   )
 }
 

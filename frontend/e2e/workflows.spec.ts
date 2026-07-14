@@ -42,7 +42,7 @@ test('回测向导提交真实快照并进入统一任务详情', async ({ page,
   expect(api.createdBodies[0]).toMatchObject({
     name: 'E2E 紧凑工作台实验',
     configSnapshot: {
-      dataset: { dataSource: 'mock', symbol: 'BTCUSDT' },
+      dataset: { dataSource: 'warehouse', symbol: 'BTCUSDT' },
       execution: { matchingMode: 'bar' },
       strategy: { strategyId: 'alpha-momentum' },
     },

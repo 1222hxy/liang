@@ -133,6 +133,44 @@ export const riskWorkspaceResponseSchema = z.object({
   }
 })
 
+export const riskReportListItemSchema = z.object({
+  reportId: z.string(),
+  runId: z.string(),
+  activationStatus: z.enum(['staged', 'active']),
+  generatedAtMs: z.number().int().nonnegative(),
+  path: z.string(),
+  totalDecisions: z.number().int().nonnegative(),
+  clipCount: z.number().int().nonnegative(),
+  rejectCount: z.number().int().nonnegative(),
+}).catchall(z.unknown())
+
+export const riskReportsResponseSchema = z.object({
+  schemaVersion: z.literal(1),
+  reports: z.array(riskReportListItemSchema),
+}).catchall(z.unknown())
+
+const rawRiskObjectSchema = z.record(z.string(), z.unknown())
+
+export const rawRiskReportSchema = z.object({
+  schema: z.string(),
+  schemaVersion: z.number().int().positive(),
+  reportId: z.string(),
+  runId: z.string(),
+  activationStatus: z.enum(['staged', 'active']),
+  generatedAtMs: z.number().int().nonnegative(),
+  backendApproximations: z.array(z.string()).default([]),
+  budgetSnapshots: z.array(rawRiskObjectSchema).default([]),
+  decisions: z.array(rawRiskObjectSchema).default([]),
+  ledgerEvents: z.array(rawRiskObjectSchema).default([]),
+  policySnapshot: rawRiskObjectSchema,
+  reservations: z.array(rawRiskObjectSchema).default([]),
+  riskSnapshots: z.array(rawRiskObjectSchema).default([]),
+  stateEvents: z.array(rawRiskObjectSchema).default([]),
+  summary: rawRiskObjectSchema,
+}).catchall(z.unknown())
+
 export type RiskWorkspaceResponse = z.infer<typeof riskWorkspaceResponseSchema>
 export type RiskWorkspaceReport = z.infer<typeof riskWorkspaceReportSchema>
 export type RiskDecisionView = z.infer<typeof riskDecisionViewSchema>
+export type RiskReportListItem = z.infer<typeof riskReportListItemSchema>
+export type RawRiskReport = z.infer<typeof rawRiskReportSchema>

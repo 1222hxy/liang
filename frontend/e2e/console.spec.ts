@@ -7,6 +7,7 @@ const workspaceRoutes = [
   ['data', '数据中心'],
   ['tasks', '任务中心'],
   ['reports', '报告中心'],
+  ['risk', '风险工作区'],
   ['settings', '系统设置'],
   ['themes', '主题中心'],
 ] as const

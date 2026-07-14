@@ -25,7 +25,7 @@ vi.mock('@/components/charts/research-candlestick-chart', () => ({
 
 vi.mock('recharts', () => {
   const Container = ({ children }: { children?: React.ReactNode }) => <div>{children}</div>
-  return { Area: () => null, AreaChart: Container, Bar: Container, BarChart: Container, CartesianGrid: () => null, Cell: () => null, Line: () => null, LineChart: Container, ResponsiveContainer: Container, Tooltip: () => null, XAxis: () => null, YAxis: () => null }
+  return { Area: () => null, AreaChart: Container, Bar: Container, BarChart: Container, CartesianGrid: () => null, Cell: () => null, Legend: () => null, Line: () => null, LineChart: Container, ResponsiveContainer: Container, Tooltip: () => null, XAxis: () => null, YAxis: () => null }
 })
 
 describe('ReportDetailPage', () => {
@@ -36,12 +36,14 @@ describe('ReportDetailPage', () => {
     mocks.useAnalysisRunQuery.mockReturnValue({
       data: {
         configSnapshot: { dataset: { dataSource: 'mock' }, strategy: { strategyId: 'alpha' } },
+        costAudit: { totalFees: 2, totalSlippageCost: 1, warnings: ['cost ratio elevated'] },
+        engineOrders: [{ engineOrderId: 'engine-1', clientOrderId: 'client-1', side: 'BUY', requestedQuantity: 1, quantity: 1 }],
         generatedAt: '2026-07-12T10:00:00Z',
         reportId: 'report-1',
-        series: { custom: { signal: [{ time: 1_700_000_000, value: 0.5 }] }, drawdown: [{ time: 1_700_000_000, value: -0.01 }], equity: [{ time: 1_700_000_000, value: 10_000 }, { time: 1_700_003_600, value: 10_100 }], pnlDistribution: [{ tradeId: 1, pnl: 10 }], price: [{ time: 1_700_000_000, open: 100, high: 102, low: 99, close: 101 }] },
+        series: { custom: { signal: [{ time: 1_700_000_000, value: 0.5 }] }, drawdown: [{ time: 1_700_000_000, value: -0.01 }], equity: [{ time: 1_700_000_000, value: 10_000 }, { time: 1_700_003_600, value: 10_100 }], equityComparison: [{ time: 1_700_000_000, grossEquity: 10_010, netEquity: 10_000 }], exposure: [{ time: 1_700_000_000, value: 0.5 }], leverage: [{ time: 1_700_000_000, value: 2 }], monthlyReturns: [{ month: '2026-07', returnPct: 0.01 }], pnlDistribution: [{ tradeId: 1, pnl: 10 }], price: [{ time: 1_700_000_000, open: 100, high: 102, low: 99, close: 101 }] },
         source: { interval: '1h', symbol: 'BTCUSDT' },
         strategy: { id: 'alpha', name: 'Alpha Strategy' },
-        summary: { finalCapital: 10_100, initialCapital: 10_000, maxDrawdown: 0.01, totalReturn: 0.01, tradeCount: 1, winRate: 1 },
+        summary: { annualizedReturn: 0.12, finalCapital: 10_100, initialCapital: 10_000, maxDrawdown: 0.01, sharpeRatio: 1.4, totalReturn: 0.01, tradeCount: 1, winRate: 1 },
         trades: [],
         validation: { overfitting: { pbo: 0.2 } },
       },
@@ -67,6 +69,18 @@ describe('ReportDetailPage', () => {
   it('blocks the unsupported L1-to-bar-validation path', () => {
     expect(reportDetailInternals.l1ValidationReason({ dataSource: 'l1-parquet' }, {})).toContain('暂不支持')
     expect(reportDetailInternals.l1ValidationReason({}, { mode: 'l1-observed-replay' })).toContain('暂不支持')
+  })
+
+  it('shows complete summary metrics and execution evidence records', async () => {
+    const user = userEvent.setup()
+    render(<TooltipProvider><MemoryRouter initialEntries={['/reports/detail?path=report.json']}><Routes><Route path="/reports/detail" element={<ReportDetailPage />} /></Routes></MemoryRouter></TooltipProvider>)
+    await user.click(screen.getByRole('tab', { name: '完整概览' }))
+    expect(screen.getByText('年化收益')).toBeInTheDocument()
+    expect(screen.getByText('Sharpe')).toBeInTheDocument()
+    await user.click(screen.getByRole('tab', { name: '成交与执行' }))
+    await user.click(screen.getByRole('tab', { name: /引擎订单/ }))
+    expect(screen.getByText('engine-1')).toBeInTheDocument()
+    expect(screen.getByRole('region', { name: '完整成本审计' })).toBeInTheDocument()
   })
 
   it('opens the experiment wizard with the report snapshot in route state', async () => {

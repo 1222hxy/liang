@@ -1,6 +1,5 @@
 import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip as ChartTooltip, XAxis, YAxis } from 'recharts'
-import { Badge } from '@/components/ui/badge'
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
+import { ChartFrame } from '@/components/charts/chart-frame'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { formatNumber } from '@/lib/format'
 import type { ValidationParamSensitivity } from '@/schemas'
@@ -9,19 +8,13 @@ export function ParameterHeatmap({ sensitivity }: { sensitivity: ValidationParam
   if (!sensitivity.grid.length) return null
   const axes = sensitivity.axes
   const maximum = Math.max(...sensitivity.grid.map((cell) => Math.abs(cell.value ?? 0)), 1e-12)
+  const tableData = sensitivity.grid.map((cell) => ({ ...cell.params, coords: cell.coords, value: cell.value }))
 
   return (
-    <Card className="shadow-none">
-      <CardHeader className="border-b">
-        <div className="flex flex-wrap items-start justify-between gap-3">
-          <div><CardTitle className="text-sm">参数敏感性</CardTitle><CardDescription className="mt-1">{axes.length ? axes.join(' × ') : '参数网格'} · 指标 {sensitivity.metric || 'score'}</CardDescription></div>
-          {sensitivity.plateauScore == null ? null : <Badge variant="outline">高原评分 {formatNumber(sensitivity.plateauScore, 3)}</Badge>}
-        </div>
-      </CardHeader>
-      <CardContent>
+    <ChartFrame title="参数敏感性" description={`${axes.length ? axes.join(' × ') : '参数网格'} · 指标 ${sensitivity.metric || 'score'}${sensitivity.plateauScore == null ? '' : ` · 高原评分 ${formatNumber(sensitivity.plateauScore, 3)}`}`} data={tableData} preferredColumns={[...axes, 'value', 'coords']}>
         {axes.length <= 1 ? (
           <div className="h-64" aria-label="单参数敏感性图">
-            <ResponsiveContainer width="100%" height="100%"><BarChart data={sensitivity.grid.map((cell) => ({ label: formatParams(cell.params), value: cell.value ?? 0 }))}><CartesianGrid stroke="var(--border)" strokeDasharray="3 3" vertical={false} /><XAxis dataKey="label" tick={{ fontSize: 10 }} /><YAxis width={54} tick={{ fontSize: 10 }} /><ChartTooltip contentStyle={chartTooltipStyle} formatter={(value) => formatNumber(value, 4)} /><Bar dataKey="value" fill="var(--info)" radius={[3, 3, 0, 0]} /></BarChart></ResponsiveContainer>
+            <ResponsiveContainer width="100%" height="100%"><BarChart data={sensitivity.grid.map((cell) => ({ label: formatParams(cell.params), value: cell.value ?? 0 }))}><CartesianGrid stroke="var(--border)" strokeDasharray="3 3" vertical={false} /><XAxis dataKey="label" tick={{ fontSize: 10 }} /><YAxis width={54} tick={{ fontSize: 10 }} /><ChartTooltip contentStyle={chartTooltipStyle} formatter={(value) => formatNumber(value, 4)} /><Bar dataKey="value" fill="var(--info)" radius={[3, 3, 0, 0]} isAnimationActive={false} /></BarChart></ResponsiveContainer>
           </div>
         ) : (
           <div>
@@ -50,8 +43,7 @@ export function ParameterHeatmap({ sensitivity }: { sensitivity: ValidationParam
             <div className="mt-3 flex items-center justify-between text-[0.65rem] text-muted-foreground"><span>负值 / 脆弱</span><span>0</span><span>正值 / 稳健</span></div>
           </div>
         )}
-      </CardContent>
-    </Card>
+    </ChartFrame>
   )
 }
 

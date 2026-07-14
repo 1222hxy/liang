@@ -14,6 +14,8 @@ import { analysisApi, backtestsApi, barsApi, healthApi, l1Api, riskApi } from '.
 export const queryKeys = {
   health: ['health'] as const,
   riskWorkspace: ['risk', 'workspace'] as const,
+  riskReports: ['risk', 'reports'] as const,
+  riskReport: (path: string) => ['risk', 'report', path] as const,
   strategies: ['backtests', 'strategies'] as const,
   localStrategies: ['strategies', 'local'] as const,
   playgroundDefaults: (market: string) => ['backtests', 'playground-defaults', market] as const,
@@ -36,6 +38,14 @@ export function useHealthQuery() {
 
 export function useRiskWorkspaceQuery() {
   return useQuery({ queryKey: queryKeys.riskWorkspace, queryFn: ({ signal }) => riskApi.workspace(signal), refetchInterval: 15_000 })
+}
+
+export function useRiskReportsQuery() {
+  return useQuery({ queryKey: queryKeys.riskReports, queryFn: ({ signal }) => riskApi.reports(signal), refetchInterval: 15_000 })
+}
+
+export function useRiskReportQuery(path: string, enabled = true) {
+  return useQuery({ queryKey: queryKeys.riskReport(path), queryFn: ({ signal }) => riskApi.report(path, signal), enabled: enabled && Boolean(path) })
 }
 
 export function useStrategiesQuery() {
