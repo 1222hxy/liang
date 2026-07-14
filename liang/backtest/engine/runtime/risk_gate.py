@@ -30,6 +30,7 @@ from liang.risk import (
     ProtectionPlan,
     RiskBudgetPolicy,
     RiskBudgetSnapshot,
+    RiskActivationStatus,
     RiskContextRead,
     RiskCostPolicy,
     RiskDecision,
@@ -50,9 +51,12 @@ from liang.risk import (
     VenueOrderFact,
     VenuePositionFact,
     VenueRiskReconciler,
+    build_risk_report,
     contract_from_dict,
     contract_to_dict,
     evaluate_risk,
+    risk_report_to_dict,
+    validate_risk_report_payload,
 )
 
 
@@ -251,8 +255,28 @@ class RuntimeRiskContext:
             raise RuntimeError("risk preview is unavailable before runtime assembly")
         return self._preview(intent)
 
+    def preflight(self, intent: Any) -> RiskPreflight:
+        """Side-effect-free estimate; placement always re-evaluates."""
+        return self.preview(intent)
+
     @property
-    def limits(self) -> Mapping[str, Any]:
+    def state(self) -> RiskState | None:
+        value = self.read()
+        return None if value is None else value.evaluation.next_state
+
+    @property
+    def risk_mode(self) -> RiskMode:
+        return self._controller._strategy_spec(self._strategy_id).risk_mode
+
+    @property
+    def clip_policy(self) -> ClipPolicy:
+        return self._controller._strategy_spec(self._strategy_id).clip_policy
+
+    @property
+    def limits(self) -> Any:
+        value = self.read()
+        if value is not None:
+            return value.limits
         return MappingProxyType(self._controller.limit_view(self._strategy_id))
 
     @property
@@ -274,6 +298,18 @@ class RuntimeRiskContext:
 
     def decisions(self):
         return self._controller.journal.notices()
+
+    def decision(self, decision_id: str):
+        return self._controller.journal.get(decision_id)
+
+    def latest_decision(self, *, intent_id: str | None = None):
+        return self._controller.journal.latest(intent_id=intent_id)
+
+    def on_decision(self, callback: Callable[[Any], None]) -> None:
+        self._controller.journal.subscribe(callback)
+
+    def callback_failures(self):
+        return self._controller.journal.callback_failures()
 
 
 class RuntimeRiskGateController:
@@ -345,6 +381,7 @@ class RuntimeRiskGateController:
         self._state: RiskState | None = None
         self._latest_snapshot: RiskSnapshot | None = None
         self._latest_facts: RuntimeRiskFacts | None = None
+        self._snapshot_history: list[RiskSnapshot] = []
         self._snapshot_sequence = 0
         self._decision_sequence = 0
         self._source_sequence = 0
@@ -484,6 +521,40 @@ class RuntimeRiskGateController:
             placement=placement,
             intent=intent,
         )
+
+    def refresh(self, facts: RuntimeRiskFacts) -> RiskSnapshot:
+        """Commit an atomic read snapshot without placing or reserving an order."""
+        self._ensure_initialized(facts)
+        self._latest_facts = facts
+        snapshot = self._build_snapshot(facts)
+        self._latest_snapshot = snapshot
+        return snapshot
+
+    def evidence_payload(
+        self,
+        *,
+        generated_at_ms: int | None = None,
+    ) -> dict[str, Any] | None:
+        """Build and revalidate complete canonical evidence for this run."""
+        if self._reconciler is None or self._latest_snapshot is None:
+            return None
+        latest_time = self._latest_snapshot.generated_at_ms
+        generated = max(
+            latest_time,
+            latest_time if generated_at_ms is None else int(generated_at_ms),
+        )
+        report = build_risk_report(
+            report_id=f"runtime-risk-evidence:{self.run_id}",
+            policy=self.policy,
+            snapshots=tuple(self._snapshot_history),
+            notices=self.journal.notices(),
+            ledger=self.reconciler.ledger,
+            generated_at_ms=generated,
+            activation_status=RiskActivationStatus.ACTIVE,
+        )
+        payload = risk_report_to_dict(report)
+        validate_risk_report_payload(payload)
+        return payload
 
     def preview(
         self,
@@ -771,6 +842,10 @@ class RuntimeRiskGateController:
                 if self._latest_snapshot is not None
                 else None
             ),
+            "snapshotHistory": [
+                contract_to_dict(item) for item in self._snapshot_history
+            ],
+            "journal": self.journal.checkpoint(),
             "latestFacts": (
                 _runtime_facts_to_dict(self._latest_facts)
                 if self._latest_facts is not None
@@ -846,6 +921,19 @@ class RuntimeRiskGateController:
         self._profiles = profiles
         self._state = risk_state
         self._latest_snapshot = latest
+        history = state.get("snapshotHistory")
+        if not isinstance(history, list) or not history:
+            history = [state["latestSnapshot"]] if state.get("latestSnapshot") else []
+        self._snapshot_history = []
+        for item in history:
+            snapshot = contract_from_dict(item, RiskSnapshot)
+            assert isinstance(snapshot, RiskSnapshot)
+            self._remember_snapshot(snapshot)
+        journal = state.get("journal")
+        if journal is not None:
+            if not isinstance(journal, Mapping):
+                raise ValueError("runtime risk journal checkpoint must be an object")
+            self.journal.restore(journal)
         self._latest_facts = (
             _runtime_facts_from_dict(state["latestFacts"])
             if state.get("latestFacts") is not None
@@ -932,6 +1020,7 @@ class RuntimeRiskGateController:
         )
         self._latest_snapshot = source
         self._latest_facts = facts
+        self._remember_snapshot(source)
 
     def _build_snapshot(
         self,
@@ -960,7 +1049,23 @@ class RuntimeRiskGateController:
         )
         if commit:
             self._latest_snapshot = snapshot
+            self._remember_snapshot(snapshot)
         return snapshot
+
+    def _remember_snapshot(self, snapshot: RiskSnapshot) -> None:
+        existing = next(
+            (
+                item
+                for item in self._snapshot_history
+                if item.snapshot_id == snapshot.snapshot_id
+            ),
+            None,
+        )
+        if existing is not None:
+            if existing != snapshot:
+                raise ValueError("risk snapshot id identifies conflicting evidence")
+            return
+        self._snapshot_history.append(snapshot)
 
     def _snapshot_from_facts(
         self,
@@ -1551,6 +1656,36 @@ def resolve_strategy_risk_settings(
     return strategy_id, modes[raw_mode], clips[raw_clip]
 
 
+def build_runtime_risk_evidence(
+    controller: RuntimeRiskGateController,
+    *,
+    generated_at_ms: int,
+) -> dict[str, Any]:
+    """Return report facts and explicit enforcement status without overclaiming."""
+    try:
+        payload = controller.evidence_payload(generated_at_ms=generated_at_ms)
+    except Exception as exc:  # evidence failure must remain visible and fail closed
+        return {
+            "riskCapabilityStatus": "active",
+            "riskEnforcementStatus": "invalid",
+            "riskEvidence": None,
+            "riskEvidenceError": f"{type(exc).__name__}: {exc}",
+        }
+    if payload is None:
+        return {
+            "riskCapabilityStatus": "active",
+            "riskEnforcementStatus": "unavailable",
+            "riskEvidence": None,
+            "riskEvidenceError": "",
+        }
+    return {
+        "riskCapabilityStatus": "active",
+        "riskEnforcementStatus": "enforced",
+        "riskEvidence": payload,
+        "riskEvidenceError": "",
+    }
+
+
 def _strategy_specs_to_dict(
     values: Iterable[RuntimeRiskStrategySpec],
 ) -> list[dict[str, Any]]:
@@ -1573,6 +1708,7 @@ __all__ = [
     "RuntimeGateAuthorization",
     "RuntimeRiskAccountFacts",
     "RuntimeRiskContext",
+    "build_runtime_risk_evidence",
     "RuntimeRiskFacts",
     "RuntimeRiskGateController",
     "RuntimeRiskLimits",

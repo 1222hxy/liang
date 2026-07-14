@@ -27,7 +27,10 @@ def test_discovery_returns_v2_bundle_descriptor_with_legacy_aliases(tmp_path: Pa
     assert item["ready"] is True
     assert item["syntaxOk"] is True
     assert item["declaredUniverse"] == ["BTCUSDT"]
-    assert item["manifest"]["risk"]["enforcementStatus"] == "enforced"
+    assert item["manifest"]["risk"] == {
+        "mode": "dynamic",
+        "clipPolicy": "auto",
+    }
     assert item["diagnostics"] == []
 
 

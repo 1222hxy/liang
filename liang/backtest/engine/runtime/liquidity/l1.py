@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from collections.abc import Mapping
+from dataclasses import asdict, dataclass, field
+from typing import Any
 
 from .commands import apply_commands
 from .events import BboUpdate, MarketEvent, MarkPriceUpdate, TradeTick
@@ -455,6 +457,55 @@ class L1ObservedLiquidityMatcher:
             capacity.bid_lots = max(capacity.bid_lots - quantity, 0)
 
 
+def snapshot_l1_metadata(value: Mapping[str, object]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, item in sorted(value.items()):
+        if isinstance(item, BboUpdate):
+            payload = asdict(item)
+            payload.pop("event_type", None)
+            result[key] = {"type": "bbo", "value": payload}
+        elif isinstance(item, _BboCapacity):
+            result[key] = {"type": "capacity", "value": asdict(item)}
+        elif isinstance(item, _QueueLevel):
+            result[key] = {
+                "type": "queue",
+                "value": {
+                    "aheadLots": item.ahead_lots,
+                    "orderIds": sorted(item.order_ids),
+                },
+            }
+        elif type(item) is int:
+            result[key] = {"type": "integer", "value": item}
+        else:
+            raise ValueError(
+                f"unsupported L1 matching metadata type: {type(item).__name__}"
+            )
+    return result
+
+
+def restore_l1_metadata(value: Mapping[str, Any]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, row in value.items():
+        if not isinstance(row, Mapping):
+            raise ValueError("L1 matching metadata row must be an object")
+        kind = row.get("type")
+        payload = row.get("value")
+        if kind == "bbo" and isinstance(payload, Mapping):
+            result[str(key)] = BboUpdate(**dict(payload))
+        elif kind == "capacity" and isinstance(payload, Mapping):
+            result[str(key)] = _BboCapacity(**dict(payload))
+        elif kind == "queue" and isinstance(payload, Mapping):
+            result[str(key)] = _QueueLevel(
+                ahead_lots=int(payload.get("aheadLots", 0)),
+                order_ids={str(item) for item in payload.get("orderIds") or []},
+            )
+        elif kind == "integer" and type(payload) is int:
+            result[str(key)] = payload
+        else:
+            raise ValueError("invalid L1 matching metadata checkpoint")
+    return result
+
+
 def _queue_key(order: LiquidityOrder) -> str:
     return f"queue:{order.symbol}:{order.side}:{order.price_ticks}"
 
@@ -526,4 +577,8 @@ def _price_time_orders(orders: list[LiquidityOrder]) -> list[LiquidityOrder]:
     )
 
 
-__all__ = ["L1ObservedLiquidityMatcher"]
+__all__ = [
+    "L1ObservedLiquidityMatcher",
+    "restore_l1_metadata",
+    "snapshot_l1_metadata",
+]

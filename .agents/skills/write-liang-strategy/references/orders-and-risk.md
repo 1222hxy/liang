@@ -48,13 +48,14 @@ The platform owns policy/model/capability versions, hard limits, resolved budget
 
 ## Read-Only Risk Context
 
-The target unified runtime exposes read-only facts such as `ctx.risk.snapshot`, `ctx.risk.state`, `ctx.risk.limits`, `ctx.risk.risk_mode`, `ctx.risk.clip_policy`, and decision evidence. Reading them is optional; the Gate must protect orders even when a strategy never reads `ctx.risk`.
+The standard runtime exposes read-only facts such as `ctx.risk.snapshot`, `ctx.risk.state`, `ctx.risk.limits`, `ctx.risk.risk_mode`, `ctx.risk.clip_policy`, and decision evidence. Reading them is optional; the active Gate protects orders even when a strategy never reads `ctx.risk`.
 
-Only depend on `ctx.risk` when the task and runtime capability explicitly provide it. Before the coordinated R7 Gate cutover it is a staged contract, not a universally active runtime feature. Do not import `liang.risk`, construct internal Gate requests, treat a preflight estimate as permission, or invent PASS/CLIP/REJECT evidence.
+Bar, L1, Demo, and Live use the same canonical Gate contract. Do not branch on the backend, import `liang.risk`, construct internal Gate requests, treat a preflight estimate as permission, or invent PASS/CLIP/REJECT evidence. Every placement is evaluated again and an approved opening command carries one single-use Gate decision identity to its driver.
 
 `riskEnforcementStatus` is platform evidence:
 
-- Keep `declared-only` when the Bundle declaration was parsed but the unified Gate did not author evidence.
-- Use `enforced` only when the platform's active Gate recorded immutable policy, requested/approved/reserved quantities, decision, and reason codes.
+- `enforced` is written only when the platform's active Gate recorded immutable policy, requested/approved/reserved quantities, decision and reason codes, and the complete evidence validates.
+- Zero-order runs can still be `enforced` when active capability, policy, and initial/final snapshots form valid evidence.
+- Missing evidence is `unavailable`; failed integrity validation is `invalid`. Historical `declared-only` reports remain readable but are never rewritten.
 
 The strategy must never write or claim this status itself.

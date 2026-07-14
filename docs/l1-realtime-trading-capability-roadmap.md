@@ -16,9 +16,9 @@
 > 可以长期无人值守运行的“实时模拟盘 / Demo / Live / Shadow”完整交易闭环。
 
 2026-07-14 增量：标准风险 Gate、Live checkpoint、链式 EventLog、REST startup
-reconcile、kill switch、USD-M 私有流健康门/REST gap 屏障、只读 Demo soak 和短时
-跨进程恢复已完成。实时 L1 session、私有流长时生产验收、shadow 和完整 Live 闭环
-仍未完成；下表已更新这些增量。
+reconcile、kill switch、USD-M 私有流健康门/REST gap 屏障、只读/有界写入 Demo soak、
+跨进程恢复和受控故障演练已完成。实时 L1 session、私有流生产时长 SLO、shadow 和
+完整 Live 闭环仍未完成；下表已更新这些增量。
 
 ## 2. 当前已完成的主链
 
@@ -74,11 +74,11 @@ L1 采集和历史撮合的具体保证见
 | L1 数据完整性校验 | **当前可用** | 文件、checksum、gap、重复冲突、markPrice heartbeat |
 | L1 历史精细回放 | **当前可用** | BBO+Trade、可见容量、queue-ahead、延迟、部分成交 |
 | 实时行情本地模拟盘 | **尚未打通** | 采集器会持续写盘，但不会把实时事件直接送入常驻 matcher/session |
-| Demo 交易所订单 | **有限可用** | 单 symbol、canonical Gate、REST Bar/reconcile、MARKET/LIMIT；另有无写能力的 soak runner |
-| 实时订单 user stream | **有限可用** | USD-M Demo/Live 已接入 mode-bound listen key、自动重连、订单/成交增量、健康门和 REST gap 屏障；仍缺长时故障验收、分页追赶和 venue replay cursor |
+| Demo 交易所订单 | **有限可用** | 单 symbol、canonical Gate、REST Bar/reconcile、MARKET/LIMIT；只读和确认短语保护的有界写入 soak 已验收 |
+| 实时订单 user stream | **有限可用** | USD-M Demo/Live 已接入 mode-bound listen key、自动重连、订单/成交增量、健康门和 REST gap 屏障；Demo 受控断连已验收，仍缺生产时长 SLO、分页追赶和 venue replay cursor |
 | 进程重启后恢复订单 | **有限可用** | checkpoint 保存映射、去重水位、策略、canonical ledger 和本地 user-stream cursor/health；EventLog 水位校验后重连并先 REST reconcile 再解锁 |
 | Live 主网安全门 | **当前可用** | 默认关闭、显式确认、订单额和杠杆上限 |
-| Live 实盘完整闭环 | **未达到** | checkpoint/EventLog、恢复锁、熔断、kill switch 和私有流最小闭环已有；仍缺长时验收、真实网络/限流演练、完整账务事件和人工签署 |
+| Live 实盘完整闭环 | **未达到** | checkpoint/EventLog、恢复锁、熔断、kill switch、私有流和 R8 Demo 验收已有；仍缺生产时长 SLO、真实外部网络/限流观测、完整账务事件和人工签署 |
 | Live + 本地 Shadow | **未完成** | 尚未并行比较 venue fill 与本地 L1 fill |
 | Funding 结算 | **bar 回测可用** | 历史 funding 已进入 cross-margin 账本；L1 和 demo/live 的实际 income 事件尚未接入 |
 | Maintenance margin / 强平 | **bar 回测可用** | 当前 bracket、mark-price K 线、bar 内保守强平和费用已实现；L1 与 venue 强平事实事件尚未接入 |
@@ -248,9 +248,10 @@ OrderStateMachine / Account / Positions / EventLog
 2026-07-14 最小工程路径已覆盖 listen-key 建立/续期/关闭、mode-bound 端点、自动重连、
 connecting/reconciling/healthy/stale 健康状态、本地 cursor checkpoint、订单/成交单调合并
 和稳定 REST gap 屏障。短时 Binance Demo 只读运行已观察到 `healthy` 和跨进程第二代
-连接恢复，但该证据包含瞬时 REST 网络失败，且没有发送订单。账户/仓位事件当前触发
-完整 REST sync，不直接作为完整账务分录；分页追赶、venue replay cursor、长时订单
-soak 和真实断网/429/418 演练仍未完成。
+连接恢复；后续 5 分钟有界订单 soak 与受控 network/429/418/user-stream 断连演练也已
+完成，且最终无持仓、活动单、UNKNOWN 或预算残留。429/418 是 adapter 注入，不冒充
+交易所主动返回。账户/仓位事件当前触发完整 REST sync，不直接作为完整账务分录；
+分页追赶、venue replay cursor、生产时长 SLO 和真实外部故障观测仍未完成。
 
 ### 6.1 验收标准
 

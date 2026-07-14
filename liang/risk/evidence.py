@@ -6,6 +6,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from enum import Enum
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -35,7 +36,7 @@ from .strategy_api import RiskDecisionNotice
 
 
 RISK_REPORT_SCHEMA = "liang.risk.report"
-RISK_REPORT_VERSION = 1
+RISK_REPORT_VERSION = 2
 
 
 class RiskActivationStatus(str, Enum):
@@ -256,7 +257,7 @@ def build_risk_report(
 def risk_report_to_dict(report: RiskEvidenceReport) -> dict[str, Any]:
     if not isinstance(report, RiskEvidenceReport):
         raise RiskStrategyInputError("report must be RiskEvidenceReport")
-    return {
+    payload = {
         "schema": RISK_REPORT_SCHEMA,
         "schemaVersion": RISK_REPORT_VERSION,
         "reportId": report.report_id,
@@ -279,6 +280,8 @@ def risk_report_to_dict(report: RiskEvidenceReport) -> dict[str, Any]:
         "summary": _summary_payload(report.summary),
         "backendApproximations": list(report.backend_approximations),
     }
+    payload["integritySha256"] = _report_integrity(payload)
+    return payload
 
 
 def dumps_risk_report(report: RiskEvidenceReport) -> str:
@@ -351,6 +354,18 @@ def list_risk_reports(root: Path) -> tuple[dict[str, Any], ...]:
     return tuple(
         sorted(items, key=lambda item: (-item["generatedAtMs"], item["path"]))
     )
+
+
+def validate_risk_report_payload(value: Mapping[str, Any]) -> None:
+    """Strictly validate an in-memory canonical evidence payload."""
+    try:
+        _validate_report_payload(value)
+    except RiskStrategyInputError:
+        raise
+    except (TypeError, ValueError) as exc:
+        raise RiskStrategyInputError(
+            f"invalid risk report contract: {exc}"
+        ) from exc
 
 
 def _summary(
@@ -795,6 +810,7 @@ def _validate_report_payload(value: Any) -> None:
         "stateEvents",
         "summary",
         "backendApproximations",
+        "integritySha256",
     }
     _require_exact_keys(value, expected, "risk report")
     if value["schema"] != RISK_REPORT_SCHEMA:
@@ -803,6 +819,17 @@ def _validate_report_payload(value: Any) -> None:
         raise RiskStrategyInputError("risk report schemaVersion must be integer")
     if value["schemaVersion"] != RISK_REPORT_VERSION:
         raise RiskStrategyInputError("unsupported risk report version")
+    integrity = value["integritySha256"]
+    if (
+        type(integrity) is not str
+        or len(integrity) != 64
+        or any(item not in "0123456789abcdef" for item in integrity)
+    ):
+        raise RiskStrategyInputError("risk report integritySha256 is invalid")
+    unsigned = dict(value)
+    unsigned.pop("integritySha256", None)
+    if _report_integrity(unsigned) != integrity:
+        raise RiskStrategyInputError("risk report integrity verification failed")
     _require_id(value["reportId"], "reportId")
     _require_id(value["runId"], "runId")
     if value["activationStatus"] not in {
@@ -964,7 +991,7 @@ def _validate_intent_payload(value: Any) -> None:
         _require_decimal_text(value[field], field)
     if value["side"] not in {"BUY", "SELL"}:
         raise RiskStrategyInputError("unknown risk intent side")
-    if value["positionSide"] not in {"LONG", "SHORT"}:
+    if value["positionSide"] not in {"LONG", "SHORT", "BOTH"}:
         raise RiskStrategyInputError("unknown risk intent positionSide")
     if value["riskMode"] not in {"dynamic", "guardrail_only"}:
         raise RiskStrategyInputError("unknown risk intent riskMode")
@@ -1165,6 +1192,17 @@ def _approximations(snapshot: RiskSnapshot) -> tuple[str, ...]:
     return ("live_requires_explicit_enable_and_operational_evidence",)
 
 
+def _report_integrity(value: Mapping[str, Any]) -> str:
+    encoded = json.dumps(
+        value,
+        allow_nan=False,
+        ensure_ascii=True,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
 def _ratio(numerator: Decimal, denominator: Decimal) -> Decimal:
     if denominator == 0:
         return Decimal(0)
@@ -1259,5 +1297,6 @@ __all__ = [
     "list_risk_reports",
     "load_risk_report",
     "risk_report_to_dict",
+    "validate_risk_report_payload",
     "write_risk_report",
 ]

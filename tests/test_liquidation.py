@@ -320,7 +320,7 @@ def test_open_phase_close_precedes_later_intrabar_liquidation_price():
     assert result.trades[0]["liquidation"] is False
 
 
-def test_bar_liquidation_model_is_cross_margin_and_requires_real_brackets():
+def test_bar_margin_policies_require_real_brackets_without_rejecting_isolated():
     config = _fallback_config(20.0)
     config.maintenance_brackets = []
     bars = _bars()
@@ -335,8 +335,14 @@ def test_bar_liquidation_model_is_cross_margin_and_requires_real_brackets():
     assert result.futures["liquidationCount"] == 0
 
     config.margin_mode = "isolated"
-    with pytest.raises(ValueError, match="cross margin"):
-        run_futures_backtest(bars, _LeveragedLong({"leverage": 20.0}), config)
+    isolated = run_futures_backtest(
+        bars,
+        _LeveragedLong({"leverage": 20.0}),
+        config,
+    )
+    assert isolated.futures["marginMode"] == "isolated"
+    assert isolated.futures["liquidationModelled"] is False
+    assert isolated.futures["liquidationCount"] == 0
 
 
 def test_invalid_or_gapped_maintenance_brackets_are_rejected():

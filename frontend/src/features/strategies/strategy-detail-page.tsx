@@ -189,7 +189,7 @@ export function StrategyDetailPage() {
       <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
         <Badge variant={strategy.syntaxOk && strategy.ready !== false ? 'outline' : 'destructive'}>{strategy.syntaxOk && strategy.ready !== false ? '校验通过' : `第 ${strategy.syntaxError?.line || '?'} 行错误`}</Badge>
         <Badge variant="outline">{isBundle ? 'Bundle · ctx-v1' : 'Legacy · facade'}</Badge>
-        {isBundle ? <Badge variant="outline" className={strategy.manifest?.risk.enforcementStatus === 'enforced' ? 'text-success' : 'text-amber-600 dark:text-amber-400'}>{strategy.manifest?.risk.enforcementStatus === 'enforced' ? '风险已执行' : '风险仅声明'}</Badge> : null}
+        {isBundle ? <Badge variant="outline">{strategy.manifest?.risk.mode === 'dynamic' ? '动态风险声明' : '硬门禁声明'}</Badge> : null}
         {strategy.declaredUniverse.map((symbol) => <Badge key={symbol} variant="outline" className="font-mono">{symbol}</Badge>)}
         {isBundle ? <span className="font-mono">ID {strategy.strategyId}</span> : null}
         <span className="font-mono">{(strategy.bundleSha256 || strategy.sourceSha256).slice(0, 12)}</span>

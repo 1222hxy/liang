@@ -39,15 +39,22 @@ _TOP_LEVEL_TYPES = (
     RiskState,
     BackendRiskCapabilities,
 )
-_TYPE_BY_NAME = {contract_type.__name__: contract_type for contract_type in _TOP_LEVEL_TYPES}
 _TYPE_HINT_CACHE: dict[type[Any], dict[str, Any]] = {}
 T = TypeVar("T")
+
+
+def _top_level_types() -> tuple[type[Any], ...]:
+    # gate_types imports kernel, which imports this module. Resolve its intent
+    # only when serialization is called, after package initialization.
+    from .gate_types import RiskOrderIntent
+
+    return (*_TOP_LEVEL_TYPES, RiskOrderIntent)
 
 
 def contract_to_dict(value: object) -> dict[str, Any]:
     """Return a JSON-native version-one envelope for a public risk contract."""
     contract_type = type(value)
-    if contract_type not in _TOP_LEVEL_TYPES:
+    if contract_type not in _top_level_types():
         raise RiskContractError(f"unsupported top-level risk contract: {contract_type.__name__}")
     return {
         "schema": RISK_CONTRACT_SCHEMA,
@@ -79,9 +86,13 @@ def contract_from_dict(
             f"unsupported risk contract version: {envelope['schema_version']}"
         )
     contract_name = envelope["contract_type"]
-    if type(contract_name) is not str or contract_name not in _TYPE_BY_NAME:
+    type_by_name = {
+        contract_type.__name__: contract_type
+        for contract_type in _top_level_types()
+    }
+    if type(contract_name) is not str or contract_name not in type_by_name:
         raise RiskContractError(f"unsupported risk contract type: {contract_name!r}")
-    contract_type = _TYPE_BY_NAME[contract_name]
+    contract_type = type_by_name[contract_name]
     if expected_type is not None and contract_type is not expected_type:
         raise RiskContractError(
             f"expected {expected_type.__name__}, received {contract_type.__name__}"

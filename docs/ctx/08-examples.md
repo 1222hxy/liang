@@ -5,6 +5,10 @@
 订单路径表达目标仓位。本页其余原生 class 和脚本 facade 示例保留用于理解内部能力、
 历史兼容和迁移，不作为 Agent 新建策略的格式。示例默认用于回测或模拟环境。
 
+该规范 Bundle 的包内测试会真实执行因果上穿/下穿并断言目标仓位命令，不再只验证
+freeze/load smoke；同一冻结 Bundle 还由四后端 conformance fixture 原样运行，策略源码
+不包含 backend、execution mode、venue 或 adapter 分支。
+
 ## 1. 当前原生均线策略
 
 **状态：当前接口可运行**

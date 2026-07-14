@@ -32,6 +32,7 @@ class FuturesEngineConfig:
     cost: CostModel = field(default_factory=CostModel)
     leverage: float = 1.0
     margin_mode: str = "cross"
+    position_mode: str = "one_way"
     max_position_fraction: float = 1.0
     max_total_exposure: float = 1.0
     max_drawdown_stop: float | None = None

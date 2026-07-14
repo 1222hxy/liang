@@ -766,6 +766,29 @@ def test_order_enabled_session_sync_requests_account_wide_risk_state():
     assert adapter.trading_rule_calls == 1
 
 
+def test_sync_failure_locks_new_risk_until_a_complete_sync_succeeds():
+    adapter, session = _session(allow_orders=True)
+    asyncio.run(session.sync())
+    adapter._mark_error = RuntimeError("mark unavailable")
+
+    with pytest.raises(RuntimeError, match="mark unavailable"):
+        asyncio.run(session.sync())
+
+    assert session.order_gateway.external_blocking_reason == "venue-sync-failed"
+    ticket = session.order_gateway.place(
+        OrderIntent(symbol="BTCUSDT", side="BUY", quantity=0.1),
+        now=1,
+        reference_price=100.0,
+    )
+    assert ticket.accepted is False
+    assert ticket.reject_reason == "venue-sync-failed"
+
+    adapter._mark_error = None
+    asyncio.run(session.sync())
+
+    assert session.order_gateway.external_blocking_reason == ""
+
+
 def test_order_enabled_session_uses_adapter_trading_rules_for_gate():
     adapter = FakeAdapter(
         klines_rows=_bars(5),
@@ -1609,7 +1632,7 @@ def test_order_enabled_session_requires_position_mode_contract():
         LiveRuntimeSession("BTCUSDT", adapter=adapter, allow_orders=True)
 
 
-def test_order_enabled_session_rejects_hedge_position_mode_before_snapshot_apply():
+def test_order_enabled_session_rejects_position_mode_that_differs_from_run_config():
     adapter = FakeAdapter(
         klines_rows=_bars(3),
         dual_side_position=True,
@@ -1621,11 +1644,46 @@ def test_order_enabled_session_rejects_hedge_position_mode_before_snapshot_apply
     )
     session = LiveRuntimeSession("BTCUSDT", adapter=adapter, allow_orders=True)
 
-    with pytest.raises(RuntimeError, match="one-way position mode"):
+    with pytest.raises(RuntimeError, match="immutable RunConfig"):
         asyncio.run(session.sync())
 
     assert session.ctx.account.equity == 0.0
+    assert session.order_gateway.external_blocking_reason == (
+        "venue-sync-apply-failed"
+    )
     assert adapter.placed == []
+
+
+def test_session_uses_run_config_when_v3_position_omits_execution_config():
+    adapter = FakeAdapter(
+        klines_rows=_bars(3),
+        account={
+            "totalMarginBalance": "1000",
+            "totalWalletBalance": "1000",
+            "availableBalance": "900",
+        },
+        positions=[{
+            "symbol": "BTCUSDT",
+            "positionSide": "BOTH",
+            "positionAmt": "0.01",
+            "entryPrice": "100",
+            "markPrice": "101",
+            "notional": "1.01",
+        }],
+    )
+    session = LiveRuntimeSession(
+        "BTCUSDT",
+        adapter=adapter,
+        allow_orders=True,
+        margin_mode="isolated",
+        leverage=5,
+    )
+
+    asyncio.run(session.sync())
+
+    configuration = session.order_gateway.position_config("BTCUSDT")
+    assert configuration.margin_mode == "isolated"
+    assert configuration.leverage == 5.0
 
 
 def test_strategy_failure_bulk_cancels_orders_and_preserves_original_error():

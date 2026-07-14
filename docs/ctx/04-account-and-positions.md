@@ -1,5 +1,10 @@
 # `ctx.account`、`ctx.positions` 与组合视图
 
+> 2026-07-14 统一后端切换：Bar/L1 的成交只通过规范 `FillEvent` 进入共享
+> `PositionLedger` 和 `AccountKernel`；Demo/Live 由 venue 账户/仓位快照保持权威，并
+> 原子投影到同一内核视图。Cash、cross、isolated 是运行配置选择的 policy，不是三套
+> backend 专属账户实现。
+
 ## 1. 为什么账户和仓位必须分开
 
 `ctx.account` 表示资金池和保证金总账，`ctx.positions` 表示标的风险敞口。
@@ -17,7 +22,7 @@
 
 ## 2. 当前 `ctx.account`
 
-**状态：当前可用（单 USDT 钱包、多 symbol cross margin）**
+**状态：当前可用（共享 Account Kernel；cash/cross/isolated policy）**
 
 当前 Provider 暴露：
 
@@ -63,13 +68,15 @@ maint_margin = Σ per-symbol bracket maintenance margin
 
 限制：
 
-- 只有一个 `FuturesAccount`；
+- 标准 runtime 只有一个权威 `AccountKernel`；`FuturesAccount` 与
+  `ObservedFuturesAccount` 仅保留兼容/报告投影并委托该内核；
 - K 线回测已按当前 bracket 快照建模维持保证金和全仓强平；
 - 强平使用 mark OHLC 保守判定并优先于止损，属于 bar 内路径近似；
 - 历史资金费已结算进 wallet、`totalFunding` 和持仓交易归属；
 - 余额列表主要投影 quote asset；
 - 财务值仍为 `float`；
-- per-order leverage/margin mode 不会创建独立仓位账本。
+- `margin_mode` 与 `position_mode` 在 `RunConfig` 装配时固定，订单字段只校验预期，
+  不会切换账户模式或创建第二套账本。
 
 当前实时 USD-M Provider 从 adapter 归一化账户快照读取：
 
@@ -80,7 +87,7 @@ maint_margin = Σ per-symbol bracket maintenance margin
 - total unrealized profit；
 - 资产级余额。
 
-### 2.1 三后端字段可信度
+### 2.1 四后端字段可信度
 
 同一个策略可以运行在 K 线回测、live/demo 和 L1 事件回放上，但当前并非所有
 字段都具有同等建模深度。下表中的“占位”表示接口已存在、模型尚未实现；`0.0`
@@ -94,9 +101,9 @@ maint_margin = Σ per-symbol bracket maintenance margin
 | --- | --- | --- | --- |
 | `account_type` | `USDM_FUTURES` | `USDM_FUTURES` | `USDM_FUTURES` |
 | `fee_maker` / `fee_taker` | 配置费率 | 配置费率 | `L1EngineConfig.cost` 配置费率 |
-| `available_balance` | 近似建模：权益减仓位及活动挂单初始保证金 | 交易所账户快照 | 近似值：当前直接等于 `equity`，尚未扣保证金 |
-| `initial_margin` | 单净仓位及可计算挂单保证金 | 交易所账户/仓位快照 | 占位 `0.0` |
-| `maint_margin` | 当前 bracket 快照计算值 | 交易所账户/仓位快照 | 占位 `0.0` |
+| `available_balance` | 共享 cash/cross/isolated policy 计算，并叠加活动挂单预占 | 交易所账户快照的内核镜像 | 共享 policy 计算 |
+| `initial_margin` | 共享 policy 逐仓位计算并叠加活动挂单预占 | 交易所账户/仓位快照 | 共享 policy 逐仓位计算 |
+| `maint_margin` | 当前 bracket 快照计算值 | 交易所账户/仓位快照 | 使用共享 bracket 公式；缺少规则输入时的 `0.0` 仍不是无风险证明 |
 | `break_even_price` | 近似为 `entry_price`，未计手续费和资金费 | 交易所仓位快照（字段可用时） | 占位 `None` |
 | `liquidation_price` | 单净仓全仓模型推算值 | 交易所仓位快照（字段可用时） | 占位 `None` |
 | `ctx.data.funding_rate()` | 启用模型时返回最近已生效历史费率；关闭时 `0.0` | adapter 返回的最新费率 | 占位 `0.0` |
@@ -144,11 +151,9 @@ PositionView(
 )
 ```
 
-当前回测每个 symbol 保留一个 signed futures position，并共享同一个 USDT
-cross-margin 账户：
-
-bar 级 funding/liquidation 引擎当前仅实现 cross margin；显式请求 isolated 会被拒绝，
-不会用全钱包公式冒充 isolated。L1 observed replay 仍使用其独立的 isolated 账户模型。
+one-way 模式使用 `symbol:BOTH` 的 signed futures position；hedge 模式使用
+`symbol:LONG/SHORT` 独立 key。Cross 共享钱包，isolated 为每个 position 维护独立余额，
+spot cash 禁止负库存；Bar 与 L1 对相同规范 fill 和同一 policy 产生相同权威账本结果。
 
 - 多头 `qty > 0`；
 - 空头 `qty < 0`；
@@ -237,8 +242,8 @@ margin_mode, updated_at)`。有交易所仓位快照且没有本轮新配置时�
 - `initial_margin`：当前仓位和挂单需要的初始保证金；
 - `maint_margin`：避免清算所需的维持保证金。
 
-当前 K 线回测返回 bracket 计算值；L1 事件回放中的 `maint_margin=0.0` 仍表示
-该后端尚未建模，不能解释为没有清算风险。
+回放使用共享 bracket 计算；规则输入缺失时的 `maint_margin=0.0` 仍不能解释为没有
+清算风险。Venue 模式以交易所原子快照为权威，不用回放近似覆盖更新的 venue 事实。
 
 ### `qty`
 
@@ -470,7 +475,7 @@ position.qty = 0
 | 组合汇总 | façade 简化视图 | `ctx.portfolio` |
 | Spot 余额 | adapter 已有边界，ctx 未接通 | Spot AccountView |
 | Spot synthetic position | 类型预留 | 正式实现 |
-| hedge mode | 字段预留 | LONG/SHORT 独立仓位 |
-| 维持保证金 | 实时读取，回测为 0 | 回测模型与 venue 对齐 |
-| 强平价 | 实时可映射，回测为 `None` | 风险事件和模拟 |
+| hedge mode | Account Kernel/L1 使用 LONG/SHORT 独立 key；Venue 产品会话仍 one-way | 扩展到全部 venue 会话 |
+| 维持保证金 | 回放共享 bracket 公式；Venue 读取权威快照 | 增加历史规则版本与跨 venue 对齐 |
+| 强平价 | Bar 有保守模型；L1/内核 view 可为 `None`；Venue 映射快照 | 更精细风险事件和 tick 模拟 |
 | Decimal | 未实现 | 分阶段迁移 |

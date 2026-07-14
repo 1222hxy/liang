@@ -6,6 +6,17 @@ describe('analysisReportSchema custom series', () => {
     const report = analysisReportSchema.parse({
       configSnapshot: {},
       reportId: 'report-1',
+      riskCapabilityStatus: 'active',
+      riskEnforcementStatus: 'enforced',
+      riskEvidence: { integritySha256: 'a'.repeat(64) },
+      riskEvidenceError: '',
+      runtime: {
+        approximations: ['bar_liquidity_modeled'],
+        bundleSha256: 'b'.repeat(64),
+        driver: { contractVersion: 1, kind: 'replay', model: 'bar-next-open-v1' },
+        environmentFingerprint: { sha256: 'c'.repeat(64) },
+        runConfig: { executionMode: 'bar', marginMode: 'isolated' },
+      },
       source: {},
       strategy: {},
       summary: {
@@ -29,5 +40,7 @@ describe('analysisReportSchema custom series', () => {
     expect(report.series.futureSeries).toEqual([
       { time: 1_700_000_000, value: 1 },
     ])
+    expect(report.runtime?.runConfig).toEqual({ executionMode: 'bar', marginMode: 'isolated' })
+    expect(report.riskEnforcementStatus).toBe('enforced')
   })
 })

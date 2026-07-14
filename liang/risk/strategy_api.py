@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from decimal import Decimal
 from threading import RLock
@@ -30,6 +30,7 @@ from .gate_types import (
     RiskPreflight,
 )
 from .kernel import RiskEvaluation, evaluate_risk
+from .serialization import contract_from_dict, contract_to_dict
 
 
 SnapshotProvider = Callable[[], RiskSnapshot]
@@ -222,6 +223,82 @@ class RiskDecisionJournal:
     def callback_failures(self) -> tuple[RiskCallbackFailure, ...]:
         with self._lock:
             return tuple(self._callback_failures)
+
+    def checkpoint(self) -> dict[str, object]:
+        with self._lock:
+            return {
+                "version": 1,
+                "notices": [
+                    {
+                        "sequence": item.sequence,
+                        "intent": contract_to_dict(item.intent),
+                        "decision": contract_to_dict(item.decision),
+                        "reservationEventId": item.reservation_event_id,
+                        "publishedAtMs": item.published_at_ms,
+                    }
+                    for item in self._notices
+                ],
+                "callbackFailures": [
+                    {
+                        "noticeSequence": item.notice_sequence,
+                        "callbackIndex": item.callback_index,
+                        "callbackName": item.callback_name,
+                        "errorType": item.error_type,
+                        "message": item.message,
+                    }
+                    for item in self._callback_failures
+                ],
+            }
+
+    def restore(self, value: Mapping[str, object]) -> None:
+        if value.get("version") != 1:
+            raise RiskStrategyInputError("unsupported risk journal checkpoint")
+        raw_notices = value.get("notices")
+        raw_failures = value.get("callbackFailures")
+        if not isinstance(raw_notices, list) or not isinstance(raw_failures, list):
+            raise RiskStrategyInputError("invalid risk journal checkpoint")
+        notices: list[RiskDecisionNotice] = []
+        for row_value in raw_notices:
+            if not isinstance(row_value, Mapping):
+                raise RiskStrategyInputError("invalid risk journal notice")
+            intent = contract_from_dict(row_value["intent"], RiskOrderIntent)
+            decision = contract_from_dict(row_value["decision"], RiskDecision)
+            assert isinstance(intent, RiskOrderIntent)
+            assert isinstance(decision, RiskDecision)
+            notices.append(RiskDecisionNotice(
+                sequence=int(row_value["sequence"]),
+                intent=intent,
+                decision=decision,
+                reservation_event_id=(
+                    None
+                    if row_value.get("reservationEventId") is None
+                    else str(row_value["reservationEventId"])
+                ),
+                published_at_ms=int(row_value["publishedAtMs"]),
+            ))
+        if [item.sequence for item in notices] != list(range(1, len(notices) + 1)):
+            raise RiskStrategyInputError("risk journal sequences are not contiguous")
+        failures = []
+        for row_value in raw_failures:
+            if not isinstance(row_value, Mapping):
+                raise RiskStrategyInputError("invalid risk callback failure checkpoint")
+            failures.append(RiskCallbackFailure(
+                notice_sequence=int(row_value["noticeSequence"]),
+                callback_index=int(row_value["callbackIndex"]),
+                callback_name=str(row_value["callbackName"]),
+                error_type=str(row_value["errorType"]),
+                message=str(row_value["message"]),
+            ))
+        with self._lock:
+            self._notices = notices
+            self._by_decision_id = {
+                item.decision.decision_id: item for item in notices
+            }
+            if len(self._by_decision_id) != len(notices):
+                raise RiskStrategyInputError(
+                    "risk journal checkpoint contains duplicate decisions"
+                )
+            self._callback_failures = failures
 
     def get(self, decision_id: str) -> RiskDecisionNotice | None:
         _require_id(decision_id, "decision_id")

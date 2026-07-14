@@ -285,6 +285,40 @@ def test_futures_adapter_calibrates_signed_timestamp_to_demo_server(monkeypatch)
     assert observed_timestamps == [750]
 
 
+def test_futures_adapter_reads_flat_symbol_position_configuration(monkeypatch):
+    class Response:
+        def data(self):
+            return [{
+                "symbol": "BTCUSDT",
+                "positionAmt": "0.0000",
+                "positionSide": "BOTH",
+                "marginType": "isolated",
+                "leverage": "5",
+            }]
+
+    class Rest:
+        def position_information_v2(self, *, symbol):
+            assert symbol == "BTCUSDT"
+            return Response()
+
+    class Client:
+        rest_api = Rest()
+
+    adapter = FuturesExchangeAdapter(environment=TradingMode.DEMO)
+    monkeypatch.setattr(
+        FuturesExchangeAdapter,
+        "_ensure_clock_sync",
+        lambda self: None,
+    )
+    monkeypatch.setattr(FuturesExchangeAdapter, "_client", lambda self: Client())
+
+    configuration = adapter.position_configuration(symbol="btcusdt")
+
+    assert configuration["symbol"] == "BTCUSDT"
+    assert configuration["marginType"] == "isolated"
+    assert configuration["leverage"] == 5.0
+
+
 def test_futures_adapter_recalibrates_and_retries_only_timestamp_error(monkeypatch):
     calls = {"clock": 0, "account": 0}
 

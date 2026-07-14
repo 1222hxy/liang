@@ -28,6 +28,7 @@ def _report(config_snapshot: dict) -> dict:
             "parameterLabel": "Default",
         },
         "configSnapshot": config_snapshot,
+        "riskEnforcementStatus": "enforced",
     }
 
 
@@ -61,7 +62,7 @@ def test_report_index_uses_bundle_identity_and_provenance(tmp_path: Path):
     assert item["interface"] == "ctx-v1"
     assert item["bundleHashAlgorithm"] == "liang-bundle-sha256-v1"
     assert item["manifestSchemaVersion"] == 1
-    assert item["riskEnforcementStatus"] == "declared-only"
+    assert item["riskEnforcementStatus"] == "enforced"
     assert item["sourcePath"] is None
 
 

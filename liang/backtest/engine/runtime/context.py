@@ -168,6 +168,9 @@ class OrdersFacade:
         update_marks = getattr(self._gateway, "set_mark_prices", None)
         if callable(update_marks):
             update_marks(self._last_close)
+        refresh_risk = getattr(self._gateway, "refresh_risk_snapshot", None)
+        if callable(refresh_risk):
+            refresh_risk(now=self._now)
 
     def _reference_price(self, intent: OrderIntent) -> float:
         symbol = str(intent.symbol or self._primary_symbol).upper()

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from liang.backtest.engine.runtime.liquidity import (
@@ -668,6 +670,74 @@ def test_l1_runtime_runs_tick_strategy_and_fills_on_next_event():
     assert result.fills[0]["quantity"] == 10.0
     assert result.positions[0]["quantity"] == 10.0
     assert result.order_events[0]["eventType"] == "SUBMITTED"
+
+
+def test_l1_checkpoint_resumes_byte_identically_from_every_event_boundary():
+    class Strategy:
+        params = {}
+
+        def initialize(self, ctx):
+            ctx.state.setdefault("fills", 0)
+            ctx.on(
+                "fill",
+                lambda callback_ctx, _fill: callback_ctx.state.__setitem__(
+                    "fills", callback_ctx.state["fills"] + 1
+                ),
+            )
+
+        def on_market_event(self, ctx, event):
+            if event.receive_seq == 1:
+                ctx.orders.place(OrderIntent(
+                    symbol="BTCUSDT",
+                    side="BUY",
+                    type="LIMIT",
+                    quantity=5,
+                    price=100,
+                ))
+            elif event.receive_seq == 4:
+                ctx.orders.place(OrderIntent(
+                    symbol="BTCUSDT",
+                    side="SELL",
+                    type="MARKET",
+                    quantity=5,
+                    close_position=True,
+                ))
+
+    events = [
+        _bbo(seq=1, bid=100, ask=101, bid_qty=2, ask_qty=10),
+        _bbo(seq=2, bid=100, ask=101, bid_qty=2, ask_qty=10),
+        _trade(seq=3, side="SELL", price=100, qty=4),
+        _trade(seq=4, side="SELL", price=100, qty=3),
+        _bbo(seq=5, bid=100, ask=101, bid_qty=10, ask_qty=10),
+    ]
+    config = L1EngineConfig(
+        rules=ExchangeRules(1.0, 1.0, 0.0),
+        cost=CostModel(0.0, 0.0, "percent", 0.0),
+    )
+    uninterrupted = run_l1_backtest(
+        events, Strategy(), config, symbol="BTCUSDT"
+    )
+
+    for cursor in range(len(events)):
+        partial = run_l1_backtest(
+            events,
+            Strategy(),
+            config,
+            symbol="BTCUSDT",
+            checkpoint_at=cursor,
+        )
+        checkpoint = json.loads(json.dumps(partial.checkpoint, allow_nan=False))
+        assert set(checkpoint) == {
+            "engine", "version", "identity", "sharedKernel", "driverState"
+        }
+        resumed = run_l1_backtest(
+            events,
+            Strategy(),
+            config,
+            symbol="BTCUSDT",
+            resume_from=checkpoint,
+        )
+        assert resumed == uninterrupted, f"L1 checkpoint cursor {cursor} diverged"
 
 
 def test_l1_runtime_deduplicates_identical_event_before_matching():

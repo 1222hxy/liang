@@ -21,7 +21,10 @@ from liang.backtest.analysis import (
     generate_analysis_bundle,
     load_analysis_report,
     normalize_custom_strategy,
+    write_analysis_report,
 )
+from liang.risk import validate_risk_report_payload
+from liang.strategy_bundles import freeze_strategy_bundle
 
 _SRC = """
 def initialize(context):
@@ -65,6 +68,79 @@ def test_build_report_runs_script_and_carries_fills():
     assert "custom" not in report["series"]
     for fill in report["orderFills"]:
         assert fill["engineOrderId"] and fill["clientOrderId"]
+    assert report["runtime"]["runConfig"]["executionMode"] == "bar"
+    assert report["runtime"]["driver"] == {
+        "contractVersion": 1,
+        "kind": "replay",
+        "model": "bar-next-open-v1",
+        "executionMode": "bar",
+    }
+    assert report["riskCapabilityStatus"] == "active"
+    assert report["riskEnforcementStatus"] == "enforced"
+    validate_risk_report_payload(report["riskEvidence"])
+
+
+def test_zero_order_report_is_enforced_and_tampering_loads_as_invalid(tmp_path):
+    source = """
+def initialize(context):
+    set_universe("BTCUSDT")
+
+def handle_data(context, data):
+    pass
+"""
+    strategy = normalize_custom_strategy({
+        "id": "no-order", "sourceCode": source, "parameters": {},
+    })
+    report = build_analysis_report(
+        bars=_bars(),
+        strategy=strategy,
+        symbol="BTCUSDT",
+        interval="1h",
+        initial_capital=10_000.0,
+        data_files=[],
+        source_mode="mock",
+    )
+
+    assert report["orderLifecycle"] == []
+    assert report["riskEvidence"]["decisions"] == []
+    assert report["riskEvidence"]["riskSnapshots"]
+    assert report["riskEnforcementStatus"] == "enforced"
+
+    report["riskEvidence"]["generatedAtMs"] += 1
+    path = tmp_path / "tampered.json"
+    write_analysis_report(path, report)
+    loaded = load_analysis_report(path)
+    assert loaded["riskEnforcementStatus"] == "invalid"
+    assert loaded["riskEvidenceError"] == "RiskStrategyInputError"
+
+
+def test_bundle_report_records_exact_code_and_environment_identity():
+    bundle = freeze_strategy_bundle(Path("strategies/example-sma-cross"))
+    strategy = normalize_custom_strategy({
+        "id": bundle.manifest.id,
+        "name": bundle.manifest.name,
+        "description": bundle.manifest.description,
+        "interface": "ctx-v1",
+        "market": "spot",
+        "parameters": {},
+        "ctxParams": {},
+        "bundleSnapshot": bundle.snapshot.to_dict(),
+    })
+    report = build_analysis_report(
+        bars=_bars(),
+        strategy=strategy,
+        symbol="BTCUSDT",
+        interval="1h",
+        initial_capital=10_000.0,
+        data_files=[],
+        source_mode="mock",
+    )
+
+    runtime = report["runtime"]
+    assert runtime["bundleSha256"] == bundle.snapshot.bundle_sha256
+    assert runtime["environmentFingerprint"]["sha256"]
+    assert runtime["environmentFingerprint"]["loaderPolicyVersion"]
+    assert runtime["environmentFingerprint"]["installedDistributions"]
 
 
 def test_spot_script_uses_cash_long_only_runtime():

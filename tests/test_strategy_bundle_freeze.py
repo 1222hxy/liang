@@ -139,3 +139,32 @@ def test_freeze_requires_strategy_tests(tmp_path: Path):
         freeze_strategy_bundle(bundle)
 
     assert any(item.code == "TESTS_MISSING" for item in captured.value.diagnostics)
+
+
+@pytest.mark.parametrize(
+    ("strategy", "code"),
+    [
+        (
+            "def initialize(ctx): yield ctx\ndef on_bar(ctx): pass\n",
+            "INVALID_ENTRYPOINT_SIGNATURE",
+        ),
+        (
+            "def initialize(ctx): pass\ndef on_bar(ctx): pass\non_bar = 3\n",
+            "ENTRYPOINT_REBOUND",
+        ),
+        (
+            "import liang_dependency_that_does_not_exist\n"
+            "def initialize(ctx): pass\ndef on_bar(ctx): pass\n",
+            "DEPENDENCY_UNAVAILABLE",
+        ),
+    ],
+)
+def test_freeze_rejects_invalid_lifecycle_and_missing_dependencies(
+    tmp_path: Path,
+    strategy: str,
+    code: str,
+):
+    with pytest.raises(BundleValidationError) as captured:
+        freeze_strategy_bundle(write_bundle(tmp_path, strategy=strategy))
+
+    assert any(item.code == code for item in captured.value.diagnostics)

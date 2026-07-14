@@ -6,11 +6,12 @@
 > 本文继续作为长期架构路线；冲突时以当前代码、测试、
 > [`runtime-boundaries.md`](../runtime-boundaries.md) 和后续交付记录为准。
 >
-> 2026-07-14 增量：R7 已切换 canonical Gate；Live session 已具备严格 checkpoint、
-> fsync + SHA-256 链式 EventLog、REST startup reconcile、USD-M 私有流健康门/
-> gap 屏障和只读 Demo soak/跨进程恢复。
-> 本文阶段 B 的“统一 EventLog”仍指 Bar/L1/Demo/Live 共用的事件内核，不能把 Live
-> 专用最小实现外推为全平台完成。
+> 2026-07-14 增量：R7/R8 与
+> [统一策略后端 A-I 计划](./27-unified-strategy-backend-convergence-plan.md) 已完成产品
+> 主路径切换。Bar/L1 使用 Replay Driver，Demo/Live 使用 Venue Driver；四者共享
+> `RunConfig`、生命周期、规范事件、Account Kernel、canonical Gate、checkpoint 分区和
+> 报告证据。本文后续阶段仍保留更长期的统一持久 EventLog、多账户、实时 L1 与完整
+> venue 游标目标，不能反向覆盖已切换事实。
 
 L1 采集、历史观察流动性撮合、实时模拟、Demo/Live user stream、合约账务与
 Shadow 的专项能力矩阵和验收顺序见
@@ -34,11 +35,11 @@ Shadow 的专项能力矩阵和验收顺序见
                          |
                          v
 事件驱动内核
-  EventLog / DataView / Ledger / OrderStateMachine / Risk
+  Canonical events / DataView / AccountKernel / OrderStateMachine / Risk
                          |
                          v
 可替换环境适配器
-  Backtest / Demo / Live
+  Replay Driver (Bar / L1) / Venue Driver (Demo / Live)
   Spot / USD-M Futures / future venues
 ```
 
@@ -68,7 +69,7 @@ Shadow 的专项能力矩阵和验收顺序见
   scheduler/dispatcher cursor、报告前缀和审计事件；
 - `context.g` 已代理 `ctx.state`；
 - `run_daily/weekly/monthly` 已按 UTC bar event time 跨点触发；
-- `ctx.on("fill" | "order_update", callback)` 与三后端共享 dispatcher；
+- `ctx.on("fill" | "order_update", callback)` 与四后端共享 dispatcher；
 - 回调异常进入 `CALLBACK_ERROR`，不回滚成交事实；
 - 历史 funding、mark-price K 线、维护保证金与 bar 级强平；
 - `ctx.data.bars(timeframe=...)` 向上整数倍聚合与周期指标；
@@ -76,25 +77,31 @@ Shadow 的专项能力矩阵和验收顺序见
 - adapter registry；
 - `backtest/demo/live` 模式；
 - live 显式安全门。
+- 不可变 `RunConfig` 与 backend-neutral Replay/Venue Driver；
+- 共享 Position Ledger、Account Kernel 及 cash/cross/isolated policy；
+- Bar/L1/Demo/Live 共用 `StrategyLifecycle` 和 v2 checkpoint 顶层分区；
+- Bundle SHA-256 与已安装 Python 环境指纹分别进入运行身份；
+- 主报告嵌入可重新校验、可检测篡改的 canonical risk evidence。
 
 当前主要限制：
 
 - K 线 for-loop 仍是核心；
-- Live 已有持久 EventLog；Bar/L1 与应用任务仍缺统一 EventLog；
+- 四后端已有统一规范执行事件、sequence/去重规则和 checkpoint 分区；跨全部 driver 的
+  持久 append-only EventLog 与应用任务数据库仍未统一；
 - 当前时间是输入整数，没有统一纳秒 Clock；
 - bar 数据、订单、账户和报告已支持多 symbol；L1 replay 与 demo/live 仍为单
   symbol，多周期只支持从基础 bar 向上整数倍聚合；
-- 回测使用单个 USDT cross-margin 账户，每个 symbol 一个 signed 净仓；尚无
-  isolated 独立钱包、hedge mode 或多账户注册表；
+- 共享内核已支持 spot cash、futures cross/isolated 与 one-way/hedge position key；
+  Demo/Live 产品会话仍是单 symbol/one-way，原生多账户注册表尚未提供；
 - Spot adapter 尚未接到 `RuntimeContext`；
 - 实时 user stream 最小路径和断线补偿已接入；仍缺分页追赶、venue replay cursor、
   完整订单发现和长时真实故障验收；
-- 原生 `prepare()` 生命周期仍未跨后端统一；
-- `ctx.risk` 已成为原生只读对象；`ctx.log/environment/portfolio/accounts` 尚未完成；
+- `ctx-v1` 已统一为 `initialize/on_bar` 和可选订单/成交回调；`prepare()` 只剩兼容入口；
+- `ctx.risk` 已成为原生只读对象；`ctx.log/portfolio/accounts` 尚未完成，backend/mode
+  capability 刻意不作为 `ctx.environment` 暴露；
 - `ctx.state` 已进入 Bar 与 Live checkpoint，但尚无显式用户 schema migration、
   应用任务落盘或常驻 session 自动恢复；
-- scheduler 已有 `skip`/`fire_once` misfire 与 Bar checkpoint occurrence cursor，
-  尚无 live durable watermark 和重启恢复；
+- scheduler 已进入 Bar/L1/Live shared-kernel checkpoint；应用级常驻任务恢复仍缺失；
 - L1 回调仍按 bar close 单次派发，不是 tick 级派发；
 - 财务值仍为 `float`；
 - 回测历史 funding、maintenance margin 和 liquidation 已完成；ADL、逐仓独立钱包
@@ -120,7 +127,7 @@ Shadow 的专项能力矩阵和验收顺序见
 
 ## 4. 阶段 B：统一 EventLog
 
-**状态：Live session 最小持久实现已完成；跨 Bar/L1/任务的统一事件内核仍规划中。**
+**状态：规范运行事件与四后端 checkpoint 分区已完成；跨 driver 持久 EventLog 仍规划中。**
 
 交付：
 
@@ -268,9 +275,9 @@ ctx.scheduler
 
 ## 10. 阶段 H：组合账户与仓位
 
-**当前进度：单个 USDT cross-margin 账户、多 symbol signed 净仓、组合敞口、
-账户级强平和 façade `context.portfolio` 已完成；多账户、Spot、hedge mode 与
-原生 `ctx.portfolio/accounts` 仍待完成。**
+**当前进度：共享 Position Ledger/Account Kernel 与 cash/cross/isolated policy 已完成，
+one-way/hedge 使用统一 position key；多账户注册表、完整 Spot 产品工作流与原生
+`ctx.portfolio/accounts` 仍待完成。**
 
 交付：
 
@@ -349,8 +356,9 @@ ctx.positions
 
 ## 13. 阶段 K：合约账务完整性
 
-**当前进度：funding、bracket、mark-price、maintenance margin 和 bar 级
-liquidation 已完成，bar 引擎当前明确为 cross；完整 isolated、ADL/force-order 仍待实现。**
+**当前进度：funding、bracket、mark-price、maintenance margin、bar 级 liquidation 与
+共享 isolated 独立余额 policy 已完成；ADL/force-order、venue income 事实和更精细的
+tick 级清算仍待实现。**
 
 交付：
 

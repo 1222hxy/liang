@@ -34,6 +34,74 @@ def test_runtime_does_not_depend_on_legacy_runners_or_microstructure():
     assert "hftbacktest" not in source.lower()
 
 
+def test_strategy_bundles_do_not_import_backend_or_account_implementations():
+    repository = Path(runtime_package.__file__).resolve().parents[4]
+    runtime_sources = []
+    for bundle in (repository / "strategies").iterdir():
+        if not bundle.is_dir():
+            continue
+        entrypoint = bundle / "strategy.py"
+        if entrypoint.is_file():
+            runtime_sources.append(entrypoint.read_text(encoding="utf-8"))
+        lib = bundle / "lib"
+        if lib.is_dir():
+            runtime_sources.extend(
+                path.read_text(encoding="utf-8")
+                for path in lib.rglob("*.py")
+            )
+    source = "\n".join(runtime_sources)
+    forbidden = (
+        "liang.backtest.engine",
+        "liang.risk",
+        "liang.exchange",
+        "futures_adapter",
+        "binance",
+        "execution_mode",
+    )
+    assert not [item for item in forbidden if item in source.lower()]
+
+
+def test_product_assembly_routes_commands_and_events_through_drivers():
+    runtime_root = Path(runtime_package.__file__).resolve().parent
+    assembly_sources = {
+        "bar": (runtime_root / "runner.py").read_text(encoding="utf-8"),
+        "l1": (runtime_root / "liquidity" / "runtime.py").read_text(encoding="utf-8"),
+        "venue": (runtime_root / "live" / "session.py").read_text(encoding="utf-8"),
+    }
+    assert all("bind_execution_driver(execution_driver)" in source for source in (
+        assembly_sources["bar"],
+        assembly_sources["l1"],
+    ))
+    assert "bind_execution_driver(self._execution_driver)" in assembly_sources["venue"]
+
+    gateway_sources = (
+        (runtime_root / "orders.py").read_text(encoding="utf-8"),
+        assembly_sources["l1"],
+        (runtime_root / "live" / "orders.py").read_text(encoding="utf-8"),
+    )
+    assert all("_execution_driver.submit(command)" in source for source in gateway_sources)
+    assert all("_execution_driver.advance(event)" in source for source in gateway_sources)
+
+
+def test_runtime_orchestration_has_no_direct_account_write_path():
+    runtime_root = Path(runtime_package.__file__).resolve().parent
+    paths = (
+        runtime_root / "runner.py",
+        runtime_root / "orders.py",
+        runtime_root / "liquidity" / "runtime.py",
+        runtime_root / "live" / "orders.py",
+        runtime_root / "live" / "session.py",
+    )
+    source = "\n".join(path.read_text(encoding="utf-8") for path in paths)
+    forbidden = (
+        "_account.wallet_balance =",
+        "_account.positions[",
+        "_account.isolated_balances[",
+        "_account._free_wallet",
+    )
+    assert not [item for item in forbidden if item in source]
+
+
 def test_hftbacktest_implementation_is_archived_and_frozen():
     assert HFTBACKTEST_ARCHIVED_FROZEN is True
     backtest_root = Path(runtime_package.__file__).resolve().parents[2]

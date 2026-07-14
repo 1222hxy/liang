@@ -1,5 +1,10 @@
 # `ctx.orders`、订单生命周期与风险
 
+> 2026-07-14 统一后端切换：Bar、L1、Demo、Live 的 opening order 都只经过一个
+> canonical Gate。公共 gateway 将获批意图变成 `OrderCommand`，命令携带不可重复消费的
+> Gate decision identity；Replay/Venue Driver 不重新实现风险规则。主报告嵌入可独立
+> 复验的 canonical risk evidence，篡改证据会把状态降为 `invalid`。
+
 ## 1. 核心语义
 
 ```python

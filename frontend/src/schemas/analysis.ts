@@ -51,6 +51,14 @@ export const analysisCustomSeriesSchema = z.record(
 const analysisRecordSchema = z.record(z.string(), z.unknown())
 const analysisRecordArraySchema = z.array(analysisRecordSchema)
 
+const runtimeReportSchema = z.object({
+  approximations: z.array(z.string()),
+  bundleSha256: z.string(),
+  driver: analysisRecordSchema,
+  environmentFingerprint: analysisRecordSchema.nullable(),
+  runConfig: analysisRecordSchema.nullable(),
+}).catchall(z.unknown())
+
 export const analysisSeriesSchema = z
   .object({
     custom: analysisCustomSeriesSchema.optional(),
@@ -75,6 +83,11 @@ export const analysisReportSchema = z
     createdAt: z.union([z.string(), z.number()]).optional(),
     generatedAt: z.union([z.string(), z.number()]).optional(),
     reportId: z.string(),
+    riskCapabilityStatus: z.string().optional(),
+    riskEnforcementStatus: z.enum(['enforced', 'unavailable', 'invalid']).optional(),
+    riskEvidence: analysisRecordSchema.nullable().optional(),
+    riskEvidenceError: z.string().optional(),
+    runtime: runtimeReportSchema.optional(),
     source: z.record(z.string(), z.unknown()),
     strategy: z.record(z.string(), z.unknown()),
     summary: z

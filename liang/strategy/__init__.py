@@ -26,6 +26,12 @@ from ..risk.contracts import (
     RiskState,
     StrategyRiskProfile,
 )
+from ..risk.gate_types import RiskPreflight
+from ..risk.strategy_api import (
+    RiskContextRead,
+    RiskDecisionNotice,
+    RiskLimitsView,
+)
 
 
 SDK_VERSION = "ctx-v1"
@@ -47,8 +53,12 @@ __all__ = [
     "PositionConfigView",
     "PositionView",
     "RiskBudgetSnapshot",
+    "RiskContextRead",
     "RiskDecision",
+    "RiskDecisionNotice",
+    "RiskLimitsView",
     "RiskMode",
+    "RiskPreflight",
     "RiskSnapshot",
     "RiskState",
     "StrategyRiskProfile",

@@ -11,6 +11,10 @@
 类型的严格配接；R7 切换后 Bar、L1、Demo 和 Live 标准订单路径执行这些声明，当前
 `riskEnforcementStatus = "enforced"`。旧报告保留生成时的 `declared-only` 值。
 
+2026-07-14 后端收敛进一步保证：同一冻结 Bundle 和参数不修改源码即可装配到 Bar、
+L1、Demo、Live；Bundle hash 只标识运行字节，Python/SDK/loader policy/已安装依赖由
+独立环境指纹标识，execution mode 不进入策略身份或参数。
+
 风险对象和 Gate 语义不在本文重新定义。风险真相来自
 [R0 契约](./18-risk-contract-r0.md)、
 [R2 预算与预占账本](./20-risk-ledger-r2.md)、
@@ -280,8 +284,9 @@ heterogeneous array 和隐式 dependency 声明不属于 v1。
 manifest **不得**提供硬上限、`policy_id`、`policy_version`、`model_version`、账户预算、
 策略预算金额、恢复授权或 Live 开关。这些都由平台配置和风险系统解析。
 
-阶段 H 完成前，报告写 `riskEnforcementStatus = "declared-only"`；该历史值仍可读取。
-当前只有标准 runtime 的统一 Gate 能写 `enforced`，前端不得自行推断或改写状态。
+当前只有标准 runtime 的 active Gate 在完整 canonical evidence 校验通过后才能写
+`riskEnforcementStatus = "enforced"`。缺失证据写 `unavailable`，校验失败写 `invalid`；
+历史 `declared-only` 报告仍可读取，但不原地改写。前端不得自行推断状态。
 
 ---
 
@@ -564,7 +569,8 @@ v1 import policy 版本化并冻结进任务。允许：
 
 - Bundle 内显式相对导入 `.lib...`。
 - 稳定公共 SDK `liang.strategy`。
-- 平台列出的确定性、无 I/O 标准库和已审核公共依赖。
+- 项目环境中已安装、且集中声明在 `requirements.txt` 的计算依赖；不维护第三方包名
+  allowlist，缺失依赖在任务开始前返回结构化诊断。
 
 明确拒绝：
 
@@ -584,7 +590,8 @@ Live，策略也只能提交 exchange-neutral intent，不能直接连 mainnet�
 - 策略时间只能来自 `ctx`，不能读取 wall clock。
 - 策略随机性必须使用平台提供并冻结 seed 的接口；v1 初始版本可以不开放随机接口。
 - Bundle module global 只允许不可变常量；跨 bar 可变数据放 `ctx.state`。
-- loader policy version、SDK version、runtime/backend capability version 都进入报告。
+- Python、SDK、loader policy 和已安装 distribution 版本进入独立环境指纹；Bundle hash
+  仍只覆盖 Bundle runtime bytes。
 - 任何 capability 降级必须 fail closed 或形成明确诊断，不能静默换执行路径。
 
 ---
@@ -722,9 +729,8 @@ A 契约冻结
 A-H 全部验收且产品切换 -> I Agent Skill
 ```
 
-A-G 预计 10-14 个工作日，可在接口冻结后有限并行；H 在风险依赖就绪后预计 2-3 个
-工作日；I 预计 1 个工作日。风险系统完成时间是总日历的不确定依赖，不能为了赶进度
-把 declared-only 当 enforced。
+以下工期是实施前的历史估算；A-I 当前均已完成。风险状态始终只能来自平台证据，
+历史 `declared-only` 不能被 UI 或策略改写为 `enforced`。
 
 ### A. 契约、schema 和迁移边界冻结
 
@@ -884,9 +890,11 @@ provenance 写回报告；runs API 支持稳定 `strategyId` 查询。
 - Zod/domain types 从 `sourcePath/sourceSha256` 主模型迁移到 Bundle descriptor。
 - 策略表展示 ID、位置、interface、hash、诊断和 legacy badge。
 - 详情页按 typed parameters 动态生成正确控件和校验。
-- market/timeframe/universe 受 manifest 和 backend capability 双重约束。
+- market/timeframe/universe 由 manifest 与平台 `RunConfig` 装配共同校验，backend
+  capability 不暴露成策略或前端可编辑参数。
 - Quick Test、正式向导、进度页、报告、clone 和进步曲线迁移。
-- stale hash、invalid bundle、declared-only risk 和 Gate evidence 有明确 UI 状态。
+- stale hash、invalid bundle、历史 `declared-only`、`unavailable/invalid` evidence 和
+  当前 `enforced` 有明确 UI 状态。
 
 **预计文件**：
 
@@ -979,8 +987,8 @@ order-path cutover 已通过；API、报告和 UI 对新运行输出 `enforced`�
 
 **状态**：已完成（2026-07-12）。
 
-现有 `.agents/skills/write-liang-strategy/` 只是 TODO 脚手架；此前不能发布一个会教 Agent
-调用未完成 API 的 Skill。
+`.agents/skills/write-liang-strategy/` 已随稳定公共契约发布，并在本轮后端收敛后同步
+active Gate、环境指纹、集中依赖与四后端无分支约束。
 
 **交付**：
 

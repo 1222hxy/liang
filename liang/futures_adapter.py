@@ -889,6 +889,27 @@ class FuturesExchangeAdapter:
         rows = rows if isinstance(rows, list) else []
         return [normalize_futures_position(item) for item in rows]
 
+    def position_configuration(self, *, symbol: str) -> dict[str, Any]:
+        """Return flat-capable symbol margin/leverage configuration via V2."""
+        normalized_symbol = str(symbol).strip().upper()
+        rows = to_jsonable(self._signed_call(
+            lambda client: client.rest_api.position_information_v2(
+                symbol=normalized_symbol,
+            )
+        ).data())
+        rows = rows if isinstance(rows, list) else []
+        matches = [
+            normalize_futures_position(item)
+            for item in rows
+            if str(item.get("symbol", "")).upper() == normalized_symbol
+        ]
+        if not matches:
+            raise RuntimeError("venue position configuration is unavailable")
+        return next(
+            (item for item in matches if item["positionSide"] == "BOTH"),
+            matches[0],
+        )
+
     def open_orders(self, *, symbol: str | None = None) -> list[dict[str, Any]]:
         kwargs = {"symbol": symbol} if symbol else {}
         rows = to_jsonable(self._signed_call(

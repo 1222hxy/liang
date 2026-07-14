@@ -10,7 +10,7 @@ const manifest = {
   parameters: {
     lookback: { default: 20, minimum: 2, title: 'Lookback', type: 'integer' },
   },
-  risk: { clipPolicy: 'auto', enforcementStatus: 'declared-only', mode: 'dynamic' },
+  risk: { clipPolicy: 'auto', mode: 'dynamic' },
   schema: 'liang.strategy-bundle',
   schemaVersion: 1,
   timeframes: { default: '1h', supported: ['1h'] },

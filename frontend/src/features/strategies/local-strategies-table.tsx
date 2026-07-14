@@ -8,7 +8,7 @@ import {
   getSortedRowModel,
   useReactTable,
 } from '@tanstack/react-table'
-import { ArrowRight, CheckCircle2, FileCode2, Search, ShieldAlert, ShieldCheck, XCircle } from 'lucide-react'
+import { ArrowRight, CheckCircle2, FileCode2, Search, Shield, XCircle } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { SectionToolbar } from '@/components/layout/section-toolbar'
@@ -111,14 +111,12 @@ export function LocalStrategiesTable({ isLoading, strategies }: LocalStrategiesT
             </span>
           )
         }
-        const enforcement = strategy.manifest?.risk.enforcementStatus
+        const riskMode = strategy.manifest?.risk.mode
         return (
           <div className="space-y-1">
             <span className="inline-flex items-center gap-1.5 text-xs text-success"><CheckCircle2 className="size-3.5" />可运行</span>
-            {strategy.sourceKind === 'bundle' && enforcement === 'declared-only' ? (
-              <span className="flex items-center gap-1 text-[0.65rem] text-amber-600 dark:text-amber-400"><ShieldAlert className="size-3" />风险仅声明</span>
-            ) : strategy.sourceKind === 'bundle' && enforcement === 'enforced' ? (
-              <span className="flex items-center gap-1 text-[0.65rem] text-success"><ShieldCheck className="size-3" />风险已执行</span>
+            {strategy.sourceKind === 'bundle' && riskMode ? (
+              <span className="flex items-center gap-1 text-[0.65rem] text-muted-foreground"><Shield className="size-3" />{riskMode === 'dynamic' ? '动态风险声明' : '硬门禁声明'}</span>
             ) : null}
           </div>
         )

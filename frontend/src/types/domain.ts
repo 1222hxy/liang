@@ -58,7 +58,6 @@ export interface BundleManifest {
   parameters: Record<string, BundleParameterSpec>
   risk: {
     clipPolicy: 'auto' | 'all_or_none'
-    enforcementStatus: 'declared-only' | 'enforced'
     mode: 'dynamic' | 'guardrail_only'
   }
   schema: 'liang.strategy-bundle'
@@ -340,6 +339,17 @@ export interface AnalysisReport extends Record<string, unknown> {
   createdAt?: string | number
   generatedAt?: string | number
   reportId: string
+  riskCapabilityStatus?: string
+  riskEnforcementStatus?: 'enforced' | 'unavailable' | 'invalid'
+  riskEvidence?: Record<string, unknown> | null
+  riskEvidenceError?: string
+  runtime?: {
+    approximations: string[]
+    bundleSha256: string
+    driver: Record<string, JsonValue>
+    environmentFingerprint: Record<string, JsonValue> | null
+    runConfig: Record<string, JsonValue> | null
+  }
   events?: Array<Record<string, unknown>>
   series?: AnalysisReportSeries
   source: Record<string, unknown>

@@ -265,6 +265,12 @@ class FillView:
     is_maker: bool
     time: int
     role: str = "fill"                         # open|add|reduce|close|flip-close|flip-open
+    position_side: PositionSideT = "BOTH"
+    sequence: int = 0
+    source_event_id: str = ""
+    liquidity_role: str = ""
+    backend_timestamp: int | None = None
+    venue_trade_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -282,6 +288,14 @@ class FillView:
             "isMaker": self.is_maker,
             "time": self.time,
             "role": self.role,
+            "positionSide": self.position_side,
+            "sequence": self.sequence,
+            "sourceEventId": self.source_event_id,
+            "liquidityRole": self.liquidity_role or (
+                "maker" if self.is_maker else "taker"
+            ),
+            "backendTimestamp": self.backend_timestamp,
+            "venueTradeId": self.venue_trade_id,
         }
 
 
@@ -333,6 +347,9 @@ class OrderEvent:
     reason: str = ""
     engine_order_id: str = ""                   # internal primary key (event-log / recovery)
     order_view: OrderView | None = field(default=None, repr=False)
+    sequence: int = 0
+    source_event_id: str = ""
+    backend_timestamp: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -347,6 +364,9 @@ class OrderEvent:
             "price": None if self.price is None else round(self.price, 8),
             "quantity": round(self.quantity, 10),
             "reason": self.reason,
+            "sequence": self.sequence,
+            "sourceEventId": self.source_event_id,
+            "backendTimestamp": self.backend_timestamp,
         }
 
 
@@ -438,3 +458,11 @@ class OrderIdGenerator:
 
 # Back-compat alias: the generator used to be client-specific.
 ClientOrderIdGenerator = OrderIdGenerator
+
+
+# Canonical execution facts reuse the existing public snapshot DTOs.  Keeping
+# aliases avoids a second set of near-identical event classes at the driver
+# boundary while making the internal intent explicit.
+FillEvent = FillView
+AccountSnapshot = AccountView
+PositionSnapshot = PositionView

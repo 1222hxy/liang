@@ -1,11 +1,17 @@
 # 回测、模拟盘与实盘一致性
 
+> 2026-07-14 统一后端切换：产品模式为 Bar、L1、Demo、Live，但物理执行只分
+> Replay Driver 与 Venue Driver。四者共享 `RunConfig`、策略生命周期、订单/成交事件、
+> Account Kernel 投影、canonical Gate、checkpoint 分区和报告证据；策略看不到 execution
+> mode，也不得按 backend 分支。
+
 ## 1. 目标
 
-同一份策略代码应尽量只通过运行配置切换：
+同一份 `ctx-v1` Bundle 必须只通过平台运行配置切换：
 
 ```text
-backtest
+bar
+l1
 demo
 live
 ```
@@ -25,16 +31,15 @@ OrderIntent / OrderTicket / OrderView / FillView
 
 ## 2. 当前模式边界
 
-| 能力 | backtest | demo | live |
-|---|---|---|---|
-| `RuntimeContext` | 可用 | USD-M pull session 可用 | USD-M pull session 可构造，受安全门控 |
-| 数据 | 固定历史 bars | adapter 轮询已完成 K 线 | adapter 轮询已完成 K 线 |
-| 账户/仓位 | 模拟账本 | adapter 快照 | adapter 快照 |
-| 下单默认 | 本地撮合 | session 默认 dry-run | 默认关闭且需显式安全配置 |
-| 订单状态 | 本地状态机 | 私有流增量 + REST reconcile、checkpoint/EventLog 恢复 | 私有流增量 + REST reconcile、checkpoint/EventLog 恢复；仍受 live 安全门控 |
-| Spot `ctx` | 未接通 | 未接通 | 未接通 |
-| 多 symbol | bar runtime、订单、共享账户和报告可用；L1 replay 仍单 symbol | pull session 仍单 symbol | pull session 仍单 symbol |
-| user stream | 不适用 | USD-M 单 symbol 有限可用；短时只读证据 | USD-M 单 symbol 已接入；生产启用仍受安全门和验收门槛约束 |
+| 能力 | Bar | L1 | Demo | Live |
+|---|---|---|---|---|
+| Driver | Replay | Replay | Venue | Venue + safety rails |
+| `RuntimeContext` / lifecycle | 统一契约 | 统一契约 | 统一契约 | 统一契约；受安全门控 |
+| 数据 | 固定历史 bars | 规范 L1/BarClose 事件 | adapter 已完成 K 线/venue event | adapter 已完成 K 线/venue event |
+| 账户/仓位权威 | Shared Account Kernel | Shared Account Kernel | venue snapshot，原子投影到 kernel | venue snapshot，原子投影到 kernel |
+| 下单默认 | 本地撮合 | 本地撮合 | 默认 Demo/可 dry-run | 默认关闭且需显式安全配置 |
+| 订单状态 | 规范回放事件 | 规范回放事件 | 私有流 + REST reconcile | 私有流 + REST reconcile；仍受 Live 安全门控 |
+| checkpoint | v2 shared/driver 分区 | v2 shared/driver 分区 | v2 + venue reconcile | v2 + EventLog/venue reconcile |
 
 当前 live/demo session 的策略时钟仍是 bar-close pull，不是完整的实时行情事件内核。
 启用订单或只读 reconcile 时会主动拉取 open orders、订单历史和 trades，更新或收编
@@ -170,8 +175,8 @@ ctx.positions.get(...)
 
 bar 回测已支持历史 funding、当前 leverage bracket、mark-price K 线、
 cross-margin maintenance margin 和 bar 内保守强平；demo/live 仍以 venue
-账户事实为准。当前模型不包含 isolated 独立钱包、部分清算、ADL、历史 bracket
-演化或 venue force-order 逐事件回放，因此不能宣称已与实时完全对齐。
+账户事实为准。共享内核已包含 isolated 独立余额 policy，但仍不包含完整部分清算、
+ADL、历史 bracket 演化或 venue force-order 逐事件回放，因此不能宣称已与实时完全对齐。
 
 ## 7. 决策时间一致性
 
@@ -273,11 +278,10 @@ mark price 更新，position snapshot 未更新
 网络恢复后本地事件有缺口
 ```
 
-长期 `ctx.environment` 和各 view 应暴露：
+连接与 reconcile 状态属于 Venue Driver 的平台风险门，不暴露 backend/mode 给策略。
+长期只读 view 仍应补充事实本身的陈旧度：
 
 ```python
-ctx.environment.connection_state
-ctx.environment.reconciling
 view.updated_at
 view.is_stale
 ```
@@ -285,38 +289,14 @@ view.is_stale
 默认规则应是：关键订单或账户事实不确定时禁止扩大风险，但允许经过独立规则
 验证的风险降低命令。
 
-## 11. 环境能力声明
+## 11. 平台能力校验
 
-**状态：已设计**
+**状态：当前可用；不进入策略表面**
 
-```python
-ctx.environment.mode
-ctx.environment.market
-ctx.environment.venue
-ctx.environment.capabilities
-ctx.environment.is_replay
-ctx.environment.orders_enabled
-ctx.environment.connection_state
-ctx.environment.reconciling
-```
-
-策略启动时检查必要能力：
-
-```python
-required = {"limit_order", "post_only", "funding"}
-missing = required - ctx.environment.capabilities
-if missing:
-    raise RuntimeError(f"missing capabilities: {sorted(missing)}")
-```
-
-不要写：
-
-```python
-if ctx.environment.venue == "binance":
-    ...
-```
-
-这会重新把上层绑死到交易所。
+平台在创建不可变 `RunConfig` 时校验 manifest 的 market/timeframe/universe 与当前
+driver 能力。Capability matrix 只用于装配和四后端 conformance，`execution_mode`、
+venue、matcher、adapter 和连接状态不进入 `ctx.params` 或策略状态。能力不满足时运行前
+fail closed；策略不得探测 backend 后改写交易逻辑。
 
 ## 12. 策略可移植性清单
 

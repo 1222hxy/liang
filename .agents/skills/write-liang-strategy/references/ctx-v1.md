@@ -45,13 +45,13 @@ Put runtime helpers under `lib/` and import them from the entrypoint with a rela
 from .lib.signals import cross_direction
 ```
 
-Different Bundles receive isolated synthetic package names, so relative helpers do not collide. Use the Python standard-library allowlist or existing allowed numerical packages only when needed. Import public SDK types with:
+Different Bundles receive isolated synthetic package names, so relative helpers do not collide. There is no third-party package-name allowlist: a compute dependency may be used when it is installed by the project and declared centrally in `requirements.txt`. Missing dependencies fail validation/loading with a structured diagnostic. Import public SDK types with:
 
 ```python
 from liang.strategy import OrderIntent
 ```
 
-Never import repository internals, another Bundle, filesystem/process/network modules, exchange packages, environment loaders, or package installers. Runtime import guards reduce accidental capabilities but are not a security sandbox; strategy code remains trusted repository code.
+Never import repository internals, another Bundle, filesystem/process/network modules, exchange packages, environment loaders, or package installers. A Bundle must not declare or install dependencies itself. Runtime import guards reduce accidental capabilities but are not a security sandbox; strategy code remains trusted repository code. Reports fingerprint Python, the public SDK, loader policy, and installed distribution versions separately from the Bundle SHA-256.
 
 ## Context Surfaces
 
@@ -63,6 +63,6 @@ Use the public behavior exposed on the context rather than concrete runtime clas
 - `ctx.orders` submits and queries exchange-neutral orders.
 - `ctx.state` holds strategy-owned persistent state.
 - `ctx.params` holds validated manifest parameters.
-- `ctx.risk` is a read-only target surface when the run advertises unified risk capability; see `orders-and-risk.md`.
+- `ctx.risk` is the active read-only canonical Gate surface on standard Bar, L1, Demo, and Live runs; see `orders-and-risk.md`.
 
 Do not probe private attributes or branch on a specific exchange/backend implementation.

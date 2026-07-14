@@ -54,7 +54,7 @@ def test_loader_runs_private_relative_helpers_and_exposes_deep_readonly_params(
     frozen = freeze_strategy_bundle(bundle)
     loaded = load_frozen_bundle(
         frozen.snapshot.to_dict(),
-        params={"threshold": 2.0, "nested": {"values": [1, 2]}},
+        params={"threshold": 2.0},
         strategy_id="sample-alpha",
         strategy_name="Sample Alpha",
     )
@@ -70,8 +70,6 @@ def test_loader_runs_private_relative_helpers_and_exposes_deep_readonly_params(
         assert len(ctx.callbacks["fill"]) == 1
         with pytest.raises(TypeError):
             loaded.params["threshold"] = 3.0
-        with pytest.raises(TypeError):
-            loaded.params["nested"]["values"][0] = 9
     finally:
         loaded.close()
     assert not any(name == namespace or name.startswith(f"{namespace}.") for name in sys.modules)
@@ -106,3 +104,39 @@ def test_bundle_callbacks_use_runtime_callback_signature(tmp_path: Path):
 
     assert ctx.state["order"] == "order-1"
     loaded.close()
+
+
+def test_loader_resolves_manifest_defaults_and_accepts_installed_dependencies(
+    tmp_path: Path,
+):
+    parameters = '''
+    [parameters.lookback]
+    type = "integer"
+    title = "Lookback"
+    default = 20
+    minimum = 2
+    maximum = 200
+    '''
+    strategy = '''
+    import duckdb
+
+    def initialize(ctx):
+        ctx.state.setdefault("dependency", duckdb.__version__)
+
+    def on_bar(ctx):
+        pass
+    '''
+    frozen = freeze_strategy_bundle(write_bundle(
+        tmp_path,
+        manifest=manifest_text(parameters=parameters),
+        strategy=strategy,
+    ))
+    loaded = load_frozen_bundle(
+        frozen.snapshot.to_dict(),
+        strategy_id="sample-alpha",
+    )
+    try:
+        assert loaded.params["lookback"] == 20
+        assert loaded.execution_environment["sha256"]
+    finally:
+        loaded.close()

@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from collections.abc import Mapping
+from dataclasses import asdict, dataclass, field, replace
 from decimal import Decimal
 from typing import Any, Callable, Iterable
 
@@ -19,14 +20,34 @@ from liang.risk import (
 from ...broker import CostModel, ExchangeRules
 from ..contracts import AccountRead, OrderGatewayLike, PositionRead
 from ..context import OrdersFacade, RuntimeContext
+from ..config import RunConfig
+from ..artifacts import strategy_execution_identity
+from ..checkpoint import checkpoint_fingerprint, config_fingerprint, json_clone
 from ..dispatcher import RuntimeEventDispatcher
+from ..drivers import (
+    ExecutionDriver,
+    GateApprovalConsumer,
+    GateApprovalIdentity,
+    OrderCommand,
+    ReplayDriver,
+)
+from ..lifecycle import StrategyLifecycle
 from ..providers import DataProvider
+from ..orders import (
+    _restore_order_command,
+    _restore_order_event_state,
+    _restore_order_view_state,
+    _snapshot_order_command,
+    _snapshot_order_event_state,
+    _snapshot_order_view_state,
+)
 from ..risk_gate import (
     RuntimeRiskAccountFacts,
     RuntimeRiskFacts,
     RuntimeRiskGateController,
     RuntimeRiskLimits,
     RuntimeRiskPositionFacts,
+    build_runtime_risk_evidence,
     decimal_from_number,
     positive_limit,
     resolve_strategy_risk_settings,
@@ -54,12 +75,24 @@ from ..validation import (
 )
 from .account import ObservedFuturesAccount
 from .commands import CommandQueue
-from .events import BarClose, BboUpdate, MarketEvent, MarkPriceUpdate, TradeTick
+from .events import (
+    BarClose,
+    BarLiquidityPulse,
+    BboUpdate,
+    MarketEvent,
+    MarkPriceUpdate,
+    TradeTick,
+)
 from .fixed_point import InstrumentPrecision
-from .l1 import L1ObservedLiquidityMatcher
+from .l1 import (
+    L1ObservedLiquidityMatcher,
+    restore_l1_metadata,
+    snapshot_l1_metadata,
+)
 from .latency import EventLatencyModel
 from .types import (
     EffectiveCommandType,
+    EffectiveOrderCommand,
     LiquidityOrder,
     MatchResult,
     MatchingState,
@@ -98,7 +131,15 @@ class L1RuntimeResult:
     orders: list[dict[str, Any]]
     positions: list[dict[str, Any]]
     events: list[dict[str, Any]] = field(default_factory=list)
+    checkpoint: dict[str, Any] | None = None
     matching_mode: str = "l1_observed"
+    run_config: RunConfig | None = None
+    driver: dict[str, Any] = field(default_factory=dict)
+    strategy_identity: dict[str, Any] = field(default_factory=dict)
+    risk_capability_status: str = "active"
+    risk_enforcement_status: str = "unavailable"
+    risk_evidence: dict[str, Any] | None = None
+    risk_evidence_error: str = ""
 
 
 @dataclass(slots=True)
@@ -230,6 +271,39 @@ class EventDataProvider(DataProvider):
             "askQuantity": float(self._precision.lots_to_decimal(self._bbo.ask_quantity_lots)),
         }
 
+    def snapshot_state(self) -> dict[str, Any]:
+        return {
+            "version": 1,
+            "bars": [dict(item) for item in self._bars],
+            "index": self._index,
+            "markPrice": self._mark_price,
+            "nowNs": self._now_ns,
+            "currentEvent": _snapshot_market_event(self._current_event),
+            "bbo": _snapshot_market_event(self._bbo),
+            "lastTrade": _snapshot_market_event(self._last_trade),
+            "explicitMarkSeen": self._explicit_mark_seen,
+        }
+
+    def restore_state(self, value: Mapping[str, Any]) -> None:
+        state = dict(value)
+        if state.get("version") != 1 or not isinstance(state.get("bars"), list):
+            raise ValueError("invalid L1 data provider checkpoint")
+        self._bars.clear()
+        self._bars.extend(dict(item) for item in state["bars"])
+        self._index = int(state.get("index", -1))
+        self._mark_price = float(state.get("markPrice", 0.0))
+        self._now_ns = int(state.get("nowNs", 0))
+        self._current_event = _restore_market_event(state.get("currentEvent"))
+        bbo = _restore_market_event(state.get("bbo"))
+        trade = _restore_market_event(state.get("lastTrade"))
+        if bbo is not None and not isinstance(bbo, BboUpdate):
+            raise ValueError("L1 data checkpoint bbo has the wrong event type")
+        if trade is not None and not isinstance(trade, TradeTick):
+            raise ValueError("L1 data checkpoint trade has the wrong event type")
+        self._bbo = bbo
+        self._last_trade = trade
+        self._explicit_mark_seen = bool(state.get("explicitMarkSeen", False))
+
 
 class EventAccountProvider(AccountRead):
     """L1 account projection; fee fields are rates, matching other backends."""
@@ -256,26 +330,19 @@ class EventAccountProvider(AccountRead):
 
     @property
     def available_balance(self) -> float:
-        return self.wallet_balance if self._account.is_spot else self.equity
+        return self._account.available_balance
 
     @property
     def initial_margin(self) -> float:
-        return 0.0
+        return self._account.initial_margin
 
     @property
     def maint_margin(self) -> float:
-        return 0.0
+        return self._account.maintenance_margin(self._mark_price)
 
     @property
     def unrealized_pnl(self) -> float:
-        if self._account.is_spot:
-            return sum(
-                position.unrealized_pnl(
-                    self._account._mark(self._mark_price, position.symbol)
-                )
-                for position in self._account.positions.values()
-            )
-        return self.equity - self.wallet_balance
+        return self._account.unrealized_pnl(self._mark_price)
 
     @property
     def fee_maker(self) -> float:
@@ -405,6 +472,10 @@ class EventOrderGateway(OrderGatewayLike):
         self._cids = OrderIdGenerator("l1")
         self._fids = OrderIdGenerator("fill-l1")
         self._sequence = 0
+        self._canonical_sequence = 0
+        self._approval_consumer = GateApprovalConsumer()
+        self._execution_driver: ExecutionDriver | None = None
+        self.commands: list[OrderCommand] = []
         self._now_ns = 0
         self.events: list[OrderEvent] = []
         self.fill_records: list[FillView] = []
@@ -412,6 +483,26 @@ class EventOrderGateway(OrderGatewayLike):
         self.order_records: list[dict[str, Any]] = []
         self._risk_reference_price = 0.0
         self.risk_context.bind_preview(self._preview_risk)
+
+    def bind_execution_driver(self, driver: ExecutionDriver) -> None:
+        if self.commands:
+            raise RuntimeError("execution driver must be bound before order submission")
+        if self._execution_driver is not None and self._execution_driver is not driver:
+            raise RuntimeError("order gateway execution driver is already bound")
+        self._execution_driver = driver
+
+    def _submit_command(self, command: OrderCommand) -> None:
+        if self._execution_driver is None:
+            self._approval_consumer.consume(command)
+            return
+        self._execution_driver.submit(command)
+
+    def _record_execution_event(self, event: OrderEvent | FillView) -> None:
+        if self._execution_driver is None:
+            return
+        decoded = self._execution_driver.advance(event)
+        if decoded != (event,):
+            raise RuntimeError("execution driver did not accept a new canonical event")
 
     def advance_time(self, now_ns: int) -> None:
         self._now_ns = now_ns
@@ -560,7 +651,7 @@ class EventOrderGateway(OrderGatewayLike):
             self._client_to_engine[cid] = eid
         if reason:
             view.status = OrderStatus.REJECTED
-            self.events.append(OrderEvent(
+            self._append_order_event(OrderEvent(
                 time=now, client_order_id=cid, engine_order_id=eid,
                 event_type="REJECTED", status=OrderStatus.REJECTED,
                 symbol=view.symbol, side=view.side, order_type=view.type,
@@ -568,6 +659,17 @@ class EventOrderGateway(OrderGatewayLike):
                 order_view=snapshot_order_view(view),
             ))
             return self._ticket(view)
+        command = OrderCommand(
+            command_id=f"l1-command-{len(self.commands) + 1}",
+            engine_order_id=eid,
+            client_order_id=cid,
+            intent=intent,
+            approval=GateApprovalIdentity.from_authorization(authorization),
+            submitted_at=now,
+            sequence=len(self.commands) + 1,
+        )
+        self._submit_command(command)
+        self.commands.append(command)
         self._sequence += 1
         order = LiquidityOrder(
             order_id=eid,
@@ -592,7 +694,7 @@ class EventOrderGateway(OrderGatewayLike):
             command_type=EffectiveCommandType.ACTIVATE,
             submitted_at_ns=self._now_ns, sequence_id=self._sequence,
         ))
-        self.events.append(OrderEvent(
+        self._append_order_event(OrderEvent(
             time=now, client_order_id=cid, engine_order_id=eid,
             event_type="SUBMITTED", status=OrderStatus.SUBMITTING,
             symbol=view.symbol, side=view.side, order_type=view.type,
@@ -708,6 +810,11 @@ class EventOrderGateway(OrderGatewayLike):
             self._apply_slice(event, match_slice)
         for transition in result.transitions:
             self._apply_transition(event, transition.order_id, transition.status, transition.reason)
+        if self._risk_reference_price > 0:
+            self._risk_controller.refresh(self._runtime_risk_facts(
+                now=event.local_receive_ts_ns // 1_000_000_000,
+                mark_price=self._risk_reference_price,
+            ))
         return result
 
     def expire_all(self, now: int) -> None:
@@ -720,7 +827,7 @@ class EventOrderGateway(OrderGatewayLike):
                     order.active = False
                     order.resting = False
                     order.terminal_status = "EXPIRED"
-                self.events.append(OrderEvent(
+                self._append_order_event(OrderEvent(
                     time=now, client_order_id=view.client_order_id,
                     engine_order_id=view.engine_order_id, event_type="EXPIRED",
                     status=OrderStatus.EXPIRED, symbol=view.symbol, side=view.side,
@@ -729,6 +836,107 @@ class EventOrderGateway(OrderGatewayLike):
                     order_view=snapshot_order_view(view),
                 ))
                 self._record_risk_state(view, now)
+
+    def snapshot_state(self) -> dict[str, Any]:
+        return {
+            "version": 1,
+            "symbol": self._symbol,
+            "views": [
+                _snapshot_order_view_state(item)
+                for item in self._views.values()
+            ],
+            "matchingOrders": {
+                key: asdict(item) for key, item in sorted(self._state.orders.items())
+            },
+            "matchingMetadata": snapshot_l1_metadata(self._state.metadata),
+            "pendingCommands": [
+                asdict(item) for item in self._commands._pending
+            ],
+            "idCounters": {
+                "engine": self._eids.snapshot(),
+                "client": self._cids.snapshot(),
+                "fill": self._fids.snapshot(),
+            },
+            "sequence": self._sequence,
+            "canonicalSequence": self._canonical_sequence,
+            "approvalConsumer": self._approval_consumer.snapshot(),
+            "commands": [_snapshot_order_command(item) for item in self.commands],
+            "nowNs": self._now_ns,
+            "events": [_snapshot_order_event_state(item) for item in self.events],
+            "fills": [asdict(item) for item in self.fill_records],
+            "orderRecords": [dict(item) for item in self.order_records],
+            "riskReferencePrice": self._risk_reference_price,
+            "risk": self._risk_controller.checkpoint_state(),
+        }
+
+    def restore_state(self, value: Mapping[str, Any]) -> None:
+        state = dict(value)
+        if state.get("version") != 1 or state.get("symbol") != self._symbol:
+            raise ValueError("L1 order gateway checkpoint identity differs")
+        views = state.get("views")
+        matching_orders = state.get("matchingOrders")
+        metadata = state.get("matchingMetadata")
+        counters = state.get("idCounters")
+        if not (
+            isinstance(views, list)
+            and isinstance(matching_orders, Mapping)
+            and isinstance(metadata, Mapping)
+            and isinstance(counters, Mapping)
+        ):
+            raise ValueError("invalid L1 order gateway checkpoint")
+        self._views.clear()
+        self._engine_views.clear()
+        self._client_to_engine.clear()
+        for row in views:
+            view = _restore_order_view_state(row)
+            self._views[view.client_order_id] = view
+            self._engine_views[view.engine_order_id] = view
+            self._client_to_engine[view.client_order_id] = view.engine_order_id
+        self._state.orders.clear()
+        self._state.orders.update({
+            str(key): LiquidityOrder(**dict(row))
+            for key, row in matching_orders.items()
+        })
+        self._state.metadata.clear()
+        self._state.metadata.update(restore_l1_metadata(metadata))
+        self._state.execution_budget = None
+        self._commands._pending = []
+        for row in state.get("pendingCommands") or []:
+            payload = dict(row)
+            payload["command_type"] = EffectiveCommandType(payload["command_type"])
+            self._commands.put(EffectiveOrderCommand(**payload))
+        self._sequence = int(state.get("sequence", 0))
+        self._canonical_sequence = int(state.get("canonicalSequence", 0))
+        self._approval_consumer = GateApprovalConsumer()
+        self._approval_consumer.restore(state["approvalConsumer"])
+        self.commands.clear()
+        self.commands.extend(
+            _restore_order_command(item) for item in state.get("commands") or []
+        )
+        self._now_ns = int(state.get("nowNs", 0))
+        self.events.clear()
+        self.events.extend(
+            _restore_order_event_state(item) for item in state.get("events") or []
+        )
+        self.fill_records.clear()
+        self.fill_records.extend(
+            FillView(**dict(item)) for item in state.get("fills") or []
+        )
+        self._fills_by_client_id.clear()
+        for fill in self.fill_records:
+            self._fills_by_client_id.setdefault(fill.client_order_id, []).append(fill)
+        self.order_records.clear()
+        self.order_records.extend(
+            dict(item) for item in state.get("orderRecords") or []
+        )
+        self._risk_reference_price = float(state.get("riskReferencePrice", 0.0))
+        self._eids.restore(int(counters.get("engine", 0)))
+        self._cids.restore(int(counters.get("client", 0)))
+        self._fids.restore(int(counters.get("fill", 0)))
+        risk = state.get("risk")
+        if not isinstance(risk, Mapping):
+            raise ValueError("L1 checkpoint is missing risk state")
+        self._risk_controller.restore_state(risk)
 
     def _runtime_risk_facts(
         self,
@@ -751,17 +959,19 @@ class EventOrderGateway(OrderGatewayLike):
             for position in self._account.positions.values()
         )
         equity = decimal_from_number(self._account.equity(float(mark)))
-        gross = sum(
-            (abs(position.quantity) * mark for position in positions),
-            Decimal(0),
-        )
         return RuntimeRiskFacts(
             account=RuntimeRiskAccountFacts(
                 equity=equity,
                 wallet_balance=decimal_from_number(self._account.wallet_balance),
-                available_balance=max(equity - gross, Decimal(0)),
-                initial_margin=gross,
-                maintenance_margin=Decimal(0),
+                available_balance=decimal_from_number(
+                    self._account.available_balance
+                ),
+                initial_margin=decimal_from_number(
+                    self._account.initial_margin
+                ),
+                maintenance_margin=decimal_from_number(
+                    self._account.maintenance_margin(float(mark))
+                ),
                 updated_at_ms=now_ms,
                 reconciled=True,
             ),
@@ -984,7 +1194,16 @@ class EventOrderGateway(OrderGatewayLike):
             price=price, quantity=quantity, fee=fee, slippage=execution_slippage,
             precision_loss=0.0, notional=price * quantity,
             is_maker=is_maker, time=view.updated_at, role="observed",
+            position_side=order.position_side,
         )
+        self._canonical_sequence += 1
+        fill.sequence = self._canonical_sequence
+        fill.source_event_id = (
+            f"l1:fill:{event.event_id}:{fill.fill_id}:{fill.sequence}"
+        )
+        fill.liquidity_role = item.liquidity
+        fill.backend_timestamp = event.exchange_ts_ns
+        self._record_execution_event(fill)
         self.fill_records.append(fill)
         self._fills_by_client_id.setdefault(fill.client_order_id, []).append(fill)
         self._record_risk_state(view, view.updated_at)
@@ -1025,15 +1244,29 @@ class EventOrderGateway(OrderGatewayLike):
         if status == "TRIGGERED":
             view.triggered = True
         view.updated_at = event.local_receive_ts_ns // 1_000_000_000
-        self.events.append(OrderEvent(
+        self._append_order_event(OrderEvent(
             time=view.updated_at, client_order_id=view.client_order_id,
             engine_order_id=view.engine_order_id, event_type=status,
             status=view.status, symbol=view.symbol, side=view.side,
             order_type=view.type, price=view.price,
             quantity=view.executed_qty or view.orig_qty, reason=reason,
             order_view=snapshot_order_view(view),
+            source_event_id=event.event_id,
+            backend_timestamp=event.exchange_ts_ns,
         ))
         self._record_risk_state(view, view.updated_at)
+
+    def _append_order_event(self, event: OrderEvent) -> None:
+        self._canonical_sequence += 1
+        event.sequence = self._canonical_sequence
+        event.source_event_id = (
+            f"l1:order:{event.source_event_id or event.engine_order_id}:"
+            f"{self._canonical_sequence}"
+        )
+        if event.backend_timestamp is None:
+            event.backend_timestamp = event.time * 1_000_000_000
+        self._record_execution_event(event)
+        self.events.append(event)
 
     @staticmethod
     def _ticket(view: OrderView) -> OrderTicket:
@@ -1046,6 +1279,167 @@ class EventOrderGateway(OrderGatewayLike):
         )
 
 
+_MARKET_EVENT_TYPES = {
+    item.__name__: item
+    for item in (
+        BarClose,
+        BarLiquidityPulse,
+        BboUpdate,
+        MarkPriceUpdate,
+        TradeTick,
+    )
+}
+
+
+def _snapshot_market_event(event: MarketEvent | None) -> dict[str, Any] | None:
+    if event is None:
+        return None
+    payload = asdict(event)
+    payload.pop("event_type", None)
+    return {"type": type(event).__name__, "value": payload}
+
+
+def _restore_market_event(value: Any) -> MarketEvent | None:
+    if value is None:
+        return None
+    if not isinstance(value, Mapping):
+        raise ValueError("L1 market event checkpoint must be an object")
+    event_type = _MARKET_EVENT_TYPES.get(str(value.get("type") or ""))
+    payload = value.get("value")
+    if event_type is None or not isinstance(payload, Mapping):
+        raise ValueError("L1 market event checkpoint type is invalid")
+    return event_type(**dict(payload))
+
+
+def _load_l1_checkpoint(
+    value: Mapping[str, Any] | None,
+    *,
+    data_fingerprint: str,
+    config_fingerprint_value: str,
+    run_config: RunConfig,
+    strategy_identity: Mapping[str, Any],
+    total: int,
+) -> dict[str, Any] | None:
+    if value is None:
+        return None
+    state = json_clone(dict(value), label="L1 runtime checkpoint")
+    if set(state) != {"engine", "version", "identity", "sharedKernel", "driverState"}:
+        raise ValueError("L1 runtime checkpoint fields differ")
+    identity = state.get("identity")
+    shared = state.get("sharedKernel")
+    driver = state.get("driverState")
+    if not all(isinstance(item, Mapping) for item in (identity, shared, driver)):
+        raise ValueError("L1 runtime checkpoint sections must be objects")
+    expected_identity = {
+        "dataFingerprint": data_fingerprint,
+        "configFingerprint": config_fingerprint_value,
+        "runConfig": run_config.to_dict(),
+        "strategyIdentity": dict(strategy_identity),
+    }
+    if (
+        state.get("engine") != "liang-runtime-l1"
+        or state.get("version") != 2
+        or dict(identity) != expected_identity
+    ):
+        raise ValueError("L1 runtime checkpoint identity differs")
+    assert isinstance(shared, Mapping)
+    assert isinstance(driver, Mapping)
+    cursor = driver.get("cursor")
+    if (
+        isinstance(cursor, bool)
+        or not isinstance(cursor, int)
+        or not 0 <= cursor < total
+        or driver.get("totalEvents") != total
+    ):
+        raise ValueError("L1 runtime checkpoint cursor is invalid")
+    report_series = shared.get("reportSeries")
+    if not isinstance(report_series, Mapping) or any(
+        len(report_series.get(name) or []) != cursor + 1
+        for name in ("equity", "exposure")
+    ):
+        raise ValueError("L1 checkpoint report series do not match its cursor")
+    return state
+
+
+def _build_l1_checkpoint(
+    *,
+    cursor: int,
+    total: int,
+    data_fingerprint: str,
+    config_fingerprint_value: str,
+    run_config: RunConfig,
+    strategy_identity: Mapping[str, Any],
+    account: ObservedFuturesAccount,
+    gateway: EventOrderGateway,
+    data: EventDataProvider,
+    ctx: RuntimeContext,
+    dispatcher: RuntimeEventDispatcher,
+    strategy: Any,
+    execution_driver: ReplayDriver,
+    last_mark: float,
+    previous_bar_time: int | None,
+    equity_series: list[dict[str, Any]],
+    exposure_series: list[dict[str, Any]],
+) -> dict[str, Any]:
+    strategy_runtime: dict[str, Any] = {}
+    snapshot = getattr(strategy, "checkpoint_runtime_state", None)
+    if callable(snapshot):
+        raw = snapshot()
+        if not isinstance(raw, Mapping):
+            raise ValueError("strategy runtime checkpoint hook must return an object")
+        strategy_runtime = dict(raw)
+    return json_clone({
+        "engine": "liang-runtime-l1",
+        "version": 2,
+        "identity": {
+            "dataFingerprint": data_fingerprint,
+            "configFingerprint": config_fingerprint_value,
+            "runConfig": run_config.to_dict(),
+            "strategyIdentity": dict(strategy_identity),
+        },
+        "sharedKernel": {
+            "account": account.snapshot_state(),
+            "orders": gateway.snapshot_state(),
+            "strategyState": ctx.state.snapshot(),
+            "scheduler": ctx.scheduler.snapshot(),
+            "dispatcher": dispatcher.snapshot(),
+            "strategyRuntime": strategy_runtime,
+            "runtimeEvents": list(ctx.runtime_events),
+            "reportSeries": {
+                "equity": equity_series,
+                "exposure": exposure_series,
+            },
+        },
+        "driverState": {
+            "cursor": cursor,
+            "totalEvents": total,
+            "data": data.snapshot_state(),
+            "lastMark": last_mark,
+            "previousBarTime": previous_bar_time,
+            "executionDriver": dict(execution_driver.snapshot()),
+        },
+    }, label="L1 runtime checkpoint")
+
+
+def _validate_l1_checkpoint_at(
+    checkpoint_at: int | None,
+    *,
+    total: int,
+    resumed_cursor: int | None,
+) -> int | None:
+    if checkpoint_at is None:
+        return None
+    if (
+        isinstance(checkpoint_at, bool)
+        or not isinstance(checkpoint_at, int)
+        or not 0 <= checkpoint_at < total
+    ):
+        raise ValueError("checkpoint_at must be a valid L1 event index")
+    if resumed_cursor is not None and checkpoint_at <= resumed_cursor:
+        raise ValueError("checkpoint_at must follow the restored L1 cursor")
+    return checkpoint_at
+
+
 def run_l1_backtest(
     events: Iterable[MarketEvent],
     strategy: Any,
@@ -1053,6 +1447,8 @@ def run_l1_backtest(
     *,
     symbol: str,
     on_progress: Callable[[int, int], None] | None = None,
+    checkpoint_at: int | None = None,
+    resume_from: Mapping[str, Any] | None = None,
 ) -> L1RuntimeResult:
     rows = _canonical_l1_events(events)
     if not rows:
@@ -1060,6 +1456,47 @@ def run_l1_backtest(
     if any(event.symbol != symbol for event in rows):
         raise ValueError("L1 replay is single-symbol; dataset contains another symbol")
     precision = InstrumentPrecision.from_values(config.rules.tick_size, config.rules.step_size)
+    timeframe = next(
+        (event.interval for event in rows if isinstance(event, BarClose)),
+        "1m",
+    )
+    run_config = RunConfig(
+        market=config.market_type,
+        symbols=(str(symbol).upper(),),
+        primary_symbol=str(symbol).upper(),
+        timeframe=timeframe,
+        margin_mode=("cash" if config.market_type == "spot" else config.margin_mode),
+        position_mode=config.position_mode,
+        leverage_by_symbol={str(symbol).upper(): 1.0},
+        execution_mode="l1",
+    )
+    strategy_identity = strategy_execution_identity(strategy)
+    data_fingerprint = checkpoint_fingerprint([
+        _snapshot_market_event(event) for event in rows
+    ])
+    config_fingerprint_value = config_fingerprint(config)
+    checkpoint_state = _load_l1_checkpoint(
+        resume_from,
+        data_fingerprint=data_fingerprint,
+        config_fingerprint_value=config_fingerprint_value,
+        run_config=run_config,
+        strategy_identity=strategy_identity,
+        total=len(rows),
+    )
+    checkpoint_cursor = (
+        int(checkpoint_state["driverState"]["cursor"])
+        if checkpoint_state is not None
+        else None
+    )
+    stop_index = _validate_l1_checkpoint_at(
+        checkpoint_at,
+        total=len(rows),
+        resumed_cursor=checkpoint_cursor,
+    )
+    if checkpoint_state is not None:
+        reset = getattr(strategy, "reset_for_resume", None)
+        if callable(reset):
+            reset()
     account = ObservedFuturesAccount(
         config.initial_capital,
         position_mode=config.position_mode,
@@ -1078,6 +1515,11 @@ def run_l1_backtest(
         risk_mode=risk_mode,
         clip_policy=clip_policy,
     )
+    execution_driver = ReplayDriver(
+        run_config,
+        model="l1-observed-queue-v1",
+    )
+    gateway.bind_execution_driver(execution_driver)
     orders = OrdersFacade(gateway)
     ctx = RuntimeContext(
         data=data, account=account_provider, positions=position_provider,
@@ -1089,6 +1531,7 @@ def run_l1_backtest(
     dispatcher = RuntimeEventDispatcher(
         gateway, ctx, report_events=ctx.runtime_events
     )
+    lifecycle = StrategyLifecycle(ctx, dispatcher)
     bar_rows = [event for event in rows if isinstance(event, BarClose)]
     prepare = getattr(strategy, "prepare", None)
     if callable(prepare):
@@ -1105,13 +1548,52 @@ def run_l1_backtest(
             for event in bar_rows
         ])
 
-    equity_series: list[dict[str, Any]] = []
-    exposure_series: list[dict[str, Any]] = []
+    report_series = (
+        checkpoint_state["sharedKernel"]["reportSeries"]
+        if checkpoint_state is not None
+        else {}
+    )
+    equity_series: list[dict[str, Any]] = list(
+        report_series.get("equity") or []
+    )
+    exposure_series: list[dict[str, Any]] = list(
+        report_series.get("exposure") or []
+    )
     last_mark = 0.0
-    initialized = False
     previous_bar_time: int | None = None
     total = len(rows)
-    for index, event in enumerate(rows):
+    start_index = 0
+    if checkpoint_state is not None:
+        shared = checkpoint_state["sharedKernel"]
+        driver_state = checkpoint_state["driverState"]
+        account.restore_state(shared["account"])
+        gateway.restore_state(shared["orders"])
+        data.restore_state(driver_state["data"])
+        execution_driver.restore(driver_state["executionDriver"])
+        last_mark = float(driver_state["lastMark"])
+        previous = driver_state.get("previousBarTime")
+        previous_bar_time = None if previous is None else int(previous)
+        account_provider.advance(last_mark)
+        position_provider.advance(last_mark, data.now)
+        orders._advance(data.now, last_mark)
+        lifecycle.initialize(strategy)
+        ctx.state.restore(shared["strategyState"])
+        ctx.universe.restore_from_state()
+        ctx.scheduler.restore(shared["scheduler"])
+        runtime_state = shared.get("strategyRuntime") or {}
+        if runtime_state:
+            restore = getattr(strategy, "restore_runtime_state", None)
+            if not callable(restore):
+                raise ValueError("strategy runtime checkpoint cannot be restored")
+            restore(dict(runtime_state))
+        dispatcher.restore(shared["dispatcher"])
+        ctx.runtime_events.clear()
+        ctx.runtime_events.extend(shared.get("runtimeEvents") or [])
+        start_index = int(driver_state["cursor"]) + 1
+
+    emitted_checkpoint: dict[str, Any] | None = None
+    for index in range(start_index, total):
+        event = rows[index]
         data.ingest(event)
         gateway.advance_time(event.local_receive_ts_ns)
         gateway.on_event(event)
@@ -1119,31 +1601,49 @@ def run_l1_backtest(
         account_provider.advance(last_mark)
         position_provider.advance(last_mark, data.now)
         orders._advance(data.now, last_mark)
-        if not initialized:
-            initialize = getattr(strategy, "initialize_context", None)
-            if not callable(initialize):
-                initialize = getattr(strategy, "initialize", None)
-            if callable(initialize):
-                initialize(ctx)
-            initialized = True
         if isinstance(event, BarClose):
-            callback = getattr(strategy, "on_bar", None)
-            if callable(callback):
-                dispatcher.dispatch_once()
-                ctx.scheduler.advance(previous_bar_time, data.now, ctx)
-                callback(ctx)
-                previous_bar_time = data.now
+            lifecycle.dispatch_bar(
+                strategy,
+                previous_time=previous_bar_time,
+                now=data.now,
+            )
+            previous_bar_time = data.now
         elif isinstance(event, (BboUpdate, TradeTick, MarkPriceUpdate)):
-            callback = getattr(strategy, "on_market_event", None)
-            if callable(callback):
-                callback(ctx, event)
+            lifecycle.dispatch_market_event(strategy, event)
         equity_series.append({"time": data.now, "sequence": event.receive_seq, "value": account.equity(last_mark)})
         exposure_series.append({"time": data.now, "sequence": event.receive_seq, "value": account.exposure(last_mark)})
         if on_progress is not None:
             on_progress(index + 1, total)
 
-    gateway.expire_all(data.now)
-    dispatcher.dispatch_once()
+        if stop_index == index:
+            emitted_checkpoint = _build_l1_checkpoint(
+                cursor=index,
+                total=total,
+                data_fingerprint=data_fingerprint,
+                config_fingerprint_value=config_fingerprint_value,
+                run_config=run_config,
+                strategy_identity=strategy_identity,
+                account=account,
+                gateway=gateway,
+                data=data,
+                ctx=ctx,
+                dispatcher=dispatcher,
+                strategy=strategy,
+                execution_driver=execution_driver,
+                last_mark=last_mark,
+                previous_bar_time=previous_bar_time,
+                equity_series=equity_series,
+                exposure_series=exposure_series,
+            )
+            break
+
+    if emitted_checkpoint is None:
+        gateway.expire_all(data.now)
+        lifecycle.dispatch_callbacks()
+    evidence = build_runtime_risk_evidence(
+        gateway._risk_controller,
+        generated_at_ms=data.now * 1000,
+    )
     return L1RuntimeResult(
         final_capital=account.equity(last_mark),
         equity_series=equity_series,
@@ -1162,6 +1662,14 @@ def run_l1_backtest(
             for position in account.positions.values()
         ],
         events=list(ctx.runtime_events),
+        checkpoint=emitted_checkpoint,
+        run_config=run_config,
+        driver=execution_driver.descriptor(),
+        strategy_identity=strategy_identity,
+        risk_capability_status=evidence["riskCapabilityStatus"],
+        risk_enforcement_status=evidence["riskEnforcementStatus"],
+        risk_evidence=evidence["riskEvidence"],
+        risk_evidence_error=evidence["riskEvidenceError"],
     )
 
 

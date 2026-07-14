@@ -564,6 +564,47 @@ def cmd_risk_demo_soak(args: argparse.Namespace) -> None:
         )
 
 
+def cmd_risk_demo_order_soak(args: argparse.Namespace) -> None:
+    from .backtest.engine.runtime.live import run_demo_order_soak
+
+    summary = asyncio.run(run_demo_order_soak(
+        confirmation=args.confirmation,
+        symbol=args.symbol,
+        interval=args.interval,
+        duration_seconds=args.duration_seconds,
+        poll_seconds=args.poll_seconds,
+        cycle_interval_seconds=args.cycle_interval_seconds,
+        state_timeout_seconds=args.state_timeout_seconds,
+        sync_timeout_seconds=args.sync_timeout_seconds,
+        max_order_notional=args.max_order_notional,
+        output_dir=args.output_dir,
+    ))
+    print_json(summary)
+    if not summary["passed"]:
+        raise ConfigError(
+            f"Demo order soak did not pass; evidence: {summary['summary']}"
+        )
+
+
+def cmd_risk_demo_fault_drill(args: argparse.Namespace) -> None:
+    from .backtest.engine.runtime.live import run_demo_fault_drill
+
+    summary = asyncio.run(run_demo_fault_drill(
+        symbol=args.symbol,
+        interval=args.interval,
+        output_dir=args.output_dir,
+        recovery_timeout_seconds=args.recovery_timeout_seconds,
+        sync_timeout_seconds=args.sync_timeout_seconds,
+        poll_seconds=args.poll_seconds,
+        rate_limit_backoff_seconds=args.rate_limit_backoff_seconds,
+    ))
+    print_json(summary)
+    if not summary["passed"]:
+        raise ConfigError(
+            f"Demo fault drill did not pass; evidence: {summary['summary']}"
+        )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m liang",
@@ -641,6 +682,73 @@ def build_parser() -> argparse.ArgumentParser:
         help="Also require the read-only Demo private stream and REST gap barrier",
     )
     set_handler(demo_soak, cmd_risk_demo_soak)
+
+    demo_order_soak = risk_subparsers.add_parser(
+        "demo-order-soak",
+        help="Run bounded open-and-flatten order cycles on Demo",
+    )
+    demo_order_soak.add_argument("--symbol", default="BTCUSDT")
+    demo_order_soak.add_argument("--interval", default="1m")
+    demo_order_soak.add_argument("--duration-seconds", type=float, default=300.0)
+    demo_order_soak.add_argument("--poll-seconds", type=float, default=1.0)
+    demo_order_soak.add_argument(
+        "--cycle-interval-seconds",
+        type=float,
+        default=60.0,
+    )
+    demo_order_soak.add_argument(
+        "--state-timeout-seconds",
+        type=float,
+        default=30.0,
+    )
+    demo_order_soak.add_argument(
+        "--sync-timeout-seconds",
+        type=float,
+        default=20.0,
+    )
+    demo_order_soak.add_argument(
+        "--max-order-notional",
+        type=float,
+        default=75.0,
+    )
+    demo_order_soak.add_argument(
+        "--output-dir",
+        default="reports/risk/demo-order-soak",
+    )
+    demo_order_soak.add_argument(
+        "--confirmation",
+        required=True,
+        help="Required exact Demo order-soak confirmation phrase",
+    )
+    set_handler(demo_order_soak, cmd_risk_demo_order_soak)
+
+    demo_fault_drill = risk_subparsers.add_parser(
+        "demo-fault-drill",
+        help="Inject read-only transport failures and verify recovery on Demo",
+    )
+    demo_fault_drill.add_argument("--symbol", default="BTCUSDT")
+    demo_fault_drill.add_argument("--interval", default="1m")
+    demo_fault_drill.add_argument(
+        "--recovery-timeout-seconds",
+        type=float,
+        default=30.0,
+    )
+    demo_fault_drill.add_argument(
+        "--sync-timeout-seconds",
+        type=float,
+        default=20.0,
+    )
+    demo_fault_drill.add_argument("--poll-seconds", type=float, default=0.25)
+    demo_fault_drill.add_argument(
+        "--rate-limit-backoff-seconds",
+        type=float,
+        default=2.0,
+    )
+    demo_fault_drill.add_argument(
+        "--output-dir",
+        default="reports/risk/demo-fault-drill",
+    )
+    set_handler(demo_fault_drill, cmd_risk_demo_fault_drill)
 
     backtest = subparsers.add_parser("backtest", help="Run backtests and prepare market data")
     backtest_subparsers = backtest.add_subparsers(dest="backtest_command", required=True)

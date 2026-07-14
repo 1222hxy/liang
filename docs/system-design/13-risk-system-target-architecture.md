@@ -1,6 +1,6 @@
 # 13 · 完整风险系统目标架构
 
-> 状态：**目标规范；R0–R7 已完成，R8 进行中**
+> 状态：**目标规范；R0–R8 已完成，Live 发布门关闭**
 > 规范日期：2026-07-14
 > 适用范围：Bar 回测、L1 观测回放、Demo/Testnet、显式启用的 Live
 > 实施路线：[风险系统收敛路线图](../ctx/17-risk-system-convergence-roadmap.md)
@@ -19,8 +19,9 @@
 独立双路径 Gate 和安全缩量，R4 已实现 `ctx.risk` 的只读策略接口，R5 已实现
 报告、API、UI 和 AI Context；R6 已完成多策略/四后端一致性，R7 已一次性接管标准
 订单路径。R8 已完成持久 EventLog、checkpoint/reconcile 锁、kill switch、USD-M
-私有流健康门/REST gap 屏障和短时只读 Demo 私有流恢复证据，仍缺长时写入 Demo
-验收、真实断网/限流演练和人工签署。本文其余目标不证明接口已经实现。当前可用能力仍以代码、测试、
+私有流健康门/REST gap 屏障、受控故障与有界 Demo 写入验收。真实外部限流/物理
+断网、生产时长 SLO 和人工签署保留为 Live 发布门；本文其余目标不证明接口已经实现。
+当前可用能力仍以代码、测试、
 [运行时边界](../runtime-boundaries.md)和
 [后端能力清单](../backend-capability-inventory.md)为准。
 

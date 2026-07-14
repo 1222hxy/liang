@@ -1,4 +1,4 @@
-import { Braces, CircleDollarSign, ClipboardList, FileClock, Logs, PackageCheck, ReceiptText, ScrollText, TrendingUp } from 'lucide-react'
+import { Braces, CircleDollarSign, ClipboardList, Cpu, FileClock, Logs, PackageCheck, ReceiptText, ScrollText, ShieldCheck, TrendingUp } from 'lucide-react'
 import { EvidenceInspector } from '@/components/evidence/evidence-inspector'
 import { EvidenceTable, type EvidenceRecord } from '@/components/evidence/evidence-table'
 import { MetricGrid, type MetricDefinition } from '@/components/evidence/metric-grid'
@@ -18,6 +18,11 @@ interface ReportEvidenceData extends ReportRecord {
   orderLifecycle?: EvidenceRecord[]
   orders?: EvidenceRecord[]
   positions?: EvidenceRecord[]
+  riskCapabilityStatus?: unknown
+  riskEnforcementStatus?: unknown
+  riskEvidence?: unknown
+  riskEvidenceError?: unknown
+  runtime?: ReportRecord
   source?: ReportRecord
   strategy?: ReportRecord
   summary?: ReportRecord
@@ -102,18 +107,28 @@ export function ReportExecutionEvidence({ report }: { report: ReportEvidenceData
 }
 
 export function ReportReproductionEvidence({ report }: { report: ReportEvidenceData }) {
+  const riskEvidence = {
+    riskCapabilityStatus: report.riskCapabilityStatus,
+    riskEnforcementStatus: report.riskEnforcementStatus,
+    riskEvidenceError: report.riskEvidenceError,
+    riskEvidence: report.riskEvidence,
+  }
   return (
     <Tabs defaultValue="snapshot" className="space-y-3">
       <TabsList className="max-w-full justify-start overflow-x-auto" variant="line">
         <TabsTrigger value="snapshot">参数快照</TabsTrigger>
         <TabsTrigger value="source">数据来源</TabsTrigger>
         <TabsTrigger value="strategy">策略定义</TabsTrigger>
+        <TabsTrigger value="runtime"><Cpu className="size-3.5" />运行契约</TabsTrigger>
+        <TabsTrigger value="risk"><ShieldCheck className="size-3.5" />风险证据</TabsTrigger>
         <TabsTrigger value="meta">报告元数据</TabsTrigger>
         <TabsTrigger value="raw">完整报告</TabsTrigger>
       </TabsList>
       <TabsContent value="snapshot"><EvidenceInspector data={report.configSnapshot || {}} label="不可变参数快照" defaultExpandedDepth={2} /></TabsContent>
       <TabsContent value="source"><EvidenceInspector data={report.source || {}} label="数据来源证据" defaultExpandedDepth={2} /></TabsContent>
       <TabsContent value="strategy"><EvidenceInspector data={report.strategy || {}} label="策略定义证据" defaultExpandedDepth={2} /></TabsContent>
+      <TabsContent value="runtime"><EvidenceInspector data={report.runtime || {}} label="统一运行契约" defaultExpandedDepth={3} /></TabsContent>
+      <TabsContent value="risk"><EvidenceInspector data={riskEvidence} label="规范风险证据" defaultExpandedDepth={2} /></TabsContent>
       <TabsContent value="meta"><EvidenceInspector data={report.meta || {}} label="报告元数据" defaultExpandedDepth={2} /></TabsContent>
       <TabsContent value="raw"><EvidenceInspector data={report} label="完整后端报告" defaultExpandedDepth={1} /></TabsContent>
     </Tabs>

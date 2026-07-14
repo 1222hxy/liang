@@ -7,9 +7,22 @@
 规范 Bundle 示例见 `strategies/example-sma-cross/`，完整契约和迁移状态见
 [Strategy Bundle 路线图](./21-strategy-bundle-contract-and-roadmap.md)。
 
-## 1. 当前原生生命周期
+## 0. 当前 `ctx-v1` 统一生命周期
 
-**状态：当前可用（同步 bar 生命周期）**
+**状态：当前可用（Bar、L1、Demo、Live）**
+
+新 Bundle 固定导出同步 `initialize(ctx)`、`on_bar(ctx)`，可选导出
+`on_order_update(ctx, order)` 和 `on_fill(ctx, fill)`。四后端均由同一个
+`StrategyLifecycle` 调用：每次 fresh/resume execution 先注册并调用一次可恢复安全的
+`initialize`，恢复 checkpoint 时随后覆盖持久状态；每个决策点先派发既有订单/成交
+回调和到期 scheduler，再调用 `on_bar`。新订单不能回溯成交在触发本次决策的市场事件上。
+
+`ctx-v1` 不暴露 `prepare(all_bars)`，也不向策略公开 execution mode、matcher、venue 或
+adapter。下面 class 与 façade 章节是 compatibility 行为说明，不是新 Bundle 契约。
+
+## 1. 兼容 class 生命周期
+
+**状态：兼容入口；不用于新 `ctx-v1` Bundle**
 
 当前 `run_runtime_backtest()` 接受一个实现以下接口的策略对象：
 
@@ -188,9 +201,9 @@ assert ctx.state["counter"] == 2
 ```
 
 写入值必须能通过 `json.dumps`；不可序列化对象会立即抛 `TypeError`。当前仍只
-Bar runtime 已支持带 engine/config/data fingerprint 校验的严格 JSON checkpoint 与
-确定性 resume。checkpoint 由调用者持有；任务落盘、跨进程恢复和 live venue 对账恢复
-仍未实现。
+Bar、L1 和 Demo/Live checkpoint 已统一为 v2 顶层分区：`identity`、`sharedKernel`、
+`driverState`。回放恢复校验代码/环境/配置身份并证明任意边界续跑等价；Venue 恢复还要
+先完成 EventLog 水位校验和 venue reconcile，不能只凭 checkpoint 解锁新增风险。
 
 ## 3. 长期稳定生命周期
 
@@ -297,15 +310,15 @@ UTC 日界
 用户定义的调度会话
 ```
 
-因此 `before_session` / `after_session` 不等同于交易所开盘和收盘。稳定配置应
-明确：
+因此 `before_session` / `after_session` 不等同于交易所开盘和收盘。未来稳定 Clock
+配置应明确：
 
 ```python
-ctx.environment.session_timezone
-ctx.environment.session_boundary
+ctx.clock.session_timezone
+ctx.clock.session_boundary
 ```
 
-默认建议使用 UTC 日界。
+默认建议使用 UTC 日界。execution mode、venue 和 adapter capability 不通过该接口暴露。
 
 ## 6. 生命周期异常
 

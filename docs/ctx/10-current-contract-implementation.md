@@ -1,13 +1,14 @@
 # 当前 `ctx` 契约实施说明（A–K）
 
-> 历史交付快照：本文主要记录 2026-07-10 的 A–K 基线。其后的动态 universe、
+> 历史交付快照：本文的 A–K 主要记录 2026-07-10 的基线。其后的动态 universe、
 > checkpoint/misfire、研究函数和工作台能力见
 > [12-delivery-plan-research-workbench-completion.md](./12-delivery-plan-research-workbench-completion.md)
-> 与 [`runtime-boundaries.md`](../runtime-boundaries.md)。正文中的“尚未”应按该后续记录
-> 和当前代码重新核对。
+> 与 [`runtime-boundaries.md`](../runtime-boundaries.md)。当前统一后端事实以本文 L、
+> [阶段 A-I 记录](./27-unified-strategy-backend-convergence-plan.md)和当前测试为准；A–K
+> 中与其冲突的旧“尚未”仅用于历史追溯。
 >
-> 2026-07-14 增量：canonical Gate、原生 `ctx.risk`、Live checkpoint/EventLog、
-> startup reconcile 和只读 Demo 跨进程恢复已经完成；本节 B 已按当前事实更新。
+> 2026-07-14 增量：canonical Gate、R8 Demo 验收以及 Bar/L1/Demo/Live 共享交易内核、
+> 生命周期、checkpoint 和报告证据已经完成；Live 发布门仍保持关闭。
 
 本文记录截至 2026-07-10 已由代码和测试锁定、但过去在文档中描述不完整或
 已经过时的契约。它是实施索引，不替代各主题文档：
@@ -23,6 +24,33 @@
 本说明按 A–J 分层，每层都区分“当前实现”“公共契约”“验证”和“尚未完成”。
 任何真实交易仍默认关闭；以下 live 行为只描述显式启用订单并通过安全门后的
 runtime，不授权连接 mainnet 或提交真实订单。
+
+## L. 统一策略后端与共享交易内核（当前）
+
+### 当前实现
+
+- `RunConfig` 在装配前冻结 market、symbols、primary symbol、timeframe、margin mode、
+  position mode、逐 symbol leverage 和 execution mode；execution mode 不进入策略表面。
+- Bar/L1 由 `ReplayDriver` 驱动，Demo/Live 由 `VenueDriver` 驱动；Driver 只交换规范
+  `OrderEvent`/`FillEvent`，拒绝重复、冲突和乱序事实。
+- 四后端共用 `StrategyLifecycle`；新 Bundle 只有 `initialize/on_bar` 与可选
+  `on_order_update/on_fill`，没有 `prepare(all_bars)`。
+- Bar/L1 的 fill、钱包、仓位、funding 和保证金权威状态进入同一 Account Kernel；
+  Demo/Live 将 venue 原子快照投影到该内核镜像。
+- Cash、cross、isolated 由 policy 组合；one-way 使用 `symbol:BOTH`，hedge 使用
+  `symbol:LONG/SHORT`。
+- 每个 opening `OrderCommand` 携带只能消费一次的 canonical Gate decision identity。
+- checkpoint v2 固定为 `identity/sharedKernel/driverState`；Bundle SHA-256 和环境指纹
+  参与恢复身份校验。
+- 主报告保存 `runtime.runConfig`、driver descriptor、Bundle/环境身份、approximations、
+  risk capability/enforcement 状态和完整 canonical risk evidence。读取报告时重新校验
+  evidence，篡改降为 `invalid`；有效零订单运行仍为 `enforced`。
+
+### 验证
+
+`tests/test_unified_trading_kernel.py` 覆盖配置、事件、approval、ledger、cash/cross/
+isolated 与 checkpoint；`tests/test_backend_conformance.py` 将同一个冻结 Bundle 不改源码
+运行在 Bar、L1、离线 Demo 和离线 Live，并比较统一身份、风险证据与 checkpoint 结构。
 
 ## A. 文档和契约基线
 
@@ -69,11 +97,12 @@ bar backtest、L1 replay 和 demo/live gateway 共用 `OrderIntent`、订单状�
 
 ### 尚未完成
 
-`ctx.risk` 已是标准 runtime 的原生只读对象；`ctx.clock/log/environment/portfolio/accounts`
-仍是后续原生对象；`ctx.state`
+`ctx.risk` 已是标准 runtime 的原生只读对象；`ctx.clock/log/portfolio/accounts`
+仍是后续原生对象，backend/mode capability 刻意不作为 `ctx.environment` 暴露；`ctx.state`
 与 `ctx.scheduler` 已进入当前契约，Bar runtime checkpoint/resume 和显式 misfire policy
-已由后续阶段交付，Live session 也具备 checkpoint/EventLog；但应用任务持久化、Spot `ctx`、
-L1/demo/live 多 symbol、原生多账户/portfolio 和统一事件内核仍未完成。
+已由后续阶段交付，L1 与 Live 也具备 v2 checkpoint；但应用任务持久化、完整 Spot 产品
+工作流、L1/demo/live 多 symbol 和原生多账户/portfolio 仍未完成。规范执行事件、共享
+账户内核和风险证据已经由本页 L 完成。
 
 ## B. demo/live 订单 polling reconcile
 
@@ -145,7 +174,8 @@ trades（当前 limit=100）
 - 查询窗口外、本地从未记录的 venue 订单发现；
 - 历史订单和 trades 的分页/游标追赶；
 - Manager/API 级 stale/reconciling/last-success 运维视图；session 和 soak 已公开状态；
-- 长时 Demo 订单 soak、真实断网/限流演练和人工签署。
+- 生产时长 Demo SLO、真实外部断网/限流观测和 Live 人工签署；R8 已完成有界写入
+  soak 与受控 network/429/418/user-stream 故障演练。
 
 因此当前能力是“可跨进程恢复的有限 user-stream + REST 对账”，不是完整 venue 账本。
 
@@ -432,5 +462,5 @@ partial bar 配置尚未实现。基础 bar 的多 symbol 因果对齐已完成�
 ### 尚未完成
 
 L1 replay、demo/live session 的多 symbol 事件循环，原生 `ctx.portfolio` /
-`ctx.accounts`，多账户、Spot 组合、hedge mode、isolated 独立钱包和部分清算尚未
-实现。
+`ctx.accounts`、多账户、完整 Spot 组合和部分清算尚未实现。共享内核的 hedge position
+key 与 isolated 独立余额 policy 已完成，但 Venue 产品会话仍限制为 one-way。

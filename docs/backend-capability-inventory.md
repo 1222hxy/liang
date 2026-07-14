@@ -16,9 +16,14 @@
 > mode 一致的公共 REST 路由和交易所时钟校准，以及 USD-M 私有流重连、健康门和
 > REST gap 屏障；应用任务数据库仍未实现。
 
-> **风险系统 R0–R8 边界**：R0–R7 已完成并接管标准订单路径；R8 已完成离线安全
-> 工程和短时只读 Demo 私有流/恢复证据，仍缺约定长时写入 Demo soak、真实网络/
-> 限流演练和人工签署。证据见
+> **统一后端 A-I 增量（2026-07-14）**：Bar/L1 已收敛为 Replay Driver，Demo/Live
+> 已收敛为 Venue Driver；四者共享不可变 `RunConfig`、`StrategyLifecycle`、规范执行
+> 事件、Account Kernel、canonical Gate、v2 checkpoint 分区和报告证据。Bundle SHA-256
+> 与安装环境指纹分离，策略不可见 backend/execution mode。Live 默认关闭。
+
+> **风险系统 R0–R8 边界**：R0–R8 已完成并接管标准订单路径；R8 已完成离线安全、
+> Demo 私有流/恢复、受控故障和有界写入 soak。429/418 为 adapter 注入，人工签署
+> 仍是未来 Live 发布门；Live 默认关闭。证据见
 > [风险路线图](./ctx/17-risk-system-convergence-roadmap.md)与
 > [R7/R8 记录](./ctx/26-risk-cutover-and-live-readiness-r7-r8.md)。
 
@@ -44,9 +49,9 @@
 采集和回放约 80%，而无人值守 Demo/Live 仍约 30%--40%。
 
 本次确定性 checkpoint/resume 使离线回测的可中断、可审计和可复现性明显提升，
-因此由先前的约 70% 上调至约 72%；它**不**提升 Demo/Live 交易闭环的评级。后者
-仍受长时真实 Demo 写入验收、公共行情健康、分页追赶、动态账户风险、限流演练和
-人工运维签署等高权重缺口限制。
+因此由先前的约 70% 上调至约 72%；R8 的有界 Demo 验收**不**等于无人值守 Live
+闭环。后者仍受生产时长/SLO、公共行情健康、分页追赶、动态账户风险、真实外部限流
+观测和人工运维签署等高权重缺口限制。
 
 ## 3. 当前后端边界（先确定什么不应该被误设计）
 
@@ -73,7 +78,7 @@ FastAPI ──┼── exchange adapter registry ── Binance Spot / USD-M ad
 | ARC-04 | Demo 为默认交易模式 | **可用** | 未配置时为 `demo`；不能在业务层硬编码某个 Demo endpoint。 |
 | ARC-05 | Live 默认关闭且 fail-closed | **可用** | 必须同时有 live mode、enable flag、固定确认短语、正的订单额/杠杆上限、独立 live 凭证。 |
 | ARC-06 | 交易所原始负载隔离 | **有限** | API 多数读接口已规范化 DTO；部分写接口仍回传 adapter/SDK payload，需继续统一命令与回执模型。 |
-| ARC-07 | 统一领域事件日志 | **缺失** | 市场、策略、风险、命令、venue 回执、成交、对账尚未形成持久 append-only EventLog。 |
+| ARC-07 | 统一领域事件与日志 | **有限** | 四后端已有规范订单/成交事件、单调 sequence、去重/冲突拒绝和统一 checkpoint 分区；Live 有持久 hash-chain EventLog，跨全部 driver 的持久 append-only log 尚未统一。 |
 | ARC-08 | 多交易所实际接入 | **缺失** | 架构允许，除 Binance 外没有 adapter、规则映射或验收夹具。 |
 
 ## 4. 平台配置、安全与通用 API 能力
@@ -216,11 +221,11 @@ OrderIntent
 
 | 编号 | 原子能力 | 状态 | 可验证结果与当前边界 |
 | --- | --- | --- | --- |
-| RUN-01 | 原生策略生命周期 | **可用** | `RuntimeStrategy.prepare`、`on_bar(ctx)` 运行在标准 runtime。 |
+| RUN-01 | 原生策略生命周期 | **可用** | `ctx-v1` 固定 `initialize/on_bar` 与可选订单/成交回调，四后端共用 `StrategyLifecycle`；`prepare` 仅属兼容 class。 |
 | RUN-02 | 受控脚本策略加载 | **有限** | script façade 提供聚宽式入口及受限 imports/builtins；不是通用安全沙箱。 |
 | RUN-03 | 构建受控决策上下文 | **可用** | `ctx.data/account` 为只读投影；`positions/orders/universe` 的命令仍经过风险、执行和审计边界。 |
 | RUN-04 | 严格 JSON 策略状态快照与恢复 | **可用** | `ctx.state` 拒绝非 JSON 值；snapshot/restore 是 detached 且原位恢复，脚本 `g` 同步纳入 checkpoint。 |
-| RUN-05 | 参数注入 | **可用** | `ctx.params` 向策略暴露运行参数；当前未强制不可变。 |
+| RUN-05 | 参数注入 | **可用** | Bundle manifest 默认值与 override 严格校验后以深只读 `ctx.params` 暴露；旧 class 字典只属兼容。 |
 | RUN-06 | 静态候选池声明 | **可用** | universe 在数据加载前声明，运行中不可任意拉取未声明标的。 |
 | RUN-07 | 动态 active universe | **可用** | active 集合是候选子集，变动记入 state 和 `UNIVERSE` 审计事件。 |
 | RUN-08 | inactive 仅拒绝加风险 | **可用** | 不活跃标的开/加/反手穿零被拒，减仓和平仓仍允许。 |
@@ -237,8 +242,8 @@ OrderIntent
 | RUN-19 | 日/周/月 UTC 调度 | **可用** | Scheduler 基于 bar event time 触发，支持 occurrence 语义。 |
 | RUN-20 | Bar scheduler occurrence checkpoint 与 misfire 策略 | **可用** | checkpoint 保存 occurrence cursor；`skip` / `fire_once` 对数据 gap 生成 `MISFIRE` 审计事件，未指定时保持 catch-up 兼容行为。 |
 | RUN-21 | 结构化策略日志 | **有限** | façade 已有 log 与报告日志；没有统一日志 schema、关联 ID 和外部收集。 |
-| RUN-22 | `ctx.clock` 与环境能力声明 | **设计中** | 仍需统一事件时间、可见时间、市场和模式能力。 |
-| RUN-23 | Live scheduler durable checkpoint 与 misfire 恢复 | **缺失** | 当前 scheduler checkpoint 只存在于调用者持有的 Bar snapshot；无持久 occurrence watermark、restart workflow 或 venue reconcile 门。 |
+| RUN-22 | `RunConfig` 与平台能力装配 | **可用** | market/symbols/timeframe/margin/position/leverage/execution mode 在装配前冻结；backend/mode capability 不暴露给策略。统一纳秒 Clock 仍是独立后续项。 |
+| RUN-23 | Live scheduler checkpoint 与恢复 | **有限** | scheduler 已进入 Live shared-kernel checkpoint，恢复受 EventLog 和 venue reconcile 门保护；仍无应用级常驻 supervisor 与完整任务恢复编排。 |
 | RUN-24 | 目标仓位与组合命令 | **可用** | `ctx.positions.target_quantity/value/percent/portfolio/close` 只生成正常 `OrderIntent`；活动订单存在时拒绝基于旧快照重复调仓。 |
 | RUN-25 | 逐 symbol 动态杠杆 | **有限** | Bar 可配置并 checkpoint；Demo/Live 经 adapter 和 live 上限；L1 明确只支持 1x。 |
 | RUN-26 | 脚本策略运行配置声明 | **可用** | 顶层 `set_strategy_config` 声明 market/leverage/margin mode/仓位与总敞口上限，Playground 和正式回测读取同一契约。 |
@@ -264,9 +269,9 @@ OrderIntent
 | BT-13 | bar 内保守账户级强平 | **有限** | 可取消活动单、全平、处理负权益和强平费；不等于交易所 tick 级清算。 |
 | BT-14 | isolated、部分减仓、ADL、margin-call 建模 | **缺失** | 当前 bar 强平不覆盖这些交易所语义。 |
 | BT-15 | 多标的步进与定时进度回调 | **可用** | runtime 可报告逐 bar 进度，用于任务 SSE。 |
-| BT-34 | 生成严格 JSON runtime checkpoint | **可用** | `checkpoint_at` 在完整处理指定 bar 后快照账户账本、订单/ID、dispatcher、scheduler、strategy state、报表前缀与审计事件。 |
-| BT-35 | 拒绝不兼容 checkpoint 续跑 | **可用** | resume 校验 engine/version、single/multi mode、symbol、data/config SHA-256 fingerprint、cursor 和 scheduler 注册。 |
-| BT-36 | 确定性单/多标的及脚本续跑 | **可用** | `resume_from` 从下一绝对 bar/clock 继续；测试证明每个非终点 checkpoint 与不中断结果字节等价。 |
+| BT-34 | 生成严格 JSON runtime checkpoint | **可用** | Bar/L1/Live v2 checkpoint 均分为 identity/sharedKernel/driverState；策略、账户、订单、风险、scheduler/dispatcher 与 driver cursor/watermark 分属明确边界。 |
+| BT-35 | 拒绝不兼容 checkpoint 续跑 | **可用** | resume 校验 engine/version、RunConfig、Bundle/环境身份、数据/config 指纹、cursor 和 scheduler 注册；Venue 还需 EventLog/reconcile。 |
+| BT-36 | 确定性回放续跑 | **可用** | Bar/L1 任意非终点 checkpoint 续跑与不中断结果等价；Demo/Live 恢复必须先对账，不把本地快照冒充 venue 权威。 |
 
 ### 8.2 任务、验证与报告
 
@@ -356,7 +361,7 @@ OrderIntent
 | --- | --- | --- | --- |
 | LIV-01 | 用标准 `RuntimeContext` 驱动 demo/live 策略 | **有限** | live session 与 backtest 共用 context/orders view，减少策略 API 分叉。 |
 | LIV-02 | 周期性拉取 closed K 线 | **有限** | REST polling 驱动 bar 决策，有轮询延迟。 |
-| LIV-03 | 周期性拉取 mark/account/position/order/trade | **有限** | 可构建 live provider 并调用 reconcile；Demo 可用无写能力的 soak runner。私有流加速订单/成交事实，账户/仓位仍以 REST reconcile 为最终同步屏障。 |
+| LIV-03 | 周期性拉取 mark/account/position/order/trade | **有限** | 可构建 live provider 并调用 reconcile；Demo 有只读和有界写入 soak runner。私有流加速订单/成交事实，账户/仓位仍以 REST reconcile 为最终同步屏障。 |
 | LIV-04 | 将 venue order status 单调合并 | **可用** | 不允许滞后 REST snapshot 将终态回退；未知 venue 状态标为 `UNKNOWN`。 |
 | LIV-05 | 对 venue trade 去重生成 Fill | **可用** | 以 venue order + trade ID/备用字段去重，避免重复 fill。 |
 | LIV-06 | 提交回执映射 client/venue order ID | **可用** | gateway 保存映射并可由后续 REST rows 收编。 |
@@ -364,19 +369,19 @@ OrderIntent
 | LIV-08 | 建立/续期/轮换 user listen key | **有限** | USD-M Demo/Live 已实现 mode 绑定的建立、keepalive、关闭和端点回退；Spot 与长时轮换验收仍缺失。 |
 | LIV-09 | 归一化 user order/fill/account/position event | **有限** | adapter 已归一化 USD-M 订单、成交、账户、仓位和 margin-call 事件；订单/成交直接合并，账户/仓位事件触发完整 REST reconcile。 |
 | LIV-10 | user event 去重、乱序合并 | **有限** | trade ID 去重和订单终态单调合并已接入；时间回退和未匹配成交会重新锁定并要求 REST reconcile，尚无 venue 可回放消费游标。 |
-| LIV-11 | WS 增量与 REST 快照同步屏障 | **有限** | 初连、重连、乱序和账户变更进入 reconciling，只有稳定边界上的完整 REST sync 才转为 healthy；已有离线测试和短时只读 Demo 证据，仍缺长时故障验收。 |
-| LIV-12 | 首次风险快照门 | **有限** | 账户/仓位未同步以及 user stream connecting/stale/reconciling 时拒绝新增风险；减仓保持可用，长时真实故障证据仍待补齐。 |
+| LIV-11 | WS 增量与 REST 快照同步屏障 | **有限** | 初连、重连、乱序和账户变更进入 reconciling，只有稳定边界上的完整 REST sync 才转为 healthy；已有离线、真实 Demo 写入和受控故障证据，仍缺生产时长 SLO 与 venue replay cursor。 |
+| LIV-12 | 首次风险快照门 | **有限** | 账户/仓位未同步以及 user stream connecting/stale/reconciling 时拒绝新增风险；减仓和 adapter 级应急清理保持可用，Live 长期证据仍待发布评审。 |
 | LIV-13 | 启动后收编既有 venue 订单 | **有限** | REST startup reconcile 可收编既有订单；client→venue 映射持久恢复，并由 restart lock 与 user-stream gap 屏障共同锁定新增风险。 |
 | LIV-14 | checkpoint 与 EventLog 恢复 | **有限** | 严格 JSON checkpoint 保存策略、订单、去重水位、scheduler/dispatcher、canonical ledger 和本地 user-stream generation/cursor/health；EventLog 每条 fsync、SHA-256 链式校验并与 checkpoint 水位绑定。恢复后仍须重连和完整 REST reconcile，不能把本地 cursor 当作 venue replay cursor。 |
 | LIV-15 | 公共行情 stale/gap 风险门 | **缺失** | L1 collector 能检测 depth gap，但 live execution session 尚未消费这类健康状态。 |
-| LIV-16 | 用户流断线风险门 | **有限** | connecting、stale 和 reconciling 均拒绝新增风险，重连后须通过 REST gap 屏障；已有自动化和短时只读 Demo 证据，仍缺真实断网长时演练。 |
+| LIV-16 | 用户流断线风险门 | **有限** | connecting、stale 和 reconciling 均拒绝新增风险，重连后须通过 REST gap 屏障；自动化、真实 Demo 和受控断连演练已通过，物理断网长时证据仍属 Live 发布评审。 |
 | LIV-17 | 动态账户风险限额 | **有限** | 已覆盖活动订单数、可配置单单限额、单品种/账户总敞口占权益和杠杆一致性；可用余额/MMR、日损失、回撤仍缺失。 |
-| LIV-18 | 执行速率与异常熔断 | **有限** | UNKNOWN 阈值会持久锁定新增风险；签名请求校准 venue 时间且仅对 `-1021` 重试一次，soak 单轮同步有硬超时。仍缺通用下撤单速率、ACK/fill 延迟与 429/418 分级策略。 |
+| LIV-18 | 执行速率与异常熔断 | **有限** | UNKNOWN 阈值会持久锁定新增风险；签名请求校准 venue 时间且仅对 `-1021` 重试一次，soak 单轮同步有硬超时并节流恢复。受控 429/418 注入验证了配置化退避，但仍缺通用下撤单速率、ACK/fill 延迟和生产级分级策略。 |
 | LIV-19 | kill switch | **可用** | 原子阻止新增风险、允许减仓、可调用 venue 全撤、进入 checkpoint，reset 要求固定人工确认短语并留下结构化审计。 |
 | LIV-20 | 实时 L1 本地模拟 session | **缺失** | 采集器与历史 matcher 尚未连接为常驻 event loop；默认仍应是 simulated gateway。 |
 | LIV-21 | Demo/Live 与本地 L1 shadow 对照 | **缺失** | 尚无同一命令同时记录 venue truth 与 local expected fills 的比较管线。 |
 | LIV-22 | 多标的 demo/live 组合会话 | **缺失** | 当前 live/L1 session 单 symbol；bar runtime 的多标的能力不能直接外推。 |
-| LIV-23 | Session 退出/故障订单清理 | **可用** | 正常停止、策略异常、同步异常和 kill switch 会尝试 adapter 全撤并记录 safety event/alert；歧义撤单保持 UNKNOWN，kill 状态可持久恢复。 |
+| LIV-23 | Session 退出/故障订单清理 | **可用** | 正常停止、策略异常、同步异常和 kill switch 会尝试 adapter 全撤并记录 safety event/alert；Demo order soak 在 session health 不可用时还能从 adapter 权威持仓显式 reduce-only 清理；歧义撤单保持 UNKNOWN，kill 状态可持久恢复。 |
 
 ## 11. 本地持久化、运维和可观测性
 

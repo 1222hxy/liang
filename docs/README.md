@@ -1,6 +1,6 @@
 # Liang 文档中心
 
-最后核对：2026-07-13
+最后核对：2026-07-14
 
 这里是项目文档的唯一入口。仓库里既有当前契约，也保留了实施记录、早期方案、
 页面逆向和 Binance 官方文档快照；它们的用途不同，不能按文件名或编号推断权威性。
@@ -40,6 +40,7 @@
 | 回测任务、报告与验证 | [回测与报告](./system-design/02-backtest.md)、[验证套件](./system-design/08-backtest-validation-suite.md) |
 | 本地策略、Quick Test、Bar 仓库 | [本地策略交付记录](./ctx/14-local-strategy-workflow-delivery-plan.md)、[Bar 仓库](./ctx/15-bar-warehouse-and-collector.md)、[Quick Test](./ctx/16-quick-test-playground-and-progress.md) |
 | Strategy Bundle 目标与迁移 | [Bundle 契约与 A-I 路线图](./ctx/21-strategy-bundle-contract-and-roadmap.md) |
+| 四后端共享内核与切换证据 | [统一后端 A-I 实施记录](./ctx/27-unified-strategy-backend-convergence-plan.md)、[运行时边界](./runtime-boundaries.md) |
 | L1 采集、质量和回放 | [L1 数据与撮合](./l1-observed-data-and-matching.md)、[能力路线图](./l1-realtime-trading-capability-roadmap.md) |
 | Exchange adapter、账户和订单 API | [后端能力清单](./backend-capability-inventory.md)、[Binance 覆盖](./binance_interface_coverage.md) |
 | 风险系统目标、路线与当前差距 | [目标架构](./system-design/13-risk-system-target-architecture.md)、[收敛路线图](./ctx/17-risk-system-convergence-roadmap.md)、[R0 契约](./ctx/18-risk-contract-r0.md)、[R1 纯内核](./ctx/19-risk-kernel-r1.md)、[R2 预占账本](./ctx/20-risk-ledger-r2.md)、[R6 后端一致性](./ctx/25-risk-backend-parity-r6-progress.md)、[R7/R8 就绪记录](./ctx/26-risk-cutover-and-live-readiness-r7-r8.md)、[对抗审计](./risk-r2-r3-adversarial-audit.md)、[后端能力清单](./backend-capability-inventory.md) |
@@ -72,15 +73,17 @@
   当成已实现功能清单。
 - `ctx/17-risk-system-convergence-roadmap.md` 持续记录完整风险系统的交付顺序和证据；
   `system-design/13-risk-system-target-architecture.md` 是最终目标规范，但两者都不证明
-  目标能力已经实现。R0-R7 已完成并由 canonical Gate、多策略调度、四后端 parity
-  和旧路径零引用证明；R8 已具备持久 EventLog、checkpoint/reconcile 锁、kill switch、
-  USD-M 私有流健康门/REST gap 屏障，以及只读 Demo 私有流与跨进程恢复短时证据；
-  仍缺约定长时 Demo 订单验收、真实断网/限流演练和人工签署。当前能力仍以代码、
-  测试和后端能力清单为准。
+  目标能力已经实现。R0-R8 已完成并由 canonical Gate、多策略调度、四后端 parity、
+  旧路径零引用、持久 EventLog、恢复锁、USD-M 私有流、受控故障与有界 Demo 写入证明。
+  R8 完成不启用 Live：真实外部限流/物理断网、生产时长 SLO 和人工签署继续作为独立
+  Live 发布门，当前能力仍以代码、测试和后端能力清单为准。
 - `ctx/21-strategy-bundle-contract-and-roadmap.md` 是每策略一个 Bundle 的当前契约；
   新建策略使用 `ctx-v1` 文件包，顶层 `strategies/*.py` 只保留兼容。统一风险 Gate
   已执行 Bundle 的 `risk.mode/clip_policy`，当前产品状态为 `enforced`；历史报告保留
   其生成时的 `declared-only` 值，不做原地改写。
+- `ctx/27-unified-strategy-backend-convergence-plan.md` 记录 Bar/L1 Replay Driver、
+  Demo/Live Venue Driver、共享 Account Kernel、统一 checkpoint/报告证据和四后端
+  conformance 的 A-I 切换。它不授权 Live；mainnet 仍默认关闭。
 
 ### 历史与研究材料
 

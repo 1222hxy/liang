@@ -25,8 +25,31 @@ or execution feature may be added to either compatibility runner.
 4. HftBacktest has no active run entry point or default dependency. Its source
    is retained only as an archived research reference and must not own the
    standard strategy contract.
-5. Application reports may normalize outputs from both paths, but shared report
-   shape does not imply a shared event loop or ledger.
+5. Standard Bar/L1/Demo/Live paths share lifecycle, canonical execution events,
+   account projection, risk evidence, and checkpoint partitions. Frozen preset
+   runners may share report helpers but do not become part of that kernel.
+
+## Unified backend kernel
+
+- Platform assembly freezes one `RunConfig` before creating a runtime. It owns
+  market, symbols, primary symbol, timeframe, margin mode, position mode,
+  leverage, and execution mode. Execution mode is not attached to `ctx`,
+  strategy parameters, or strategy state.
+- Bar and observed-liquidity L1 use `ReplayDriver`; Demo and Live use
+  `VenueDriver`. Drivers emit canonical `OrderEvent`/`FillEvent` facts and
+  enforce monotonic source identity. A single-use canonical Gate approval is
+  consumed at the command-to-driver boundary.
+- Replay fills mutate only `PositionLedger`/`AccountKernel`. Demo/Live venue
+  snapshots remain authoritative and are atomically projected into an
+  `AccountKernel` mirror; a submit response is never treated as a fill.
+- `CashPolicy`, `CrossMarginPolicy`, and `IsolatedMarginPolicy` are selected by
+  `RunConfig`. Matchers and adapters do not own account semantics.
+- Checkpoint v2 has exactly `identity`, `sharedKernel`, and `driverState`
+  sections. Venue restore additionally requires EventLog verification and
+  reconciliation before new risk can be unlocked.
+- Reports record RunConfig, driver model/version, Bundle SHA-256, a separate
+  installed-environment fingerprint, approximations, and canonical risk
+  evidence. Evidence is revalidated when a report is loaded.
 
 ## Migration state
 

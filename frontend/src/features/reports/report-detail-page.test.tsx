@@ -40,6 +40,11 @@ describe('ReportDetailPage', () => {
         engineOrders: [{ engineOrderId: 'engine-1', clientOrderId: 'client-1', side: 'BUY', requestedQuantity: 1, quantity: 1 }],
         generatedAt: '2026-07-12T10:00:00Z',
         reportId: 'report-1',
+        riskCapabilityStatus: 'active',
+        riskEnforcementStatus: 'enforced',
+        riskEvidence: { integritySha256: 'risk-hash' },
+        riskEvidenceError: '',
+        runtime: { runConfig: { marginMode: 'isolated' }, driver: { kind: 'replay' } },
         series: { custom: { signal: [{ time: 1_700_000_000, value: 0.5 }] }, drawdown: [{ time: 1_700_000_000, value: -0.01 }], equity: [{ time: 1_700_000_000, value: 10_000 }, { time: 1_700_003_600, value: 10_100 }], equityComparison: [{ time: 1_700_000_000, grossEquity: 10_010, netEquity: 10_000 }], exposure: [{ time: 1_700_000_000, value: 0.5 }], leverage: [{ time: 1_700_000_000, value: 2 }], monthlyReturns: [{ month: '2026-07', returnPct: 0.01 }], pnlDistribution: [{ tradeId: 1, pnl: 10 }], price: [{ time: 1_700_000_000, open: 100, high: 102, low: 99, close: 101 }] },
         source: { interval: '1h', symbol: 'BTCUSDT' },
         strategy: { id: 'alpha', name: 'Alpha Strategy' },
@@ -95,5 +100,15 @@ describe('ReportDetailPage', () => {
     await user.click(screen.getByRole('button', { name: '以此配置重跑' }))
 
     expect(await screen.findByText('clone target: mock')).toBeInTheDocument()
+  })
+
+  it('shows unified runtime and canonical risk evidence', async () => {
+    const user = userEvent.setup()
+    render(<TooltipProvider><MemoryRouter initialEntries={['/reports/detail?path=report.json']}><Routes><Route path="/reports/detail" element={<ReportDetailPage />} /></Routes></MemoryRouter></TooltipProvider>)
+    await user.click(screen.getByRole('tab', { name: '复现与原始' }))
+    await user.click(screen.getByRole('tab', { name: '运行契约' }))
+    expect(screen.getByRole('region', { name: '统一运行契约' })).toBeInTheDocument()
+    await user.click(screen.getByRole('tab', { name: '风险证据' }))
+    expect(screen.getByRole('region', { name: '规范风险证据' })).toBeInTheDocument()
   })
 })

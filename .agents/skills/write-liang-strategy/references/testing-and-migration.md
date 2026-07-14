@@ -20,6 +20,8 @@ Add focused tests for:
 - spot/futures or multi-symbol behavior actually declared by the manifest;
 - checkpoint/resume behavior when stateful logic changes.
 
+Every Bundle test suite must execute real strategy behavior, such as a causal signal transition and the resulting target/order command. A freeze/load-only smoke test is insufficient. Shared runtime changes additionally use the repository's four-backend conformance fixture; Bundle source must not branch on backend, execution mode, venue, matcher, or adapter.
+
 Do not connect to a network, exchange, demo endpoint, or Live endpoint in Bundle tests. Use repository test harnesses and deterministic fixtures.
 
 When a diagnostic appears, fix the named field/file first. Do not rename an invalid import, hide a dependency in dynamic import code, relax a test, or move unsupported behavior into a helper.

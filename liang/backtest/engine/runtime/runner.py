@@ -35,14 +35,19 @@ from .checkpoint import (
     restore_account,
     snapshot_account,
 )
+from .artifacts import strategy_execution_identity
 from .context import OrdersFacade, RuntimeContext, StrategyState
+from .config import RunConfig
 from .dispatcher import RuntimeEventDispatcher
+from .drivers import ReplayDriver
+from .lifecycle import StrategyLifecycle
 from .latency import BarLatencyEngine
 from .matching import BarMatcher
 from .orders import BacktestOrderGateway
 from .providers import AccountProvider, DataProvider, PositionProvider
 from .risk_gate import (
     RuntimeRiskLimits,
+    build_runtime_risk_evidence,
     decimal_from_number,
     positive_limit,
     resolve_strategy_risk_settings,
@@ -58,6 +63,13 @@ class RuntimeEngineResult:
     order_fills: list[dict[str, Any]]
     custom_series: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     checkpoint: dict[str, Any] | None = None
+    run_config: RunConfig | None = None
+    driver: dict[str, Any] = field(default_factory=dict)
+    strategy_identity: dict[str, Any] = field(default_factory=dict)
+    risk_capability_status: str = "active"
+    risk_enforcement_status: str = "unavailable"
+    risk_evidence: dict[str, Any] | None = None
+    risk_evidence_error: str = ""
 
 
 def _runtime_risk_limits(config: FuturesEngineConfig) -> RuntimeRiskLimits:
@@ -115,6 +127,20 @@ def run_runtime_backtest(bars: list[dict[str, Any]] | dict[str, list[dict[str, A
     if len(bars) < 2:
         raise ValueError("Need at least 2 bars to run the engine.")
     normalized_symbol = str(symbol).upper()
+    configured_symbol = normalized_symbol or str(
+        bars[0].get("symbol") or "PRIMARY"
+    ).upper()
+    run_config = RunConfig(
+        market=config.market_type,
+        symbols=(configured_symbol,),
+        primary_symbol=configured_symbol,
+        timeframe=str(bars[0].get("interval") or "1m"),
+        margin_mode=("cash" if config.market_type == "spot" else config.margin_mode),
+        position_mode=config.position_mode,
+        leverage_by_symbol={configured_symbol: config.leverage},
+        execution_mode="bar",
+    )
+    strategy_identity = strategy_execution_identity(strategy)
     data_signature = checkpoint_fingerprint(bars)
     engine_signature = config_fingerprint(config)
     checkpoint_state = _load_runtime_checkpoint(
@@ -123,6 +149,8 @@ def run_runtime_backtest(bars: list[dict[str, Any]] | dict[str, list[dict[str, A
         symbol=normalized_symbol,
         data_signature=data_signature,
         config_signature=engine_signature,
+        run_config=run_config,
+        strategy_identity=strategy_identity,
         total=len(bars),
     )
     stop_index = _validate_checkpoint_at(
@@ -141,6 +169,7 @@ def run_runtime_backtest(bars: list[dict[str, Any]] | dict[str, list[dict[str, A
     broker = Broker(config.rules, config.cost)
     account = FuturesAccount(
         initial_capital=config.initial_capital,
+        symbols=(configured_symbol,),
         market_type=config.market_type,
         leverage=config.leverage,
         margin_mode=config.margin_mode,
@@ -175,7 +204,13 @@ def run_runtime_backtest(bars: list[dict[str, Any]] | dict[str, list[dict[str, A
         clip_policy=clip_policy,
         risk_strategies=tuple(getattr(strategy, "runtime_risk_specs", ())),
     )
+    execution_driver = ReplayDriver(
+        run_config,
+        model="bar-next-open-v1",
+    )
+    gateway.bind_execution_driver(execution_driver)
     if checkpoint_state is not None:
+        execution_driver.restore(checkpoint_state["executionDriver"])
         gateway.restore_state(checkpoint_state["orders"])
     instrument_type = "spot" if config.market_type == "spot" else "usdm_futures"
     data = DataProvider(bars, symbol, instrument_type)
@@ -200,6 +235,7 @@ def run_runtime_backtest(bars: list[dict[str, Any]] | dict[str, list[dict[str, A
     dispatcher = RuntimeEventDispatcher(
         gateway, ctx, report_events=ctx.runtime_events
     )
+    lifecycle = StrategyLifecycle(ctx, dispatcher)
 
     prefix = (
         checkpoint_state.get("series") or {}
@@ -226,7 +262,6 @@ def run_runtime_backtest(bars: list[dict[str, Any]] | dict[str, list[dict[str, A
         metadata=config.funding_metadata,
     )
     marks = MarkPriceSchedule(config.mark_price_bars)
-    initialized = False
     start_index = 0
     if checkpoint_state is not None:
         runner_state = checkpoint_state["runner"]
@@ -244,9 +279,9 @@ def run_runtime_backtest(bars: list[dict[str, Any]] | dict[str, list[dict[str, A
             account,
             gateway,
             dispatcher,
+            lifecycle,
             checkpoint_state,
         )
-        initialized = True
         start_index = cursor + 1
 
     emitted_checkpoint: dict[str, Any] | None = None
@@ -350,15 +385,14 @@ def run_runtime_backtest(bars: list[dict[str, Any]] | dict[str, list[dict[str, A
             gateway.expire_all(now=time)
             if account.position is not None:
                 gateway.force_close(bar, broker, close, "end-of-range", volume, index)
-            dispatcher.dispatch_once()
+            lifecycle.dispatch_callbacks()
             gateway.expire_all(now=time)
         elif not risk_stopped:
-            if not initialized:
-                _initialize_strategy(strategy, ctx)
-                initialized = True
-            dispatcher.dispatch_once()
-            ctx.scheduler.advance(previous_time, time, ctx)
-            strategy.on_bar(ctx)
+            lifecycle.dispatch_bar(
+                strategy,
+                previous_time=previous_time,
+                now=time,
+            )
 
         # 6) Mark-to-market on this close.
         equity = account.equity(mark_bar["close"])
@@ -408,6 +442,9 @@ def run_runtime_backtest(bars: list[dict[str, Any]] | dict[str, list[dict[str, A
                     "lastMark": float(mark_bar["close"]),
                     "markSchedule": marks.snapshot(),
                 },
+                run_config=run_config,
+                execution_driver=execution_driver,
+                strategy_identity=strategy_identity,
             )
             break
 
@@ -419,12 +456,25 @@ def run_runtime_backtest(bars: list[dict[str, Any]] | dict[str, list[dict[str, A
     )
     result.events.extend(ctx.runtime_events)
     result.events.sort(key=lambda event: int(event.get("time", 0)))
+    evidence = build_runtime_risk_evidence(
+        gateway._risk_controller,
+        generated_at_ms=(
+            int(equity_series[-1]["time"]) * 1000 if equity_series else 0
+        ),
+    )
     return RuntimeEngineResult(
         result=result,
         order_events=[event.to_dict() for event in gateway.events],
         order_fills=[fill.to_dict() for fill in gateway.fill_records],
         custom_series=_build_custom_series(strategy),
         checkpoint=emitted_checkpoint,
+        run_config=run_config,
+        driver=execution_driver.descriptor(),
+        strategy_identity=strategy_identity,
+        risk_capability_status=evidence["riskCapabilityStatus"],
+        risk_enforcement_status=evidence["riskEnforcementStatus"],
+        risk_evidence=evidence["riskEvidence"],
+        risk_evidence_error=evidence["riskEvidenceError"],
     )
 
 
@@ -449,31 +499,52 @@ def _load_runtime_checkpoint(
     symbol: str,
     data_signature: str,
     config_signature: str,
+    run_config: RunConfig,
+    strategy_identity: Mapping[str, Any],
     total: int,
 ) -> dict[str, Any] | None:
     if resume_from is None:
         return None
     checkpoint = normalize_checkpoint(resume_from)
+    identity = checkpoint["identity"]
+    shared = checkpoint["sharedKernel"]
+    driver = checkpoint["driverState"]
     expected = {
         "mode": mode,
         "symbol": symbol,
         "dataFingerprint": data_signature,
         "configFingerprint": config_signature,
-        "totalBars": total,
+        "runConfig": run_config.to_dict(),
+        "strategyIdentity": dict(strategy_identity),
     }
     for key, value in expected.items():
-        if checkpoint.get(key) != value:
+        if identity.get(key) != value:
             raise ValueError(f"checkpoint {key} does not match this runtime input")
-    cursor = checkpoint.get("cursor")
+    cursor = driver.get("cursor")
     if isinstance(cursor, bool) or not isinstance(cursor, int) or not 0 <= cursor < total:
         raise ValueError("checkpoint cursor is outside the runtime timeline")
-    series = checkpoint.get("series")
+    if driver.get("totalBars") != total:
+        raise ValueError("checkpoint totalBars does not match this runtime input")
+    series = shared.get("reportSeries")
     if not isinstance(series, dict) or any(
         len(series.get(name) or []) != cursor + 1
         for name in ("equity", "drawdown", "exposure", "leverage")
     ):
         raise ValueError("checkpoint report series do not match its cursor")
-    return checkpoint
+    return {
+        "cursor": cursor,
+        "totalBars": driver["totalBars"],
+        "strategyState": shared.get("strategyState"),
+        "strategyRuntime": shared.get("strategyRuntime"),
+        "account": shared.get("account"),
+        "orders": shared.get("orders"),
+        "scheduler": shared.get("scheduler"),
+        "dispatcher": shared.get("dispatcher"),
+        "runtimeEvents": shared.get("runtimeEvents"),
+        "series": series,
+        "runner": driver.get("runner"),
+        "executionDriver": driver.get("executionDriver"),
+    }
 
 
 def _validate_checkpoint_at(
@@ -500,14 +571,6 @@ def _drawdown_stop_reached(drawdown: float, limit: float | None) -> bool:
     if not 0 < threshold <= 1:
         raise ValueError("max_drawdown_stop must be in (0, 1]")
     return drawdown <= -threshold
-
-
-def _initialize_strategy(strategy: Any, ctx: RuntimeContext) -> None:
-    initialize = getattr(strategy, "initialize_context", None)
-    if not callable(initialize):
-        initialize = getattr(strategy, "initialize", None)
-    if callable(initialize):
-        initialize(ctx)
 
 
 def _reset_strategy_for_resume(strategy: Any) -> None:
@@ -546,10 +609,11 @@ def _restore_runtime_objects(
     account: FuturesAccount,
     gateway: BacktestOrderGateway,
     dispatcher: RuntimeEventDispatcher,
+    lifecycle: StrategyLifecycle,
     checkpoint: dict[str, Any],
 ) -> None:
     """Re-register code-owned callbacks, then replace every data-owned cursor."""
-    _initialize_strategy(strategy, ctx)
+    lifecycle.initialize(strategy)
     ctx.state.restore(checkpoint["strategyState"])
     restore_account(account, checkpoint["account"])
     gateway.restore_state(checkpoint["orders"])
@@ -587,30 +651,42 @@ def _build_runtime_checkpoint(
     exposure_series: list[dict[str, Any]],
     leverage_series: list[dict[str, Any]],
     runner_state: dict[str, Any],
+    run_config: RunConfig,
+    execution_driver: ReplayDriver,
+    strategy_identity: Mapping[str, Any],
 ) -> dict[str, Any]:
     checkpoint = {
         "engine": RUNTIME_CHECKPOINT_ENGINE,
         "version": RUNTIME_CHECKPOINT_VERSION,
-        "mode": mode,
-        "symbol": symbol,
-        "cursor": cursor,
-        "totalBars": total,
-        "dataFingerprint": data_signature,
-        "configFingerprint": config_signature,
-        "strategyState": ctx.state.snapshot(),
-        "strategyRuntime": _snapshot_strategy_runtime(strategy),
-        "account": snapshot_account(account),
-        "orders": gateway.snapshot_state(),
-        "scheduler": ctx.scheduler.snapshot(),
-        "dispatcher": dispatcher.snapshot(),
-        "runtimeEvents": list(ctx.runtime_events),
-        "series": {
-            "equity": equity_series,
-            "drawdown": drawdown_series,
-            "exposure": exposure_series,
-            "leverage": leverage_series,
+        "identity": {
+            "mode": mode,
+            "symbol": symbol,
+            "dataFingerprint": data_signature,
+            "configFingerprint": config_signature,
+            "runConfig": run_config.to_dict(),
+            "strategyIdentity": dict(strategy_identity),
         },
-        "runner": runner_state,
+        "sharedKernel": {
+            "strategyState": ctx.state.snapshot(),
+            "strategyRuntime": _snapshot_strategy_runtime(strategy),
+            "account": snapshot_account(account),
+            "orders": gateway.snapshot_state(),
+            "scheduler": ctx.scheduler.snapshot(),
+            "dispatcher": dispatcher.snapshot(),
+            "runtimeEvents": list(ctx.runtime_events),
+            "reportSeries": {
+                "equity": equity_series,
+                "drawdown": drawdown_series,
+                "exposure": exposure_series,
+                "leverage": leverage_series,
+            },
+        },
+        "driverState": {
+            "cursor": cursor,
+            "totalBars": total,
+            "executionDriver": dict(execution_driver.snapshot()),
+            "runner": runner_state,
+        },
     }
     return json_clone(checkpoint, label="runtime checkpoint")
 
@@ -633,6 +709,17 @@ def _run_multi_runtime_backtest(
     primary = str(symbol).upper() if symbol else (symbols[0] if symbols else "")
     if primary not in normalized:
         raise ValueError(f"primary symbol {primary!r} has no bars")
+    run_config = RunConfig(
+        market=config.market_type,
+        symbols=tuple(symbols),
+        primary_symbol=primary,
+        timeframe=str(normalized[primary][0].get("interval") or "1m"),
+        margin_mode=("cash" if config.market_type == "spot" else config.margin_mode),
+        position_mode=config.position_mode,
+        leverage_by_symbol={item: config.leverage for item in symbols},
+        execution_mode="bar",
+    )
+    strategy_identity = strategy_execution_identity(strategy)
     instrument_type = "spot" if config.market_type == "spot" else "usdm_futures"
     data = DataProvider(normalized, primary, instrument_type)
     alignment = data.alignment
@@ -648,6 +735,8 @@ def _run_multi_runtime_backtest(
         symbol=primary,
         data_signature=data_signature,
         config_signature=engine_signature,
+        run_config=run_config,
+        strategy_identity=strategy_identity,
         total=len(alignment.timeline),
     )
     stop_index = _validate_checkpoint_at(
@@ -669,6 +758,7 @@ def _run_multi_runtime_backtest(
     }
     account = FuturesAccount(
         initial_capital=config.initial_capital, market_type=config.market_type,
+        symbols=tuple(symbols),
         leverage=config.leverage,
         margin_mode=config.margin_mode,
         max_position_fraction=config.max_position_fraction,
@@ -700,7 +790,13 @@ def _run_multi_runtime_backtest(
         clip_policy=clip_policy,
         risk_strategies=tuple(getattr(strategy, "runtime_risk_specs", ())),
     )
+    execution_driver = ReplayDriver(
+        run_config,
+        model="bar-next-open-v1",
+    )
+    gateway.bind_execution_driver(execution_driver)
     if checkpoint_state is not None:
+        execution_driver.restore(checkpoint_state["executionDriver"])
         gateway.restore_state(checkpoint_state["orders"])
     account_prov = AccountProvider(
         account,
@@ -724,6 +820,7 @@ def _run_multi_runtime_backtest(
     dispatcher = RuntimeEventDispatcher(
         gateway, ctx, report_events=ctx.runtime_events
     )
+    lifecycle = StrategyLifecycle(ctx, dispatcher)
     funding = {
         item: FundingSchedule(
             config.funding_rates_by_symbol.get(
@@ -779,7 +876,6 @@ def _run_multi_runtime_backtest(
         else config.initial_capital
     )
     risk_stopped = bool(runner_checkpoint.get("riskStopped", False))
-    initialized = False
     total = len(alignment.timeline)
     progress_step = max(1, total // 100)
     start_index = 0
@@ -801,9 +897,9 @@ def _run_multi_runtime_backtest(
             account,
             gateway,
             dispatcher,
+            lifecycle,
             checkpoint_state,
         )
-        initialized = True
         start_index = cursor + 1
 
     emitted_checkpoint: dict[str, Any] | None = None
@@ -949,16 +1045,15 @@ def _run_multi_runtime_backtest(
                     now=int(time),
                     position_index=source_index,
                 )
-            dispatcher.dispatch_once()
+            lifecycle.dispatch_callbacks()
             gateway.expire_all(now=int(time))
         elif not risk_stopped:
-            if not initialized:
-                _initialize_strategy(strategy, ctx)
-                initialized = True
-            dispatcher.dispatch_once()
             previous_clock = alignment.timeline[clock_index - 1] if clock_index else None
-            ctx.scheduler.advance(previous_clock, int(time), ctx)
-            strategy.on_bar(ctx)
+            lifecycle.dispatch_bar(
+                strategy,
+                previous_time=previous_clock,
+                now=int(time),
+            )
 
         equity = account.equity(last_marks)
         peak_equity = max(peak_equity, equity)
@@ -1021,6 +1116,9 @@ def _run_multi_runtime_backtest(
                         item: marks[item].snapshot() for item in symbols
                     },
                 },
+                run_config=run_config,
+                execution_driver=execution_driver,
+                strategy_identity=strategy_identity,
             )
             break
 
@@ -1040,12 +1138,25 @@ def _run_multi_runtime_backtest(
     result.events.sort(
         key=lambda event: (int(event.get("time", 0)), str(event.get("symbol", "")))
     )
+    evidence = build_runtime_risk_evidence(
+        gateway._risk_controller,
+        generated_at_ms=(
+            int(equity_series[-1]["time"]) * 1000 if equity_series else 0
+        ),
+    )
     return RuntimeEngineResult(
         result=result,
         order_events=[event.to_dict() for event in gateway.events],
         order_fills=[fill.to_dict() for fill in gateway.fill_records],
         custom_series=_build_custom_series(strategy),
         checkpoint=emitted_checkpoint,
+        run_config=run_config,
+        driver=execution_driver.descriptor(),
+        strategy_identity=strategy_identity,
+        risk_capability_status=evidence["riskCapabilityStatus"],
+        risk_enforcement_status=evidence["riskEnforcementStatus"],
+        risk_evidence=evidence["riskEvidence"],
+        risk_evidence_error=evidence["riskEvidenceError"],
     )
 
 
@@ -1121,8 +1232,7 @@ def _portfolio_requires_liquidation(
     account: FuturesAccount,
     marks: dict[str, float],
 ) -> bool:
-    maintenance = account.maint_margin(marks)
-    return maintenance > 0 and account.margin_balance(marks) < maintenance
+    return account.requires_liquidation(marks)
 
 
 def _build_indicator_series(strategy: Any, bars: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:

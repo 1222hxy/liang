@@ -113,7 +113,7 @@ def test_report_retains_intent_decision_snapshot_and_ledger_evidence():
 def test_report_has_a_fixed_canonical_contract_vector():
     report, _ = _report()
     digest = sha256(dumps_risk_report(report).encode("utf-8")).hexdigest()
-    assert digest == "74ed734d70b597fa88e81c631ca696bde8932b01ef22daa127fdb12681052982"
+    assert digest == "539c4feac7d76d7c1669d727b4b1584b2200b634a79c18edcda4ab19c59334c9"
 
 
 def test_atomic_persistence_listing_and_strict_schema_validation(tmp_path):

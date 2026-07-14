@@ -31,9 +31,18 @@ from typing import Any, Callable
 from liang.risk import ClipPolicy, ExecutionBackend, RiskMode
 
 from ..context import OrdersFacade, RuntimeContext
+from ..config import RunConfig
 from ..checkpoint import json_clone
 from ..dispatcher import RuntimeEventDispatcher
-from ..risk_gate import RuntimeRiskLimits, positive_limit
+from ..drivers import VenueDriver
+from ..artifacts import strategy_execution_identity
+from ..account_kernel import AccountKernel
+from ..lifecycle import StrategyLifecycle
+from ..risk_gate import (
+    RuntimeRiskLimits,
+    build_runtime_risk_evidence,
+    positive_limit,
+)
 from .orders import LiveOrderGateway
 from .event_log import LiveEventLog, LiveEventLogError
 from .providers import (
@@ -66,6 +75,9 @@ class LiveRuntimeSession:
                  fee_maker: float = 0.0002, fee_taker: float = 0.0004,
                  klines_limit: int = 500, drop_unclosed: bool = True,
                  params: dict[str, Any] | None = None,
+                 margin_mode: str = "cross",
+                 position_mode: str = "one_way",
+                 leverage: float = 1.0,
                  risk_max_leverage: float = 125.0,
                  risk_max_open_orders: int | None = 100,
                  risk_max_order_notional: float | None = None,
@@ -86,6 +98,17 @@ class LiveRuntimeSession:
         if normalized_environment not in {"demo", "live"}:
             raise ValueError("live runtime environment must be demo or live")
         self.environment = normalized_environment
+        self.run_config = RunConfig(
+            market="futures",
+            symbols=(self.symbol,),
+            primary_symbol=self.symbol,
+            timeframe=interval,
+            margin_mode=margin_mode,
+            position_mode=position_mode,
+            leverage_by_symbol={self.symbol: leverage},
+            execution_mode=normalized_environment,
+        )
+        self._account_kernel = AccountKernel(self.run_config, 1.0)
         self._reconcile_venue = (
             bool(allow_orders)
             if reconcile_venue is None
@@ -197,6 +220,11 @@ class LiveRuntimeSession:
             clip_policy=clip_policy,
             audit_sink=self._append_event,
         )
+        self._execution_driver = VenueDriver(
+            self.run_config,
+            model="venue-rest-user-stream-v1",
+        )
+        self._gateway.bind_execution_driver(self._execution_driver)
         self._user_stream = (
             LiveUserStreamSupervisor(
                 self._adapter.open_user_stream,
@@ -221,9 +249,9 @@ class LiveRuntimeSession:
             self._ctx,
             report_events=self._ctx.runtime_events,
         )
+        self._lifecycle = StrategyLifecycle(self._ctx, self._dispatcher)
         self._last_bar_time: int | None = None
         self._last_time_regression: tuple[int, int] | None = None
-        self._initialized_strategies: set[int] = set()
         self.safety_events: list[dict[str, Any]] = []
         self.alerts: list[dict[str, Any]] = []
         self._alert_sequence = 0
@@ -237,6 +265,26 @@ class LiveRuntimeSession:
     @property
     def order_gateway(self) -> LiveOrderGateway:
         return self._gateway
+
+    @property
+    def execution_driver(self) -> VenueDriver:
+        return self._execution_driver
+
+    def risk_evidence(self) -> dict[str, Any]:
+        return build_runtime_risk_evidence(
+            self._gateway._risk_controller,
+            generated_at_ms=max(self._data.now, 0) * 1000,
+        )
+
+    def runtime_artifacts(self, strategy: Any) -> dict[str, Any]:
+        """Return the same immutable run facts embedded by replay reports."""
+        evidence = self.risk_evidence()
+        return {
+            "runConfig": self.run_config.to_dict(),
+            "driver": self._execution_driver.descriptor(),
+            "strategyIdentity": strategy_execution_identity(strategy),
+            **evidence,
+        }
 
     @property
     def allow_orders(self) -> bool:
@@ -274,57 +322,75 @@ class LiveRuntimeSession:
             strategy_runtime = dict(value)
         self._ensure_session_started()
         return json_clone({
-            "version": 1,
+            "version": 2,
             "engine": "liang-runtime-live",
-            "symbol": self.symbol,
-            "environment": self.environment,
-            "allowOrders": self.allow_orders,
-            "reconcileVenue": self.reconcile_venue,
-            "userStreamEnabled": self.user_stream_enabled,
-            "userStream": self.user_stream_status,
-            "eventLog": (
-                None if self._event_log is None else self._event_log.watermark()
-            ),
-            "lastBarTime": self._last_bar_time,
-            "lastTimeRegression": (
-                None
-                if self._last_time_regression is None
-                else list(self._last_time_regression)
-            ),
-            "gateway": self._gateway.snapshot_state(),
-            "strategyState": self._ctx.state.snapshot(),
-            "scheduler": self._ctx.scheduler.snapshot(),
-            "dispatcher": self._dispatcher.snapshot(),
-            "strategyRuntime": strategy_runtime,
-            "runtimeEvents": list(self.runtime_events),
-            "safetyEvents": list(self.safety_events),
-            "alerts": list(self.alerts),
-            "alertSequence": self._alert_sequence,
+            "identity": {
+                "symbol": self.symbol,
+                "environment": self.environment,
+                "allowOrders": self.allow_orders,
+                "runConfig": self.run_config.to_dict(),
+                "reconcileVenue": self.reconcile_venue,
+                "userStreamEnabled": self.user_stream_enabled,
+                "strategyIdentity": strategy_execution_identity(strategy),
+            },
+            "sharedKernel": {
+                "accountKernel": self._account_kernel.snapshot(),
+                "gateway": self._gateway.snapshot_state(),
+                "strategyState": self._ctx.state.snapshot(),
+                "scheduler": self._ctx.scheduler.snapshot(),
+                "dispatcher": self._dispatcher.snapshot(),
+                "strategyRuntime": strategy_runtime,
+                "runtimeEvents": list(self.runtime_events),
+                "safetyEvents": list(self.safety_events),
+                "alerts": list(self.alerts),
+                "alertSequence": self._alert_sequence,
+            },
+            "driverState": {
+                "driver": dict(self._execution_driver.snapshot()),
+                "userStream": self.user_stream_status,
+                "eventLog": (
+                    None if self._event_log is None else self._event_log.watermark()
+                ),
+                "lastBarTime": self._last_bar_time,
+                "lastTimeRegression": (
+                    None
+                    if self._last_time_regression is None
+                    else list(self._last_time_regression)
+                ),
+            },
         }, label="live runtime checkpoint")
 
     def restore_state(self, checkpoint: Mapping[str, Any], strategy: Any) -> None:
         state = json_clone(dict(checkpoint), label="live runtime checkpoint")
-        identity = (
-            state.get("version"),
-            state.get("engine"),
-            state.get("symbol"),
-            state.get("environment"),
-            state.get("allowOrders"),
-            state.get("reconcileVenue", state.get("allowOrders")),
-            state.get("userStreamEnabled", False),
-        )
-        expected = (
-            1,
-            "liang-runtime-live",
-            self.symbol,
-            self.environment,
-            self.allow_orders,
-            self.reconcile_venue,
-            self.user_stream_enabled,
-        )
-        if identity != expected:
+        if set(state) != {"version", "engine", "identity", "sharedKernel", "driverState"}:
             raise ValueError("live runtime checkpoint identity differs from this session")
-        event_log_watermark = state.get("eventLog")
+        identity = state.get("identity")
+        shared = state.get("sharedKernel")
+        driver_state = state.get("driverState")
+        if not all(isinstance(item, Mapping) for item in (identity, shared, driver_state)):
+            raise ValueError("live runtime checkpoint sections must be objects")
+        assert isinstance(identity, Mapping)
+        assert isinstance(shared, Mapping)
+        assert isinstance(driver_state, Mapping)
+        expected_identity = {
+            "symbol": self.symbol,
+            "environment": self.environment,
+            "allowOrders": self.allow_orders,
+            "runConfig": self.run_config.to_dict(),
+            "reconcileVenue": self.reconcile_venue,
+            "userStreamEnabled": self.user_stream_enabled,
+            "strategyIdentity": strategy_execution_identity(strategy),
+        }
+        if (
+            state.get("version") != 2
+            or state.get("engine") != "liang-runtime-live"
+            or dict(identity) != expected_identity
+        ):
+            raise ValueError("live runtime checkpoint identity differs from this session")
+        execution_driver_state = driver_state.get("driver")
+        if not isinstance(execution_driver_state, Mapping):
+            raise ValueError("live runtime checkpoint is missing driver state")
+        event_log_watermark = driver_state.get("eventLog")
         if event_log_watermark is not None:
             if self._event_log is None:
                 raise LiveEventLogError(
@@ -332,7 +398,7 @@ class LiveRuntimeSession:
                 )
             self._event_log.verify_watermark(event_log_watermark)
         if self._user_stream is not None:
-            user_stream_state = state.get("userStream")
+            user_stream_state = driver_state.get("userStream")
             if not isinstance(user_stream_state, Mapping):
                 raise ValueError("live checkpoint is missing user-stream state")
             if self._user_stream.running:
@@ -342,33 +408,33 @@ class LiveRuntimeSession:
             self._user_stream.restore_state(user_stream_state)
         self._assert_strategy_allowed(strategy)
         self._ensure_session_started()
-        initialize = getattr(strategy, "initialize_context", None)
-        if not callable(initialize):
-            initialize = getattr(strategy, "initialize", None)
-        if callable(initialize):
-            initialize(self._ctx)
-        self._initialized_strategies.add(id(strategy))
-        self._ctx.state.restore(state["strategyState"])
-        self._ctx.scheduler.restore(state["scheduler"])
-        self._dispatcher.restore(state["dispatcher"])
-        runtime_state = state.get("strategyRuntime") or {}
+        self._lifecycle.initialize(strategy)
+        self._ctx.state.restore(shared["strategyState"])
+        self._ctx.scheduler.restore(shared["scheduler"])
+        self._dispatcher.restore(shared["dispatcher"])
+        runtime_state = shared.get("strategyRuntime") or {}
         if runtime_state:
             restore = getattr(strategy, "restore_runtime_state", None)
             if not callable(restore):
                 raise ValueError("strategy runtime checkpoint cannot be restored")
             restore(dict(runtime_state))
-        self._gateway.restore_state(state["gateway"])
+        account_kernel = shared.get("accountKernel")
+        if not isinstance(account_kernel, Mapping):
+            raise ValueError("live checkpoint is missing shared account kernel state")
+        self._account_kernel.restore(account_kernel)
+        self._gateway.restore_state(shared["gateway"])
+        self._execution_driver.restore(execution_driver_state)
         self._refresh_user_stream_block()
         self.runtime_events.clear()
-        self.runtime_events.extend(state.get("runtimeEvents") or [])
+        self.runtime_events.extend(shared.get("runtimeEvents") or [])
         self.safety_events.clear()
-        self.safety_events.extend(state.get("safetyEvents") or [])
+        self.safety_events.extend(shared.get("safetyEvents") or [])
         self.alerts.clear()
-        self.alerts.extend(state.get("alerts") or [])
-        self._alert_sequence = int(state.get("alertSequence", len(self.alerts)))
-        last_bar = state.get("lastBarTime")
+        self.alerts.extend(shared.get("alerts") or [])
+        self._alert_sequence = int(shared.get("alertSequence", len(self.alerts)))
+        last_bar = driver_state.get("lastBarTime")
         self._last_bar_time = None if last_bar is None else int(last_bar)
-        regression = state.get("lastTimeRegression")
+        regression = driver_state.get("lastTimeRegression")
         self._last_time_regression = (
             None
             if regression is None
@@ -477,6 +543,10 @@ class LiveRuntimeSession:
             if isinstance(result, BaseException)
         ]
         if failed_components:
+            if self._user_stream is not None:
+                self._user_stream.require_reconcile("venue-sync-failed")
+            else:
+                self._gateway.set_external_blocking_reason("venue-sync-failed")
             self._append_event(
                 "venue.sync_failed",
                 {"failures": failed_components},
@@ -487,6 +557,8 @@ class LiveRuntimeSession:
                 if isinstance(result, BaseException)
             )
             raise first_failure
+        if self._user_stream is None:
+            self._gateway.set_external_blocking_reason("")
         klines = list(snapshot[0])
         mark = dict(snapshot[1])
         account = dict(snapshot[2])
@@ -494,12 +566,16 @@ class LiveRuntimeSession:
         venue_now_ms = _snapshot_time_ms(mark)
 
         if self.reconcile_venue:
-            position_mode = dict(snapshot[4])
-            if position_mode.get("dualSidePosition") is not False:
-                raise RuntimeError(
-                    "order-enabled live sessions require one-way position mode; "
-                    "hedge or unknown position mode is unsupported"
-                )
+            try:
+                position_mode = dict(snapshot[4])
+                expected_dual_side = self.run_config.position_mode == "hedge"
+                if position_mode.get("dualSidePosition") is not expected_dual_side:
+                    raise RuntimeError(
+                        "venue position mode differs from immutable RunConfig"
+                    )
+            except Exception as exc:
+                self._record_sync_apply_failure("position-mode", exc)
+                raise
 
         if self._drop_unclosed and klines:
             klines = [
@@ -515,6 +591,37 @@ class LiveRuntimeSession:
         self._data.refresh(klines, mark.get("markPrice", 0.0), mark.get("lastFundingRate", 0.0))
         self._account.refresh(account)
         self._positions.refresh(positions)
+        configured_positions = []
+        for row in positions:
+            configured = position_view_from_dict(row)
+            if configured.symbol == self.symbol:
+                raw_margin_mode = str(row.get("marginType") or "").lower()
+                raw_leverage = float(row.get("leverage") or 0.0)
+                if raw_margin_mode not in {"cross", "isolated"}:
+                    configured.margin_mode = self.run_config.margin_mode
+                if raw_leverage <= 0:
+                    configured.leverage = self.run_config.leverage_for(self.symbol)
+            configured_positions.append(configured)
+        symbol_configs = [
+            item for item in configured_positions
+            if item.symbol == self.symbol
+        ]
+        if self.allow_orders and symbol_configs:
+            try:
+                configured = symbol_configs[-1]
+                if configured.margin_mode.lower() != self.run_config.margin_mode:
+                    raise RuntimeError(
+                        "venue margin mode differs from immutable RunConfig"
+                    )
+                if abs(
+                    configured.leverage - self.run_config.leverage_for(self.symbol)
+                ) > 1e-12:
+                    raise RuntimeError(
+                        "venue leverage differs from immutable RunConfig"
+                    )
+            except Exception as exc:
+                self._record_sync_apply_failure("position-config", exc)
+                raise
         snapshot_now = (
             int(klines[-1].get("time") or 0)
             if klines
@@ -522,20 +629,32 @@ class LiveRuntimeSession:
         )
         reconcile_result: dict[str, int] | None = None
         if self.reconcile_venue:
-            reconcile_result = self._gateway.reconcile(
-                open_orders=list(snapshot[5]),
-                order_history=list(snapshot[6]),
-                trades=list(snapshot[7]),
-                now=snapshot_now,
-            )
+            try:
+                reconcile_result = self._gateway.reconcile(
+                    open_orders=list(snapshot[5]),
+                    order_history=list(snapshot[6]),
+                    trades=list(snapshot[7]),
+                    now=snapshot_now,
+                )
+            except Exception as exc:
+                self._record_sync_apply_failure("order-reconcile", exc)
+                raise
         account_view = self._account.snapshot()
         position_views = self._positions.list()
-        self._gateway.update_risk_snapshot(
-            account_view,
-            position_views,
-            position_configs=[position_view_from_dict(item) for item in positions],
-            observed_at=venue_now_ms,
-        )
+        try:
+            self._account_kernel.project_venue_snapshot(
+                account_view,
+                configured_positions,
+            )
+            self._gateway.update_risk_snapshot(
+                account_view,
+                position_views,
+                position_configs=configured_positions,
+                observed_at=venue_now_ms,
+            )
+        except Exception as exc:
+            self._record_sync_apply_failure("risk-reconcile", exc)
+            raise
         self._append_event(
             "market.snapshot",
             {
@@ -613,20 +732,14 @@ class LiveRuntimeSession:
         prepare = getattr(strategy, "prepare", None)
         if callable(prepare):
             prepare(self._data.bars())
-        strategy_key = id(strategy)
-        if strategy_key not in self._initialized_strategies:
-            initialize = getattr(strategy, "initialize_context", None)
-            if not callable(initialize):
-                initialize = getattr(strategy, "initialize", None)
-            if callable(initialize):
-                initialize(self._ctx)
-            self._initialized_strategies.add(strategy_key)
-        self._dispatcher.dispatch_once()
         scheduler_previous = (
             self._data.now if self._last_bar_time is None else self._last_bar_time
         )
-        self._ctx.scheduler.advance(scheduler_previous, self._data.now, self._ctx)
-        strategy.on_bar(self._ctx)
+        self._lifecycle.dispatch_bar(
+            strategy,
+            previous_time=scheduler_previous,
+            now=self._data.now,
+        )
         self._append_event(
             "strategy.bar_dispatched",
             {"symbol": self.symbol, "barTime": self._data.now},
@@ -971,6 +1084,23 @@ class LiveRuntimeSession:
             payload,
             event_time_ns=event_time_ns,
             source_sequence=source_sequence,
+        )
+
+    def _record_sync_apply_failure(
+        self,
+        stage: str,
+        error: Exception,
+    ) -> None:
+        if self._user_stream is not None:
+            self._user_stream.require_reconcile("venue-sync-apply-failed")
+        else:
+            self._gateway.set_external_blocking_reason("venue-sync-apply-failed")
+        self._append_event(
+            "venue.sync_apply_failed",
+            {
+                "stage": stage,
+                "errorType": type(error).__name__,
+            },
         )
 
     def _ensure_session_started(self) -> None:

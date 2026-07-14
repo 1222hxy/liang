@@ -80,6 +80,7 @@ from .evidence import (
     list_risk_reports,
     load_risk_report,
     risk_report_to_dict,
+    validate_risk_report_payload,
     write_risk_report,
 )
 from .gate import RiskGate
@@ -303,6 +304,7 @@ __all__ = [
     "loads_contract",
     "protection_plan_is_supported",
     "risk_report_to_dict",
+    "validate_risk_report_payload",
     "threshold_reason_code",
     "transition_reservation",
     "transition_risk_state",

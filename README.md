@@ -14,6 +14,13 @@ Spot/Futures runners are frozen compatibility baselines, and HftBacktest is
 archived and frozen outside the active product path. See
 [`docs/runtime-boundaries.md`](docs/runtime-boundaries.md).
 
+Standard strategy execution now uses one backend-neutral kernel. Bar and L1
+run through a Replay Driver; Demo and explicitly gated Live run through a Venue
+Driver. All four share the `ctx-v1` lifecycle, canonical order/fill events,
+account projection, canonical risk Gate, checkpoint partitions, and report
+evidence. A strategy never receives the backend/execution mode and must not
+branch on it. New strategies are immutable Strategy Bundles under `strategies/`.
+
 Exchange access is resolved by `venue + market + mode` through a swappable
 adapter registry. Binance is the first adapter. Supported modes are `backtest`,
 `demo`, and `live`; network clients cannot be created in `backtest` mode, and

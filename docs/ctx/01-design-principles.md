@@ -1,5 +1,9 @@
 # `ctx` 设计原则
 
+> 2026-07-14 统一后端切换：Bar、L1、Demo、Live 共享 `RunConfig`、
+> `StrategyLifecycle`、规范订单/成交事件、Account Kernel 和 canonical Gate。执行模式只由
+> 平台装配 Replay/Venue Driver，不进入策略可见对象、`ctx.params` 或策略状态。
+
 ## 1. 策略只依赖领域契约
 
 策略层允许依赖：
@@ -55,8 +59,8 @@ ctx.orders.place(intent)
 assert ctx.positions.get(ctx.symbol) is not None
 ```
 
-应通过 `ticket.status`、`ctx.orders.get()`、成交记录或未来的
-`on_order` / `on_fill` 回调确认进展。
+应通过 `ticket.status`、`ctx.orders.get()`、成交记录或当前可用的
+`on_order_update` / `on_fill` 回调确认进展。
 
 ## 3. 时间可见性优先于方便
 
@@ -159,35 +163,16 @@ ctx.orders.place({
 在完成不可变化之前，策略作者必须把所有返回值当作只读对象，不修改 bar
 字典、订单 view、余额或仓位字段。
 
-## 8. 能力差异通过声明表达
+## 8. 能力差异由平台在运行前校验
 
-长期设计由 `ctx.environment.capabilities` 告知当前环境支持的能力，例如：
+Capability matrix 是平台装配和 conformance 验收输入，不是策略 API。平台根据冻结的
+Bundle manifest、任务配置和 driver 能力在启动前 fail closed；策略不能读取 backend、
+execution mode、venue 或 capability 集合后自行降级。四后端未通过相同契约时，应修复
+平台适配，而不是在策略中增加分支。
 
-```python
-ctx.environment.mode                 # backtest | demo | live
-ctx.environment.market               # spot | usdm_futures
-ctx.environment.venue                # adapter 注册名
-ctx.environment.capabilities         # frozenset[str]
-```
-
-能力示例：
-
-```text
-market_order
-limit_order
-post_only
-stop_order
-trailing_stop
-modify_order
-hedge_mode
-cross_margin
-depth
-funding
-user_stream
-```
-
-策略可以拒绝在缺少必要能力时启动，但不应通过判断
-`venue == "binance"` 来推断能力。
+`market`、`timeframe` 和 universe 来自冻结 manifest 与任务配置的合法交集；
+`margin_mode`、`position_mode` 和 leverage 属于不可变运行配置。策略只读取公共 `ctx`
+表面，并通过交换所无关的 `OrderIntent` 表达交易意图。
 
 ## 9. 失败必须可分类
 

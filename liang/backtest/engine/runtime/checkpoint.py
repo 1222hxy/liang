@@ -9,11 +9,11 @@ import json
 import math
 from typing import Any
 
-from ..futures.position import FuturesAccount, FuturesPosition
+from ..futures.position import FuturesAccount
 
 
 RUNTIME_CHECKPOINT_ENGINE = "liang-runtime-bar"
-RUNTIME_CHECKPOINT_VERSION = 1
+RUNTIME_CHECKPOINT_VERSION = 2
 
 
 def json_clone(value: Any, *, label: str) -> Any:
@@ -80,26 +80,25 @@ def normalize_checkpoint(snapshot: Mapping[str, Any]) -> dict[str, Any]:
         raise ValueError("checkpoint engine does not match the runtime bar engine")
     if normalized.get("version") != RUNTIME_CHECKPOINT_VERSION:
         raise ValueError("unsupported runtime checkpoint version")
+    expected = {"engine", "version", "identity", "sharedKernel", "driverState"}
+    if set(normalized) != expected:
+        raise ValueError("runtime checkpoint fields differ from the version-two contract")
+    for field in ("identity", "sharedKernel", "driverState"):
+        if not isinstance(normalized.get(field), dict):
+            raise ValueError(f"runtime checkpoint {field} must be an object")
     return normalized
 
 
 def snapshot_account(account: FuturesAccount) -> dict[str, Any]:
     """Capture every mutable ledger field needed for deterministic continuation."""
     return {
-        "version": 1,
+        "version": 2,
         "multiSymbolMode": account.multi_symbol_mode,
         "legacySymbol": account._legacy_symbol,
-        "walletBalance": account.wallet_balance,
+        "sharedKernel": account._kernel.snapshot(),
+        "ledgerSequence": account._ledger_sequence,
         "leverageBySymbol": dict(sorted(account.leverage_by_symbol.items())),
-        "positions": {
-            symbol: asdict(position)
-            for symbol, position in sorted(account.positions.items())
-        },
         "trades": json_clone(account.trades, label="account trades"),
-        "totalFees": account.total_fees,
-        "totalSlippage": account.total_slippage,
-        "totalPrecisionLoss": account.total_precision_loss,
-        "totalFunding": account.total_funding,
         "fundingEvents": json_clone(
             account.funding_events,
             label="account funding events",
@@ -117,32 +116,27 @@ def snapshot_account(account: FuturesAccount) -> dict[str, Any]:
 def restore_account(account: FuturesAccount, snapshot: Mapping[str, Any]) -> None:
     """Restore a ledger into an already configured account instance."""
     state = json_clone(dict(snapshot), label="account checkpoint")
-    if state.get("version") != 1:
+    if state.get("version") != 2:
         raise ValueError("unsupported account checkpoint version")
     if bool(state.get("multiSymbolMode")) != account.multi_symbol_mode:
         raise ValueError("checkpoint account mode does not match runtime config")
-    positions = state.get("positions")
-    if not isinstance(positions, dict):
-        raise ValueError("checkpoint account positions must be an object")
-
-    account.wallet_balance = float(state["walletBalance"])
+    shared_kernel = state.get("sharedKernel")
+    if not isinstance(shared_kernel, Mapping):
+        raise ValueError("checkpoint account sharedKernel must be an object")
+    account._kernel.restore(shared_kernel)
+    account._ledger = account._kernel.ledger
+    account.positions = account._kernel.positions
+    account.isolated_balances = account._kernel.isolated_balances
+    account._sync_kernel_state()
+    account._ledger_sequence = int(state.get("ledgerSequence", 0))
     account.leverage_by_symbol.clear()
     account.leverage_by_symbol.update({
         str(symbol): float(value)
         for symbol, value in dict(state.get("leverageBySymbol") or {}).items()
     })
     account._legacy_symbol = str(state.get("legacySymbol") or "")
-    account.positions.clear()
-    account.positions.update({
-        str(symbol): FuturesPosition(**row)
-        for symbol, row in positions.items()
-    })
     account.trades.clear()
     account.trades.extend(state.get("trades") or [])
-    account.total_fees = float(state.get("totalFees", 0.0))
-    account.total_slippage = float(state.get("totalSlippage", 0.0))
-    account.total_precision_loss = float(state.get("totalPrecisionLoss", 0.0))
-    account.total_funding = float(state.get("totalFunding", 0.0))
     account.funding_events.clear()
     account.funding_events.extend(state.get("fundingEvents") or [])
     account.liquidation_count = int(state.get("liquidationCount", 0))

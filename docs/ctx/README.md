@@ -1,6 +1,6 @@
 # Liang `ctx` 策略接口文档
 
-最后核对：2026-07-13。项目级文档分类和真相优先级见
+最后核对：2026-07-14。项目级文档分类和真相优先级见
 [`docs/README.md`](../README.md)，执行后端能力差异以
 [`runtime-boundaries.md`](../runtime-boundaries.md) 为准。
 
@@ -61,7 +61,7 @@
 | [24-risk-product-evidence-r5.md](./24-risk-product-evidence-r5.md) | 已完成的 staged 报告、只读 API、风险工作区和 AI Context |
 | [25-risk-backend-parity-r6-progress.md](./25-risk-backend-parity-r6-progress.md) | 已完成的 R6 场所对账、四后端 Gate parity 与多策略调度证据 |
 | [26-risk-cutover-and-live-readiness-r7-r8.md](./26-risk-cutover-and-live-readiness-r7-r8.md) | R7 单 Gate 切换证据与 R8 离线恢复、熔断及外部待办 |
-| [27-unified-strategy-backend-convergence-plan.md](./27-unified-strategy-backend-convergence-plan.md) | A-I 阶段统一策略后端、共享交易内核、保证金政策与四后端切换计划 |
+| [27-unified-strategy-backend-convergence-plan.md](./27-unified-strategy-backend-convergence-plan.md) | A-I 统一策略后端、共享交易内核、保证金 policy 与四后端切换实施记录 |
 
 ## 当前顶层对象
 
@@ -88,11 +88,11 @@ ctx.index
 | 对象 | 状态 | 当前说明 |
 |---|---|---|
 | `ctx.data` | **有限可用** | bar 回测支持多 symbol 因果窗口、向上多周期聚合、mark、funding 和周期指标；L1/live 仍单 symbol |
-| `ctx.account` | **有限可用** | 单个 USD-M 合约资金池的只读投影 |
-| `ctx.positions` | **有限可用** | 读取 signed 净仓，并以 `target_*`/`close`/`set_leverage` 受控命令路由到正常订单、风险和 adapter 链路；各 backend 能力不同 |
+| `ctx.account` | **当前可用** | Bar/L1 读取共享 Account Kernel；Demo/Live 读取 venue 权威快照的原子内核投影；cash/cross/isolated 使用统一 policy |
+| `ctx.positions` | **有限可用** | one-way/hedge 使用统一 position key；`target_*`/`close`/`set_leverage` 仍路由到正常订单、风险和 adapter 链路；产品多账户/多 symbol venue 会话仍有限 |
 | `ctx.orders` | **当前可用** | 下单、撤单、查询挂单、查询成交、成本估算和 ID 生成 |
 | `ctx.universe` | **有限可用** | Bar runtime 可切换已预加载候选池的 active subset；L1/live 拒绝实质动态变化 |
-| `ctx.params` | **当前可用** | 运行时传入的策略参数字典；目前未强制不可变 |
+| `ctx.params` | **当前可用** | `ctx-v1` 由冻结 manifest 严格解析并深只读；旧 class/façade 字典只属 compatibility |
 | `ctx.now` / `ctx.index` | **当前可用** | 当前决策点的时间整数和 bar 索引 |
 | `ctx.clock` | **已设计** | 统一事件时间、可见时间和 bar 边界 |
 | `ctx.state` | **当前可用** | 严格 JSON-native 策略状态；Bar runtime 支持确定性 checkpoint/resume，Live session 支持原子 checkpoint、EventLog 水位绑定和首次 reconcile 锁；应用任务服务仍未持久化 |
@@ -101,36 +101,36 @@ ctx.index
 | `ctx.risk` | **当前可用** | Bar、L1、Demo/Live 标准 runtime 使用唯一 canonical Gate，并暴露只读快照、限制、预检和决定；多策略共享账户预算与隔离已验收 |
 | `ctx.scheduler` | **当前可用** | UTC bar event time 驱动的 daily/weekly/monthly 调度；Bar 与 Live checkpoint 保存 occurrence 状态，尚无应用级常驻任务恢复编排 |
 | `ctx.log` | **已设计** | 结构化策略日志；脚本 façade 当前注入全局 `log` |
-| `ctx.environment` | **已设计** | `backtest` / `demo` / `live`、市场和能力声明 |
+| backend / environment capability | **不属于策略 API** | execution mode、venue、matcher、adapter 和 capability matrix 只用于平台装配与 conformance，不进入 `ctx.params`/state |
 
 ## 两种策略写法
 
 当前存在两种入口，它们不是两套交易内核：
 
-### 原生 `ctx` 策略
+### 原生 `ctx-v1` Bundle
 
-原生策略实现 `prepare(bars)` 和 `on_bar(ctx)`，直接调用 `ctx.*`：
+新策略固定使用 Bundle 的函数入口，直接调用公共 `ctx.*`：
 
 ```python
-from liang.backtest.engine.runtime.strategies_runtime import RuntimeStrategy
-from liang.backtest.engine.runtime.types import OrderIntent
+from liang.strategy import OrderIntent
 
 
-class MyStrategy(RuntimeStrategy):
-    def prepare(self, bars):
-        pass
+def initialize(ctx):
+    ctx.state.setdefault("pending", None)
 
-    def on_bar(self, ctx):
-        if ctx.orders.open_order_count() == 0:
-            ctx.orders.place(OrderIntent(
-                symbol=ctx.symbol,
-                side="BUY",
-                type="MARKET",
-                quantity=0.001,
-            ))
+
+def on_bar(ctx):
+    if ctx.orders.open_order_count() == 0:
+        ctx.orders.place(OrderIntent(
+            symbol=ctx.symbol,
+            side="BUY",
+            type="MARKET",
+            quantity=0.001,
+        ))
 ```
 
-这是底层规范入口。订单、账户、数据和仓位语义都以原生 `ctx` 契约为准。
+这是新建策略的规范入口；`prepare(all_bars)` 和 runtime class 只保留兼容，不进入
+`ctx-v1`。同一冻结 Bundle 由平台原样装配到 Bar、L1、Demo、Live。
 
 ### 聚宽风格脚本 façade
 
@@ -163,8 +163,8 @@ façade 负责降低策略编写门槛，不负责定义订单最终事实。长
 4. 模拟盘和实盘的最终订单状态必须来自事件流或对账，不能只看 REST 返回。
 5. 所有交易写操作必须经过风险引擎和可替换的交易所适配器边界。
 6. 策略不能根据 Binance 原始字段编写业务逻辑；交易所差异应留在 adapter。
-7. 多 symbol 当前只在 bar runtime、订单、共享 cross-margin 账户、façade 和报告
-   中可用；L1 replay、demo/live session、多账户和 hedge mode 仍不能当作已完成。
+7. 共享内核已统一多 symbol、cash/cross/isolated 和 one-way/hedge 记账语义；L1 与
+   demo/live 产品数据会话仍有单 symbol 限制，多账户注册表也尚未完成。
 
 ## 文档真相优先级
 

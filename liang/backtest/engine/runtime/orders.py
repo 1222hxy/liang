@@ -33,6 +33,12 @@ from liang.risk import (
 from ..broker import Broker, Side
 from ..futures.position import FuturesAccount
 from .contracts import OrderGatewayLike
+from .drivers import (
+    ExecutionDriver,
+    GateApprovalConsumer,
+    GateApprovalIdentity,
+    OrderCommand,
+)
 from .execution import BacktestExecutionEngine
 from .guardrails import causal_earliest_match_index, safe_match_decision
 from .latency import BarLatencyEngine, LatencyEngine
@@ -102,6 +108,7 @@ class OrderAuthorization:
     reason: str = ""
     approved_quantity: float | None = None
     canonical_decision: object | None = None
+    canonical_authorization: object | None = None
 
 
 class BacktestOrderGateway(OrderGatewayLike):
@@ -172,6 +179,10 @@ class BacktestOrderGateway(OrderGatewayLike):
         self._bar_index = 0
         self._mark_prices: dict[str, float] = {}
         self._order_sequence = 0
+        self._canonical_sequence = 0
+        self._approval_consumer = GateApprovalConsumer()
+        self._execution_driver: ExecutionDriver | None = None
+        self.commands: list[OrderCommand] = []
         self.events: list[OrderEvent] = []
         self.order_records: list[dict[str, Any]] = []
         self.fill_records: list[FillView] = []
@@ -185,6 +196,26 @@ class BacktestOrderGateway(OrderGatewayLike):
                     strategy_id=selected,
                 )
             )
+
+    def bind_execution_driver(self, driver: ExecutionDriver) -> None:
+        if self.commands:
+            raise RuntimeError("execution driver must be bound before order submission")
+        if self._execution_driver is not None and self._execution_driver is not driver:
+            raise RuntimeError("order gateway execution driver is already bound")
+        self._execution_driver = driver
+
+    def _submit_command(self, command: OrderCommand) -> None:
+        if self._execution_driver is None:
+            self._approval_consumer.consume(command)
+            return
+        self._execution_driver.submit(command)
+
+    def _record_execution_event(self, event: OrderEvent | FillView) -> None:
+        if self._execution_driver is None:
+            return
+        decoded = self._execution_driver.advance(event)
+        if decoded != (event,):
+            raise RuntimeError("execution driver did not accept a new canonical event")
 
     def _execution_for(self, symbol: str) -> BacktestExecutionEngine:
         normalized = str(symbol).upper()
@@ -336,6 +367,20 @@ class BacktestOrderGateway(OrderGatewayLike):
                 intent = replace(intent, quantity=approved_quantity)
                 live.intent = intent
                 live.view.orig_qty = approved_quantity
+        approval = GateApprovalIdentity.from_authorization(
+            decision.canonical_authorization
+        )
+        command = OrderCommand(
+            command_id=f"bar-command-{len(self.commands) + 1}",
+            engine_order_id=eid,
+            client_order_id=cid,
+            intent=intent,
+            approval=approval,
+            submitted_at=now,
+            sequence=len(self.commands) + 1,
+        )
+        self._submit_command(command)
+        self.commands.append(command)
         self._initialize_trailing(live, reference_price)
         live.earliest_match_index = causal_earliest_match_index(
             self._latency,
@@ -423,6 +468,7 @@ class BacktestOrderGateway(OrderGatewayLike):
                 controller_decision.reason,
                 approved_quantity=float(controller_decision.approved_quantity),
                 canonical_decision=controller_decision.decision,
+                canonical_authorization=controller_decision,
             )
         except Exception as exc:
             return OrderAuthorization(False, f"risk-engine-error:{type(exc).__name__}")
@@ -638,6 +684,9 @@ class BacktestOrderGateway(OrderGatewayLike):
             for symbol, price in marks.items()
         }
 
+    def refresh_risk_snapshot(self, *, now: int) -> None:
+        self._risk_controller.refresh(self._runtime_risk_facts(now=now))
+
     def set_active_symbols(self, symbols: Collection[str]) -> None:
         """Set the risk-approved subset without changing the data universe."""
         active = frozenset(str(symbol).strip().upper() for symbol in symbols)
@@ -663,6 +712,7 @@ class BacktestOrderGateway(OrderGatewayLike):
                 else sorted(self._active_symbols)
             ),
             "orderSequence": self._order_sequence,
+            "canonicalSequence": self._canonical_sequence,
             "idCounters": {
                 "engine": self._eids.snapshot(),
                 "client": self._cids.snapshot(),
@@ -683,6 +733,8 @@ class BacktestOrderGateway(OrderGatewayLike):
             "orderRecords": [dict(item) for item in self.order_records],
             "fills": [asdict(fill) for fill in self.fill_records],
             "markers": [dict(item) for item in self.markers],
+            "commands": [_snapshot_order_command(item) for item in self.commands],
+            "approvalConsumer": self._approval_consumer.snapshot(),
             "risk": self._risk_controller.checkpoint_state(),
         }
 
@@ -736,6 +788,20 @@ class BacktestOrderGateway(OrderGatewayLike):
         )
         self.markers.clear()
         self.markers.extend(dict(item) for item in state.get("markers") or [])
+        self.commands.clear()
+        self.commands.extend(
+            _restore_order_command(item)
+            for item in state.get("commands") or []
+        )
+        approval_state = state.get("approvalConsumer")
+        self._approval_consumer = GateApprovalConsumer()
+        if approval_state is not None:
+            if not isinstance(approval_state, Mapping):
+                raise ValueError("invalid Gate approval checkpoint")
+            self._approval_consumer.restore(approval_state)
+        else:
+            for command in self.commands:
+                self._approval_consumer.consume(command)
         risk_state = state.get("risk")
         if risk_state is not None:
             if not isinstance(risk_state, Mapping):
@@ -770,6 +836,16 @@ class BacktestOrderGateway(OrderGatewayLike):
         ):
             raise ValueError("checkpoint active symbols exceed runtime universe")
         self._order_sequence = int(state.get("orderSequence", 0))
+        self._canonical_sequence = int(state.get(
+            "canonicalSequence",
+            max(
+                [
+                    *(event.sequence for event in self.events),
+                    *(fill.sequence for fill in self.fill_records),
+                    0,
+                ]
+            ),
+        ))
         self._eids.restore(int(counters.get("engine", 0)))
         self._cids.restore(int(counters.get("client", 0)))
         self._fids.restore(int(counters.get("fill", 0)))
@@ -1092,7 +1168,7 @@ class BacktestOrderGateway(OrderGatewayLike):
         if outcome.status != OrderStatus.FILLED:
             return
         synthetic.status = OrderStatus.FILLED
-        self.events.append(OrderEvent(
+        self._append_order_event(OrderEvent(
             time=now, client_order_id=cid, engine_order_id=eid, event_type="FILLED",
             status=OrderStatus.FILLED, symbol=close_symbol, side=order_side, order_type="MARKET",
             price=outcome.price, quantity=outcome.quantity, reason=reason,
@@ -1162,6 +1238,14 @@ class BacktestOrderGateway(OrderGatewayLike):
     def _index_new_fills(self, start: int) -> None:
         """Index the one or two execution legs appended by a gateway action."""
         for fill in self.fill_records[start:]:
+            self._canonical_sequence += 1
+            fill.sequence = self._canonical_sequence
+            fill.source_event_id = (
+                f"bar:fill:{fill.fill_id}:{self._canonical_sequence}"
+            )
+            fill.liquidity_role = "maker" if fill.is_maker else "taker"
+            fill.backend_timestamp = fill.time
+            self._record_execution_event(fill)
             self._fills_by_client_id.setdefault(fill.client_order_id, []).append(fill)
 
     def _finalize_fill(self, live: _LiveOrder, now: int) -> None:
@@ -1229,7 +1313,7 @@ class BacktestOrderGateway(OrderGatewayLike):
 
     def _emit(self, live: _LiveOrder, event_type: str, status: OrderStatus, now: int,
               *, reason: str, price: float | None = None, qty: float = 0.0) -> None:
-        self.events.append(OrderEvent(
+        self._append_order_event(OrderEvent(
             time=now,
             client_order_id=live.view.client_order_id,
             engine_order_id=live.view.engine_order_id,
@@ -1243,6 +1327,16 @@ class BacktestOrderGateway(OrderGatewayLike):
             reason=reason,
             order_view=snapshot_order_view(live.view),
         ))
+
+    def _append_order_event(self, event: OrderEvent) -> None:
+        self._canonical_sequence += 1
+        event.sequence = self._canonical_sequence
+        event.source_event_id = (
+            f"bar:order:{event.engine_order_id}:{self._canonical_sequence}"
+        )
+        event.backend_timestamp = event.time
+        self._record_execution_event(event)
+        self.events.append(event)
 
     @staticmethod
     def _intended_quantity(intent: OrderIntent) -> float:
@@ -1419,6 +1513,9 @@ def _snapshot_order_event_state(event: OrderEvent) -> dict[str, Any]:
         "quantity": event.quantity,
         "reason": event.reason,
         "engine_order_id": event.engine_order_id,
+        "sequence": event.sequence,
+        "source_event_id": event.source_event_id,
+        "backend_timestamp": event.backend_timestamp,
         "order_view": (
             None
             if event.order_view is None
@@ -1433,6 +1530,42 @@ def _restore_order_event_state(snapshot: Any) -> OrderEvent:
     if state.get("order_view") is not None:
         state["order_view"] = _restore_order_view_state(state["order_view"])
     return OrderEvent(**state)
+
+
+def _snapshot_order_command(command: OrderCommand) -> dict[str, Any]:
+    return {
+        "commandId": command.command_id,
+        "engineOrderId": command.engine_order_id,
+        "clientOrderId": command.client_order_id,
+        "intent": asdict(command.intent),
+        "approval": {
+            "decisionId": command.approval.decision_id,
+            "engineOrderId": command.approval.engine_order_id,
+            "intentId": command.approval.intent_id,
+            "approvedQuantity": str(command.approval.approved_quantity),
+        },
+        "submittedAt": command.submitted_at,
+        "sequence": command.sequence,
+    }
+
+
+def _restore_order_command(value: Any) -> OrderCommand:
+    row = dict(value)
+    approval = dict(row["approval"])
+    return OrderCommand(
+        command_id=str(row["commandId"]),
+        engine_order_id=str(row["engineOrderId"]),
+        client_order_id=str(row["clientOrderId"]),
+        intent=OrderIntent(**dict(row["intent"])),
+        approval=GateApprovalIdentity(
+            decision_id=str(approval["decisionId"]),
+            engine_order_id=str(approval["engineOrderId"]),
+            intent_id=str(approval["intentId"]),
+            approved_quantity=Decimal(str(approval["approvedQuantity"])),
+        ),
+        submitted_at=int(row["submittedAt"]),
+        sequence=int(row["sequence"]),
+    )
 
 
 def _risk_time_ms(value: int) -> int:

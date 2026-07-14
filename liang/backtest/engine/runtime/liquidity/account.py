@@ -6,27 +6,12 @@ from dataclasses import dataclass, field
 import math
 from typing import Any, Mapping
 
+from ..account_kernel import AccountKernel, LedgerPosition
+from ..config import RunConfig
+from ..types import FillEvent
 
-@dataclass(slots=True)
-class ObservedPosition:
-    symbol: str
-    position_side: str
-    quantity: float
-    entry_price: float
-    entry_time: int
-    entry_sequence: int
-    entry_fee: float
 
-    @property
-    def sign(self) -> int:
-        return 1 if self.quantity > 0 else (-1 if self.quantity < 0 else 0)
-
-    @property
-    def side(self) -> str:
-        return "LONG" if self.quantity > 0 else "SHORT"
-
-    def unrealized_pnl(self, mark_price: float) -> float:
-        return (mark_price - self.entry_price) * self.quantity
+ObservedPosition = LedgerPosition
 
 
 @dataclass(slots=True)
@@ -35,6 +20,7 @@ class ObservedFuturesAccount:
     market_type: str = "futures"
     position_mode: str = "one_way"
     margin_mode: str = "isolated"
+    symbols: tuple[str, ...] = ("BTCUSDT",)
     wallet_balance: float = field(init=False)
     positions: dict[str, ObservedPosition] = field(default_factory=dict, init=False)
     trades: list[dict[str, Any]] = field(default_factory=list, init=False)
@@ -42,6 +28,8 @@ class ObservedFuturesAccount:
     total_maker_fees: float = field(default=0.0, init=False)
     total_taker_fees: float = field(default=0.0, init=False)
     total_execution_slippage: float = field(default=0.0, init=False)
+    _fill_sequence: int = field(default=0, init=False, repr=False)
+    _kernel: AccountKernel = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
         if not math.isfinite(self.initial_capital) or self.initial_capital <= 0:
@@ -59,7 +47,27 @@ class ObservedFuturesAccount:
             self.margin_mode = "cash"
         elif self.margin_mode != "isolated":
             raise ValueError("observed-liquidity replay currently supports isolated margin only")
-        self.wallet_balance = float(self.initial_capital)
+        self.symbols = tuple(
+            dict.fromkeys(str(item).strip().upper() for item in self.symbols)
+        )
+        if not self.symbols or any(not item for item in self.symbols):
+            raise ValueError("observed-liquidity account requires symbols")
+        self._kernel = AccountKernel(
+            RunConfig(
+                market=self.market_type,
+                symbols=self.symbols,
+                primary_symbol=self.symbols[0],
+                timeframe="1m",
+                margin_mode=self.margin_mode,
+                position_mode=self.position_mode,
+                leverage_by_symbol={item: 1.0 for item in self.symbols},
+                execution_mode="l1",
+            ),
+            self.initial_capital,
+        )
+        self.positions = self._kernel.positions
+        self.trades = self._kernel.trades
+        self._sync_kernel_totals()
 
     @property
     def is_spot(self) -> bool:
@@ -82,15 +90,29 @@ class ObservedFuturesAccount:
         return matches[0] if len(matches) == 1 else None
 
     def equity(self, mark_price: float | Mapping[str, float]) -> float:
-        if self.is_spot:
-            return self.wallet_balance + sum(
-                abs(position.quantity) * self._mark(mark_price, position.symbol)
-                for position in self.positions.values()
-            )
-        return self.wallet_balance + sum(
-            position.unrealized_pnl(self._mark(mark_price, position.symbol))
+        marks = {
+            position.symbol: self._mark(mark_price, position.symbol)
             for position in self.positions.values()
-        )
+        }
+        if marks:
+            self._kernel.update_marks(marks)
+        return self._kernel.equity
+
+    @property
+    def available_balance(self) -> float:
+        return self._kernel.available_balance
+
+    @property
+    def initial_margin(self) -> float:
+        return self._kernel.initial_margin
+
+    def maintenance_margin(self, mark_price: float | Mapping[str, float]) -> float:
+        self.equity(mark_price)
+        return self._kernel.maintenance_margin
+
+    def unrealized_pnl(self, mark_price: float | Mapping[str, float]) -> float:
+        self.equity(mark_price)
+        return self._kernel.unrealized_pnl
 
     def exposure(self, mark_price: float | Mapping[str, float]) -> float:
         notional = sum(
@@ -160,145 +182,54 @@ class ObservedFuturesAccount:
                 and quantity > abs(position.quantity) + 1e-12
             ):
                 raise ValueError("hedge close fill exceeds position quantity")
-        if self.is_spot:
-            self.wallet_balance += (
-                price * quantity - fee
-                if side == "SELL"
-                else -(price * quantity + fee)
-            )
-        else:
-            self.wallet_balance -= fee
-        self.total_fees += fee
-        if is_maker:
-            self.total_maker_fees += fee
-        else:
-            self.total_taker_fees += fee
-        self.total_execution_slippage += execution_slippage
-        if self.position_mode == "hedge":
-            self._apply_hedge(
-                symbol, side, position_side, price, quantity, fee, time, sequence, reason
-            )
-        else:
-            self._apply_one_way(symbol, side, price, quantity, fee, time, sequence, reason)
-
-    def _apply_one_way(
-        self,
-        symbol: str,
-        side: str,
-        price: float,
-        quantity: float,
-        fee: float,
-        time: int,
-        sequence: int,
-        reason: str,
-    ) -> None:
-        signed = quantity if side == "BUY" else -quantity
-        key = self._position_key(symbol, "BOTH")
-        position = self.positions.get(key)
-        if position is None:
-            self.positions[key] = ObservedPosition(
-                symbol, "BOTH", signed, price, time, sequence, fee
-            )
-            return
-        if position.sign == (1 if signed > 0 else -1):
-            self._add(position, signed, price, fee)
-            return
-        closing = min(abs(position.quantity), quantity)
-        self._realize(position, price, closing, fee * closing / quantity, time, sequence, reason)
-        remaining = quantity - closing
-        if abs(position.quantity) <= 1e-12:
-            self.positions.pop(key, None)
-        if remaining > 1e-12:
-            if self.is_spot:
-                raise ValueError("spot fill would create a short position")
-            new_signed = remaining if side == "BUY" else -remaining
-            self.positions[key] = ObservedPosition(
-                symbol, "BOTH", new_signed, price, time, sequence,
-                fee * remaining / quantity,
-            )
-
-    def _apply_hedge(
-        self,
-        symbol: str,
-        side: str,
-        position_side: str,
-        price: float,
-        quantity: float,
-        fee: float,
-        time: int,
-        sequence: int,
-        reason: str,
-    ) -> None:
-        if position_side not in {"LONG", "SHORT"}:
-            raise ValueError("hedge fills require position_side LONG or SHORT")
-        opening = (position_side == "LONG" and side == "BUY") or (
-            position_side == "SHORT" and side == "SELL"
+        self._fill_sequence += 1
+        canonical_sequence = self._fill_sequence
+        fill = FillEvent(
+            fill_id=f"l1-account-{canonical_sequence}",
+            engine_order_id="l1-account",
+            client_order_id="l1-account",
+            symbol=symbol,
+            side=str(side).upper(),
+            price=price,
+            quantity=quantity,
+            fee=fee,
+            slippage=execution_slippage,
+            precision_loss=0.0,
+            notional=price * quantity,
+            is_maker=is_maker,
+            time=time,
+            role=reason,
+            position_side=str(position_side).upper(),
+            sequence=canonical_sequence,
+            source_event_id=f"l1-account:{canonical_sequence}:{sequence}",
+            liquidity_role="maker" if is_maker else "taker",
+            backend_timestamp=time,
         )
-        key = self._position_key(symbol, position_side)
-        position = self.positions.get(key)
-        target_sign = 1 if position_side == "LONG" else -1
-        if opening:
-            if position is None:
-                self.positions[key] = ObservedPosition(
-                    symbol, position_side, target_sign * quantity, price,
-                    time, sequence, fee,
-                )
-            else:
-                self._add(position, target_sign * quantity, price, fee)
-            return
-        if position is None:
-            return
-        closing = min(abs(position.quantity), quantity)
-        self._realize(position, price, closing, fee, time, sequence, reason)
-        if abs(position.quantity) <= 1e-12:
-            self.positions.pop(key, None)
+        self._kernel.apply_fill(fill)
+        self._sync_kernel_totals()
 
-    @staticmethod
-    def _add(position: ObservedPosition, signed_quantity: float, price: float, fee: float) -> None:
-        old = abs(position.quantity)
-        added = abs(signed_quantity)
-        position.entry_price = (position.entry_price * old + price * added) / (old + added)
-        position.quantity += signed_quantity
-        position.entry_fee += fee
+    def snapshot_state(self) -> dict[str, Any]:
+        return {
+            "version": 2,
+            "kernel": self._kernel.snapshot(),
+        }
 
-    def _realize(
-        self,
-        position: ObservedPosition,
-        price: float,
-        quantity: float,
-        exit_fee: float,
-        time: int,
-        sequence: int,
-        reason: str,
-    ) -> None:
-        original = abs(position.quantity)
-        fraction = quantity / original
-        signed_quantity = position.sign * quantity
-        gross = (price - position.entry_price) * signed_quantity
-        entry_fee = position.entry_fee * fraction
-        net = gross - entry_fee - exit_fee
-        if not self.is_spot:
-            self.wallet_balance += gross
-        self.trades.append({
-            "tradeId": f"T{len(self.trades) + 1:06d}",
-            "symbol": position.symbol,
-            "direction": position.side,
-            "positionSide": position.position_side,
-            "marginMode": self.margin_mode,
-            "entryTime": position.entry_time,
-            "exitTime": time,
-            "entrySequence": position.entry_sequence,
-            "exitSequence": sequence,
-            "entryPrice": position.entry_price,
-            "exitPrice": price,
-            "quantity": quantity,
-            "fees": entry_fee + exit_fee,
-            "grossPnl": gross,
-            "pnl": net,
-            "exitReason": reason,
-        })
-        position.quantity -= signed_quantity
-        position.entry_fee -= entry_fee
+    def restore_state(self, value: Mapping[str, Any]) -> None:
+        state = dict(value)
+        if state.get("version") != 2 or not isinstance(state.get("kernel"), Mapping):
+            raise ValueError("L1 account checkpoint identity differs")
+        self._kernel.restore(state["kernel"])
+        self._fill_sequence = int(state["kernel"].get("lastSequence", 0))
+        self.positions = self._kernel.positions
+        self.trades = self._kernel.trades
+        self._sync_kernel_totals()
+
+    def _sync_kernel_totals(self) -> None:
+        self.wallet_balance = self._kernel.wallet_balance
+        self.total_fees = self._kernel.total_fees
+        self.total_maker_fees = self._kernel.total_maker_fees
+        self.total_taker_fees = self._kernel.total_taker_fees
+        self.total_execution_slippage = self._kernel.total_slippage
 
     @staticmethod
     def _position_key(symbol: str, position_side: str) -> str:

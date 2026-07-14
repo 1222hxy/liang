@@ -1657,6 +1657,7 @@ def load_analysis_report(path: Path) -> dict[str, Any]:
 
 
 def enrich_analysis_report(report: dict[str, Any]) -> dict[str, Any]:
+    _revalidate_embedded_risk_evidence(report)
     summary = report.get("summary") or {}
     fees = float(summary.get("fees") or 0.0)
     slippage = float(summary.get("slippage") or 0.0)
@@ -1741,6 +1742,80 @@ def enrich_analysis_report(report: dict[str, Any]) -> dict[str, Any]:
         ),
     )
     return report
+
+
+def _runtime_artifacts_from_result(runtime: Any) -> dict[str, Any]:
+    run_config = getattr(runtime, "run_config", None)
+    return {
+        "runConfig": run_config.to_dict() if run_config is not None else None,
+        "driver": dict(getattr(runtime, "driver", {}) or {}),
+        "strategyIdentity": dict(
+            getattr(runtime, "strategy_identity", {}) or {}
+        ),
+        "riskCapabilityStatus": str(
+            getattr(runtime, "risk_capability_status", "active")
+        ),
+        "riskEnforcementStatus": str(
+            getattr(runtime, "risk_enforcement_status", "unavailable")
+        ),
+        "riskEvidence": getattr(runtime, "risk_evidence", None),
+        "riskEvidenceError": str(
+            getattr(runtime, "risk_evidence_error", "") or ""
+        ),
+    }
+
+
+def _attach_runtime_report_artifacts(
+    report: dict[str, Any],
+    artifacts: dict[str, Any] | None,
+) -> None:
+    if not artifacts:
+        return
+    identity = dict(artifacts.get("strategyIdentity") or {})
+    evidence = artifacts.get("riskEvidence")
+    approximations = (
+        list(evidence.get("backendApproximations") or [])
+        if isinstance(evidence, dict)
+        else []
+    )
+    report["runtime"] = {
+        "runConfig": artifacts.get("runConfig"),
+        "driver": dict(artifacts.get("driver") or {}),
+        "bundleSha256": str(identity.get("bundleSha256") or ""),
+        "environmentFingerprint": identity.get("environmentFingerprint"),
+        "approximations": approximations,
+    }
+    report["riskCapabilityStatus"] = str(
+        artifacts.get("riskCapabilityStatus") or "active"
+    )
+    report["riskEnforcementStatus"] = str(
+        artifacts.get("riskEnforcementStatus") or "unavailable"
+    )
+    report["riskEvidence"] = evidence
+    report["riskEvidenceError"] = str(
+        artifacts.get("riskEvidenceError") or ""
+    )
+    _revalidate_embedded_risk_evidence(report)
+
+
+def _revalidate_embedded_risk_evidence(report: dict[str, Any]) -> None:
+    if "riskCapabilityStatus" not in report:
+        return
+    evidence = report.get("riskEvidence")
+    if evidence is None:
+        if report.get("riskEnforcementStatus") != "invalid":
+            report["riskEnforcementStatus"] = "unavailable"
+        return
+    try:
+        from ..risk import validate_risk_report_payload
+
+        validate_risk_report_payload(evidence)
+    except Exception as exc:  # embedded evidence remains visible for audit
+        report["riskEnforcementStatus"] = "invalid"
+        report["riskEvidenceError"] = type(exc).__name__
+        return
+    report["riskEnforcementStatus"] = "enforced"
+    report["riskEvidenceError"] = ""
 
 
 def export_trades_csv(report: dict[str, Any]) -> str:
@@ -2037,6 +2112,10 @@ def _build_l1_analysis_report(
             "tags": [dataset["symbol"], interval, strategy["id"], "l1-observed"],
         },
     }
+    _attach_runtime_report_artifacts(
+        report,
+        _runtime_artifacts_from_result(runtime),
+    )
     return json_safe(report)
 
 
@@ -2396,6 +2475,7 @@ def build_analysis_report(
         ]
         report["orderLifecycle"] = simulation.get("orderLifecycle", [])
         report["orderFills"] = simulation.get("orderFills", [])
+    _attach_runtime_report_artifacts(report, simulation.get("_runtimeArtifacts"))
     return report
 
 
@@ -3530,6 +3610,7 @@ def _simulate_runtime_strategy(
         "orderLifecycle": runtime.order_events,
         "orderFills": runtime.order_fills,
         "events": result.events,
+        "_runtimeArtifacts": _runtime_artifacts_from_result(runtime),
         "_engineTag": "futures-runtime-engine",
     }
 
@@ -3667,6 +3748,7 @@ def _simulate_script_strategy(
         "orderLifecycle": runtime.order_events,
         "orderFills": runtime.order_fills,
         "events": result.events,
+        "_runtimeArtifacts": _runtime_artifacts_from_result(runtime),
         "_engineTag": f"{market}-runtime-engine",
     }
     if market == "futures":
@@ -4295,7 +4377,8 @@ def report_index_item(path: Path, report: dict[str, Any]) -> dict[str, Any]:
             (strategy_snapshot.get("manifest") or {}).get("schemaVersion")
         ),
         "riskEnforcementStatus": (
-            (strategy_snapshot.get("riskDeclaration") or {}).get("enforcementStatus")
+            report.get("riskEnforcementStatus")
+            or (strategy_snapshot.get("riskDeclaration") or {}).get("enforcementStatus")
         ),
         "dataOrigin": meta.get("dataOrigin") or source.get("mode"),
         "defaultsProfile": meta.get("defaultsProfile"),

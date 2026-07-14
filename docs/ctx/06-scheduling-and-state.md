@@ -1,5 +1,9 @@
 # 调度、参数、状态与日志
 
+> 2026-07-14 统一后端切换：Bar、L1、Demo、Live 共享生命周期、scheduler、dispatcher
+> 与 checkpoint 分区。Bundle hash 和安装环境指纹分别进入运行身份；恢复时先校验身份，
+> 再恢复 shared kernel 与 driver state。
+
 ## 1. 四个概念必须分开
 
 ```text
@@ -23,8 +27,9 @@ fast = int(ctx.params.get("fast", 12))
 slow = int(ctx.params.get("slow", 26))
 ```
 
-当前 `RuntimeContext.params` 是普通 `dict`，内容来自策略实例或 session 构造
-参数。长期契约把它视为不可变运行配置。
+`ctx-v1` Bundle 的参数由冻结 manifest 合并默认值和显式 override，严格校验后以深只读
+mapping 暴露；嵌套对象也不可修改。旧 class/façade 调用点仍可能传入普通 `dict`，但这
+只是 compatibility 行为，不能作为新策略契约。
 
 建议：
 
@@ -370,11 +375,10 @@ fields
 
 ```python
 ctx.random              # 已设计
-ctx.environment.seed
 ```
 
-当前脚本 loader 允许导入 `random`，但不会自动控制所有模块级随机状态。需要
-复现的策略应自行使用固定种子的局部生成器，直到 `ctx.random` 实现。
+`ctx-v1` 当前不开放随机接口，并拒绝直接导入 `random`；需要随机性的能力必须先由平台
+提供冻结 seed 和可 checkpoint 的生成器，不能从 wall clock、环境变量或 backend 派生。
 
 不推荐：
 
@@ -412,9 +416,8 @@ def handle_data(context, data):
 
 ## 13. 后续实施顺序
 
-1. 把 `ctx.params` 收紧为只读 mapping。
-2. 为 Bar checkpoint 增加显式 state schema/version 迁移策略。
-3. 在现有 checkpoint/EventLog/user stream/REST reconcile 上补 venue 可回放游标和分页追赶。
+1. 为用户 `ctx.state` 增加显式 schema/version 迁移策略。
+2. 在现有 checkpoint/EventLog/user stream/REST reconcile 上补 venue 可回放游标和分页追赶。
 4. 为 live scheduler 增加应用级常驻任务恢复和重启去重。
 5. 在统一 Clock 后支持时区、interval、once 和 cancel。
 6. 增加结构化 `ctx.log`。

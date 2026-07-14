@@ -43,7 +43,7 @@ const bundleStrategy: LocalStrategy = {
   manifest: {
     description: 'Causal EMA crossover.', id: 'ema-cross', interface: 'ctx-v1',
     market: { default: 'futures', supported: ['futures'] }, name: 'EMA Cross', parameters: {},
-    risk: { clipPolicy: 'auto', enforcementStatus: 'enforced', mode: 'dynamic' },
+    risk: { clipPolicy: 'auto', mode: 'dynamic' },
     schema: 'liang.strategy-bundle', schemaVersion: 1,
     timeframes: { default: '1h', supported: ['1h'] },
     universe: { configurable: true, default: ['BTCUSDT'], maxSize: 4, minSize: 1 },
@@ -104,12 +104,12 @@ describe('StrategiesPage', () => {
     expect(screen.queryByRole('button', { name: 'Runtime Alpha' })).not.toBeInTheDocument()
   })
 
-  it('shows stable Bundle identity and enforced risk state', () => {
+  it('shows stable Bundle identity and declared risk mode', () => {
     mocks.useLocalStrategiesQuery.mockReturnValue({ data: { schemaVersion: 2, strategies: [bundleStrategy] }, error: null, isFetching: false, isLoading: false, refetch: vi.fn() })
     render(<MemoryRouter><StrategiesPage /></MemoryRouter>)
 
     expect(screen.getByText('Bundle')).toBeInTheDocument()
-    expect(screen.getByText('风险已执行')).toBeInTheDocument()
+    expect(screen.getByText('动态风险声明')).toBeInTheDocument()
     expect(screen.getByText(/ema-cross · ema-cross-location/)).toBeInTheDocument()
     expect(screen.getByRole('link', { name: 'EMA Cross' })).toHaveAttribute('href', '/strategies/ema-cross')
   })

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import importlib.util
 import keyword
 import os
 import re
@@ -301,6 +302,8 @@ def _validate_signature(
     positional = [*arguments.posonlyargs, *arguments.args]
     invalid = (
         isinstance(node, ast.AsyncFunctionDef)
+        or bool(node.decorator_list)
+        or _function_contains_yield(node)
         or len(positional) != expected_args
         or bool(arguments.vararg)
         or bool(arguments.kwarg)
@@ -311,7 +314,8 @@ def _validate_signature(
         return None
     return error(
         "INVALID_ENTRYPOINT_SIGNATURE",
-        f"{node.name} must be a synchronous function with {expected_args} positional argument(s)",
+        f"{node.name} must be a plain synchronous non-generator function with "
+        f"{expected_args} positional argument(s)",
         bundle_path=bundle_path,
         path="strategy.py",
         line=node.lineno,
@@ -319,12 +323,73 @@ def _validate_signature(
     )
 
 
-def _forbidden_module(module: str) -> bool:
+def is_forbidden_runtime_import(module: str) -> bool:
     if module == "liang.strategy" or module.startswith("liang.strategy."):
         return False
     if module == "liang" or module.startswith("liang."):
         return True
     return any(module == prefix or module.startswith(f"{prefix}.") for prefix in _FORBIDDEN_IMPORT_PREFIXES)
+
+
+def _function_contains_yield(
+    node: ast.FunctionDef | ast.AsyncFunctionDef,
+) -> bool:
+    pending = list(node.body)
+    while pending:
+        current = pending.pop()
+        if isinstance(current, (ast.Yield, ast.YieldFrom)):
+            return True
+        if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
+            continue
+        pending.extend(ast.iter_child_nodes(current))
+    return False
+
+
+def _non_function_bindings(tree: ast.Module) -> dict[str, ast.AST]:
+    bindings: dict[str, ast.AST] = {}
+    for statement in tree.body:
+        if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if isinstance(statement, ast.ClassDef):
+            bindings[statement.name] = statement
+            continue
+        for node in ast.walk(statement):
+            if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+                bindings[node.id] = node
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    bindings[alias.asname or alias.name.split(".", 1)[0]] = node
+            elif isinstance(node, ast.ImportFrom):
+                for alias in node.names:
+                    bindings[alias.asname or alias.name] = node
+    return bindings
+
+
+def _dependency_diagnostic(
+    module: str,
+    *,
+    bundle_path: str,
+    path: str,
+    node: ast.AST,
+) -> BundleDiagnostic | None:
+    if not module or module == "liang.strategy" or module.startswith("liang.strategy."):
+        return None
+    root = module.split(".", 1)[0]
+    try:
+        available = importlib.util.find_spec(root) is not None
+    except (ImportError, ModuleNotFoundError, ValueError):
+        available = False
+    if available:
+        return None
+    return error(
+        "DEPENDENCY_UNAVAILABLE",
+        f"installed Python dependency is unavailable: {root}",
+        bundle_path=bundle_path,
+        path=path,
+        line=getattr(node, "lineno", None),
+        column=(getattr(node, "col_offset", 0) + 1),
+        details={"module": module, "package": root},
+    )
 
 
 def _validate_python(
@@ -363,7 +428,7 @@ def _validate_python(
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                if _forbidden_module(alias.name):
+                if is_forbidden_runtime_import(alias.name):
                     diagnostics.append(
                         error(
                             "FORBIDDEN_IMPORT",
@@ -374,6 +439,15 @@ def _validate_python(
                             column=node.col_offset + 1,
                         )
                     )
+                else:
+                    dependency = _dependency_diagnostic(
+                        alias.name,
+                        bundle_path=bundle_path,
+                        path=path,
+                        node=node,
+                    )
+                    if dependency is not None:
+                        diagnostics.append(dependency)
         elif isinstance(node, ast.ImportFrom):
             module = node.module or ""
             if node.level > 1 or (
@@ -389,7 +463,7 @@ def _validate_python(
                         column=node.col_offset + 1,
                     )
                 )
-            elif node.level == 0 and _forbidden_module(module):
+            elif node.level == 0 and is_forbidden_runtime_import(module):
                 diagnostics.append(
                     error(
                         "FORBIDDEN_IMPORT",
@@ -400,6 +474,15 @@ def _validate_python(
                         column=node.col_offset + 1,
                     )
                 )
+            elif node.level == 0:
+                dependency = _dependency_diagnostic(
+                    module,
+                    bundle_path=bundle_path,
+                    path=path,
+                    node=node,
+                )
+                if dependency is not None:
+                    diagnostics.append(dependency)
         elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
             if node.func.id in _FORBIDDEN_CALL_NAMES:
                 diagnostics.append(
@@ -452,6 +535,20 @@ def _validate_python(
                 )
                 if signature_error is not None:
                     diagnostics.append(signature_error)
+        rebound = _non_function_bindings(tree)
+        for name in ("initialize", "on_bar", "on_order_update", "on_fill"):
+            node = rebound.get(name)
+            if node is not None:
+                diagnostics.append(
+                    error(
+                        "ENTRYPOINT_REBOUND",
+                        f"strategy.py entrypoint {name} cannot be rebound",
+                        bundle_path=bundle_path,
+                        path=path,
+                        line=getattr(node, "lineno", None),
+                        column=getattr(node, "col_offset", 0) + 1,
+                    )
+                )
         if functions.get("prepare"):
             node = functions["prepare"][0]
             diagnostics.append(

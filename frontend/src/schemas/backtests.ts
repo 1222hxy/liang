@@ -67,7 +67,6 @@ const bundleManifestSchema = z.object({
   parameters: z.record(z.string(), bundleParameterSpecSchema),
   risk: z.object({
     clipPolicy: z.enum(['auto', 'all_or_none']),
-    enforcementStatus: z.enum(['declared-only', 'enforced']),
     mode: z.enum(['dynamic', 'guardrail_only']),
   }).strict(),
   schema: z.literal('liang.strategy-bundle'),

@@ -7,6 +7,7 @@ import builtins
 import hashlib
 import importlib.abc
 import importlib.util
+import inspect
 import sys
 import types
 import uuid
@@ -16,28 +17,13 @@ from typing import Any
 
 from ..backtest.engine.runtime.strategies_runtime import RuntimeStrategy
 from .contracts import BundleSnapshot
-from .diagnostics import BundleValidationError
+from .diagnostics import BundleValidationError, error
+from .environment import environment_fingerprint
 from .hashing import BUNDLE_HASH_ALGORITHM, compute_bundle_sha256
-from .validation import validate_runtime_files
+from .validation import is_forbidden_runtime_import, validate_runtime_files
 
 
-LOADER_POLICY_VERSION = "ctx-v1-imports-1"
-_ALLOWED_IMPORTS = frozenset(
-    {
-        "collections",
-        "datetime",
-        "decimal",
-        "fractions",
-        "functools",
-        "itertools",
-        "math",
-        "numbers",
-        "numpy",
-        "operator",
-        "statistics",
-        "typing",
-    }
-)
+LOADER_POLICY_VERSION = "ctx-v1-imports-2"
 _SAFE_BUILTINS = (
     "abs",
     "all",
@@ -248,12 +234,11 @@ class _LoadedNamespace:
                 ):
                     raise ImportError("relative imports must remain under .lib")
                 return builtins.__import__(name, globals, locals, fromlist, level)
-            root = name.split(".", 1)[0]
-            if root in _ALLOWED_IMPORTS or name == "liang.strategy" or name.startswith(
-                "liang.strategy."
-            ):
-                return builtins.__import__(name, globals, locals, fromlist, level)
-            raise ImportError(f"importing {name!r} is not allowed in ctx-v1 strategies")
+            if is_forbidden_runtime_import(name):
+                raise ImportError(
+                    f"importing {name!r} is not allowed in ctx-v1 strategies"
+                )
+            return builtins.__import__(name, globals, locals, fromlist, level)
 
         value = {
             name: getattr(builtins, name)
@@ -300,6 +285,8 @@ class BundleStrategy(RuntimeStrategy):
         market: str,
         risk_mode: str,
         risk_clip_policy: str,
+        bundle_sha256: str,
+        execution_environment: Mapping[str, Any],
     ) -> None:
         self._namespace = namespace
         self._initialize = module.initialize
@@ -312,6 +299,8 @@ class BundleStrategy(RuntimeStrategy):
         self.market = market
         self.risk_mode = risk_mode
         self.risk_clip_policy = risk_clip_policy
+        self.bundle_sha256 = bundle_sha256
+        self.execution_environment = deep_freeze(execution_environment)
         self._initialized = False
 
     def prepare(self, bars: list[dict[str, Any]]) -> None:
@@ -365,22 +354,90 @@ def load_bundle_strategy(
         raise BundleValidationError(validation.diagnostics)
     if validation.manifest.id != strategy_id:
         raise ValueError("Bundle manifest id differs from frozen strategyId")
+    if market not in validation.manifest.market.supported:
+        raise ValueError("requested market is not supported by the Strategy Bundle")
+    resolved_params = validation.manifest.resolved_params(params)
     namespace = _LoadedNamespace(files, bundle_sha256)
     try:
         module = namespace.load_entrypoint()
+        _validate_loaded_entrypoints(module, strategy_id=strategy_id)
         return BundleStrategy(
             namespace=namespace,
             module=module,
-            params=params,
+            params=resolved_params,
             strategy_id=strategy_id,
             strategy_name=strategy_name,
             market=market,
             risk_mode=validation.manifest.risk.mode,
             risk_clip_policy=validation.manifest.risk.clip_policy,
+            bundle_sha256=bundle_sha256,
+            execution_environment=environment_fingerprint(
+                LOADER_POLICY_VERSION
+            ),
         )
+    except ModuleNotFoundError as exc:
+        namespace.close()
+        missing = str(exc.name or "unknown")
+        raise BundleValidationError((
+            error(
+                "DEPENDENCY_UNAVAILABLE",
+                f"installed Python dependency is unavailable: {missing}",
+                bundle_path=strategy_id,
+                path="strategy.py",
+                details={"module": missing, "package": missing.split(".", 1)[0]},
+            ),
+        )) from exc
     except Exception:
         namespace.close()
         raise
+
+
+def _validate_loaded_entrypoints(
+    module: types.ModuleType,
+    *,
+    strategy_id: str,
+) -> None:
+    expected = {
+        "initialize": 1,
+        "on_bar": 1,
+        "on_order_update": 2,
+        "on_fill": 2,
+    }
+    diagnostics = []
+    for name, argument_count in expected.items():
+        callback = getattr(module, name, None)
+        if callback is None and name in {"on_order_update", "on_fill"}:
+            continue
+        valid = callable(callback) and not (
+            inspect.iscoroutinefunction(callback)
+            or inspect.isasyncgenfunction(callback)
+            or inspect.isgeneratorfunction(callback)
+        )
+        if valid:
+            try:
+                signature = inspect.signature(callback)
+            except (TypeError, ValueError):
+                valid = False
+            else:
+                parameters = tuple(signature.parameters.values())
+                valid = len(parameters) == argument_count and all(
+                    item.kind
+                    in {
+                        inspect.Parameter.POSITIONAL_ONLY,
+                        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                    }
+                    and item.default is inspect.Parameter.empty
+                    for item in parameters
+                )
+        if not valid:
+            diagnostics.append(error(
+                "INVALID_ENTRYPOINT_SIGNATURE",
+                f"loaded entrypoint {name} differs from the ctx-v1 lifecycle policy",
+                bundle_path=strategy_id,
+                path="strategy.py",
+            ))
+    if diagnostics:
+        raise BundleValidationError(tuple(diagnostics))
 
 
 __all__ = [

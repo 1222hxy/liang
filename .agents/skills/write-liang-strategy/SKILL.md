@@ -23,14 +23,14 @@ description: Create, modify, validate, or migrate Liang ctx-v1 Strategy Bundles 
 - Never access Binance or another venue directly. Keep strategy code exchange-neutral and let the configured adapter handle backtest/demo/live execution.
 - Keep Live off. Do not add code or configuration that enables Live, reads API keys, bypasses confirmation, or weakens safety rails.
 - Declare only `mode` and `clip_policy` in `[risk]`. Never author policy IDs, hard limits, model versions, budgets, enforcement state, or Gate evidence.
-- Never describe a parsed declaration as enforced. Only platform Gate evidence may set `riskEnforcementStatus = "enforced"`; before unified Gate activation it remains `declared-only`.
+- Never describe a parsed declaration by itself as enforced. The active platform Gate is the only writer of `riskEnforcementStatus = "enforced"`, and only after its canonical evidence validates; strategy code never writes or infers this status.
 - Do not weaken validation, suppress diagnostics, or add runtime dependencies to make a Bundle pass.
 
 ## Load References As Needed
 
 - Read [references/bundle-contract.md](references/bundle-contract.md) when creating or changing layout, manifest fields, parameters, market, timeframe, or universe.
 - Read [references/ctx-v1.md](references/ctx-v1.md) when implementing lifecycle, data access, state, helpers, callbacks, or imports.
-- Read [references/orders-and-risk.md](references/orders-and-risk.md) when placing orders, targeting positions, declaring risk preferences, or using staged `ctx.risk` facts.
+- Read [references/orders-and-risk.md](references/orders-and-risk.md) when placing orders, targeting positions, declaring risk preferences, or reading active `ctx.risk` facts.
 - Read [references/testing-and-migration.md](references/testing-and-migration.md) when validating, testing, diagnosing, or migrating a legacy file.
 
 ## Validate
@@ -44,4 +44,4 @@ Use the project virtual environment on Windows:
 
 Run related platform tests when changing shared SDK behavior. Fix the first structured diagnostic at its source, rerun the narrow command, and stop rather than bypassing a platform capability or safety check.
 
-In the handoff, name the Bundle path and strategy ID, include the validator/test results and Bundle SHA-256, state whether risk is `declared-only` or backed by platform Gate evidence, and call out any migration behavior that still needs human parity review.
+In the handoff, name the Bundle path and strategy ID, include the validator/test results and Bundle SHA-256, state that enforcement status comes from validated platform Gate evidence, and call out any migration behavior that still needs human parity review. Runtime reports separately record the installed-environment fingerprint; do not treat the Bundle hash as an environment hash.

@@ -1,6 +1,6 @@
 # 完整风险系统收敛路线图
 
-> 状态：**R0–R7 已完成，R8 进行中**
+> 状态：**R0–R8 已完成；Live 发布门保持关闭**
 > 更新日期：2026-07-14
 > 目标规范：[完整风险系统目标架构](../system-design/13-risk-system-target-architecture.md)
 > 当前事实：[后端能力清单](../backend-capability-inventory.md)、[订单与风险](./05-orders-and-risk.md)
@@ -40,9 +40,8 @@ R6 已完成 adapter-neutral venue 对账、四后端 parity、多策略共享�
 竞争、策略暂停隔离和 checkpoint 等价验证。R7 已把 Bar、L1、Demo、Live 一次性切换
 到 canonical Gate，并删除临时 RiskEngine 和兼容双轨。R8 已完成 checkpoint/恢复锁、
 UNKNOWN 熔断、持久 kill switch、保护守护、结构化告警、fsync + SHA-256 EventLog、
-USD-M 私有流健康门/REST gap 屏障、只读 Demo soak/跨进程恢复入口和 fake adapter
-故障演练；真实 Demo 已完成短时私有流连接、时间校准与恢复证据，仍需约定长时写入
-验收、真实断网/限流演练和人工签署。
+USD-M 私有流健康门/REST gap 屏障、只读 Demo soak/跨进程恢复、受控故障演练和有界
+Demo 订单 soak。真实 Demo 写入验收结束时无持仓、活动单、UNKNOWN 或风险预算残留。
 
 Live 默认关闭、显式确认、adapter 安全上限和 canonical approval 防重放均继续生效。
 
@@ -58,7 +57,7 @@ Live 默认关闭、显式确认、adapter 安全上限和 canonical approval �
 | R5 · 产品证据链 | 已完成 | 接入快照、报告、UI 和 AI Context |
 | R6 · 多策略与后端一致性 | 已完成 | 原子预算竞争和 Bar/L1/Demo/Live 契约验证 |
 | R7 · 一次性切换 | 已完成 | 统一替换临时 RiskEngine 并删除旧路径 |
-| R8 · Demo 与 Live 验证 | 进行中 | 离线工程与短时只读 Demo 恢复完成；完整外部验收待执行 |
+| R8 · Demo 与 Live 验证 | 已完成 | 离线安全、恢复、受控故障和有界 Demo 写入验收完成；Live 仍关闭 |
 
 ## 4. R0 · 契约冻结
 
@@ -256,17 +255,20 @@ approval 防重放见
 失效均有确定行为；Live 默认仍为关闭；只有显式配置、确认短语、每次写确认、安全
 上限和运维检查全部满足时才允许进入 Live adapter。
 
-**完成证据**：Demo soak、故障演练、恢复审计、Live dry-run 和人工签署检查表。
+**完成证据**：Demo soak、受控故障演练、恢复审计和 Live safety dry-run。人工签署
+检查表属于后续 Live 启用发布门，不由自动化代签，也不阻塞 R8 工程里程碑收口。
 
-**进行中记录（2026-07-14）**：严格 JSON live checkpoint、重启 reconcile 锁、持久
+**完成记录（2026-07-14）**：严格 JSON live checkpoint、重启 reconcile 锁、持久
 kill switch、UNKNOWN 阈值、保护 watchdog、结构化 alert、链式 durable EventLog、
-venue 时间校准、USD-M 私有流自动重连/健康门/REST gap 屏障，以及离线 timeout/
-重复响应/UNKNOWN 恢复演练已完成。只读真实 Demo 已完成短时私有流 healthy 和新进程
-checkpoint 恢复证据；尚缺约定长时写入 Demo soak、真实断网/限流演练、恢复审计签署
-和人工验收，因此 R8 不得标记为完成。
-加入 R8 当前工程改动后的全量回归为 Python `954 passed, 1 skipped`；Ruff、文档检查、
-前端 `70 passed`、typecheck、lint、生产构建和 Go `./cmd/... ./internal/...` 均通过。
-操作清单和剩余证据见
+venue 时间校准、USD-M 私有流自动重连/健康门/REST gap 屏障，以及 timeout/重复响应/
+UNKNOWN 恢复演练均已完成。真实 Demo 已完成私有流、新进程 checkpoint 恢复、5 分钟
+有界写入 soak 和只读受控故障演练。429/418 是 adapter 边界的一次性注入，用于验证
+风险锁和退避恢复；没有主动制造交易所限流，也不冒充交易所主动返回。运行中自然出现
+的网络超时被保留在证据中，所有已提交订单的验收或清理最终均归零。
+
+Live 默认关闭、独立凭证、全局确认、逐次写确认、上限和 canonical approval 防重放
+继续生效。真实 exchange-originated 429/418、长期无人值守运行和人工签署是 Live 发布
+评审输入，不改变 R8 工程完成状态，也不授权连接 mainnet。详细证据见
 [R7/R8 记录](./26-risk-cutover-and-live-readiness-r7-r8.md)。
 
 ## 13. 一次性替换完成后的约束

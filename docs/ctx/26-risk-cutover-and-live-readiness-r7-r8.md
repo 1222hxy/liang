@@ -1,6 +1,6 @@
 # R7 风险切换与 R8 Live 就绪记录
 
-> 状态：**R7 已完成；R8 进行中（离线工程与短时只读 Demo 私有流/恢复证据已完成）**
+> 状态：**R7、R8 已完成；Live 发布门保持关闭**
 > 更新日期：2026-07-14
 > 路线图：[完整风险系统收敛路线图](./17-risk-system-convergence-roadmap.md)
 
@@ -60,9 +60,16 @@ strategy ID。每个策略拥有独立 context、state、scheduler、callback �
   gap reconcile；本地 cursor 不冒充交易所可回放游标；
 - `risk demo-soak` 固定 `environment=demo`、`allow_orders=False`，可读取并对账账户、
   仓位、订单和成交，但对象图中没有下单/撤单方法；支持 `--user-stream` 和新进程
-  `--resume-run`。
+  `--resume-run`；
+- `risk demo-order-soak` 固定 Demo、要求精确短语 `SUBMIT LIANG DEMO ORDERS`、限制单次
+  名义额并使用显式 reduce-only 数量全平；异常路径会全撤并从 adapter 权威持仓执行
+  最终减仓，结束判定要求仓位、活动单、UNKNOWN 和风险预算全部归零；
+- `risk demo-fault-drill` 保持 `allow_orders=False`，在 adapter 边界分别注入网络错误、
+  HTTP 429、HTTP 418 和私有流断连，验证风险锁、配置化退避、完整 REST reconcile、
+  新 generation 和 checkpoint 重启恢复。429/418 均为受控注入，不会故意压测交易所。
 
-所有测试使用内存 fake adapter，没有网络、真实凭证、mainnet endpoint 或真实订单。
+自动化测试使用内存 fake adapter，不接触网络、真实凭证、mainnet endpoint 或真实订单；
+下述运行证据仅使用 Binance Demo 凭证和 Demo endpoint。
 
 ## 4. 自动化与真实 Demo 清单
 
@@ -88,6 +95,10 @@ strategy ID。每个策略拥有独立 context、state、scheduler、callback �
 .\.venv\Scripts\python.exe -m liang risk demo-soak --duration-seconds 300
 .\.venv\Scripts\python.exe -m liang risk demo-soak --duration-seconds 300 --user-stream
 .\.venv\Scripts\python.exe -m liang risk demo-soak --resume-run <run-directory>
+.\.venv\Scripts\python.exe -m liang risk demo-fault-drill
+.\.venv\Scripts\python.exe -m liang risk demo-order-soak --duration-seconds 300 `
+  --cycle-interval-seconds 60 --max-order-notional 75 `
+  --confirmation "SUBMIT LIANG DEMO ORDERS"
 ```
 
 R7 切换基线为 Python `901 passed, 1 skipped`。加入本记录的 R8 工程改动后，全量回归
@@ -119,13 +130,31 @@ R7 切换基线为 Python `901 passed, 1 skipped`。加入本记录的 R8 工程
   0 风险预算残留且 kill switch 未触发；
 - 原始证据位于被 `.gitignore` 排除的 `reports/risk/demo-soak/`，不包含密钥。
 
-## 5. R8 外部待办
+2026-07-14 真实 Binance Demo 写入和故障证据：
 
-以下证据尚未完成，因此 R8 仍为“进行中”：
+- 受控故障演练运行 `65.373` 秒并通过；网络、429、418 和 user-stream disconnect 四项
+  均先观察到风险锁，再恢复为 `healthy`；断连后 generation 从 1 增至 2，checkpoint
+  新进程恢复通过，`writeAttempts=0`，结束时仓位、活动单和预算均为 0；
+- 订单 soak 运行 `307.267` 秒并通过，完成 4 轮开仓/全平、8 笔 Demo MARKET 订单，
+  每次计划名义额约 56.54 USDT，低于 75 USDT 上限；期间记录并恢复 37 次 Demo 网络/
+  HTTP 异常，结束时 user stream 为 `healthy`，仓位、活动单、UNKNOWN、预算均为 0；
+- 后续 RunConfig 集成演练暴露 V3 活跃持仓可能省略 leverage/margin 字段，以及清理不应
+  依赖 session 已恢复 healthy。一次失败演练由人工触发 adapter reduce-only 应急清仓；
+  修复后两次失败演练均由 runner 自动 adapter 级清理，权威结果为仓位和活动单 0；
+- runner 现先用只读 V2 symbol 配置冻结 margin/leverage，V3 缺失字段回退到该不可变
+  配置；同步 apply 失败也会锁定新增风险并记录结构化阶段。所有异常证据均保留，未把
+  失败运行改写为通过；
+- 原始证据位于被 `.gitignore` 排除的 `reports/risk/demo-fault-drill/` 和
+  `reports/risk/demo-order-soak/`，不提交账户数据、日志或凭证。
 
-- 在 Binance Demo 环境执行约定长时私有流稳定性 soak，以及显式批准的订单 soak，
-  记录预算、订单、UNKNOWN 和告警水位；当前真实证据严格只读且时间较短；
-- 演练真实 Demo 网络断开、429/418 限流和服务进程重启；短时新进程 checkpoint/
-  user-stream 恢复已完成，网络/限流故障和长时服务恢复仍待执行；
-- 由操作者、安全负责人完成人工检查表和签署；
-- 只有签署后才可单独评审是否显式启用 Live。默认关闭状态不得改变。
+## 5. R8 完成边界与 Live 发布门
+
+R8 的工程与 Demo 验收已完成。以下项目继续作为未来 Live 启用的独立发布门：
+
+- 更长时间的无人值守 Demo 私有流与订单运行，用于评估生产 SLO，而不是重开 R8；
+- 真实 exchange-originated 429/418 和物理网络中断的观测。当前确定性 429/418 证据是
+  受控注入；不得为取得证据主动攻击交易所限流；
+- 由真实操作者和安全负责人完成检查表、密钥管理、告警值班和回滚签署。自动化不得
+  代签或伪造签署；
+- 只有上述发布门另行通过后，才可评审显式启用 Live。当前 Live 默认关闭，本记录不
+  授权 mainnet 连接、真实密钥或真实订单。

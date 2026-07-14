@@ -1,6 +1,6 @@
 # 统一策略后端与共享交易内核实施计划（阶段 A-I）
 
-> 状态：**规划冻结，尚未实施**
+> 状态：**阶段 A-H 已完成；阶段 I 收口与全量门禁进行中**
 > 更新日期：2026-07-14
 > 当前标准运行时：`liang/backtest/engine/runtime/`
 > 前置文档：[Strategy Bundle 契约](./21-strategy-bundle-contract-and-roadmap.md)、
@@ -34,6 +34,22 @@
 
 “四后端支持”定义为四个 backend 都通过相同 conformance suite。未通过的 backend 是平台
 未完成，不是某个策略“不兼容”。
+
+## 0. 实施状态
+
+- [x] 阶段 A：冻结统一契约与金标基线
+- [x] 阶段 B：规范执行事件与驱动端口
+- [x] 阶段 C：提取共享 Position Ledger 与 Account Kernel
+- [x] 阶段 D：提取 Cash/Cross/Isolated 保证金政策
+- [x] 阶段 E：收敛 Replay Driver（Bar + L1）
+- [x] 阶段 F：收敛 Venue Driver（Demo + Live）
+- [x] 阶段 G：冻结统一 `ctx-v1`、Bundle 与依赖契约
+- [x] 阶段 H：统一 checkpoint、报告和风险证据
+- [ ] 阶段 I：四后端切换、重复实现扫描、文档/Skill 收口与全量门禁
+
+阶段 A-H 的实现证据位于 `tests/test_unified_trading_kernel.py`、
+`tests/test_backend_conformance.py` 及各既有 runtime/risk/report 测试。阶段 I 只在文档、
+架构残留扫描和全部 Python/前端/Go 门禁均通过后勾选。
 
 ---
 

@@ -32,6 +32,12 @@ from liang.risk import (
 )
 
 from ..contracts import OrderGatewayLike
+from ..drivers import (
+    ExecutionDriver,
+    GateApprovalConsumer,
+    GateApprovalIdentity,
+    OrderCommand,
+)
 from ..risk_gate import (
     RuntimeRiskAccountFacts,
     RuntimeRiskFacts,
@@ -187,6 +193,10 @@ class LiveOrderGateway(OrderGatewayLike):
         self.fill_records = self._fills
         self._fills_by_client_id: dict[str, list[FillView]] = {}
         self._seen_trade_keys: set[str] = set()
+        self._canonical_sequence = 0
+        self._approval_consumer = GateApprovalConsumer()
+        self._execution_driver: ExecutionDriver | None = None
+        self.commands: list[OrderCommand] = []
         self._reported_anomalies: set[tuple[str, str]] = set()
         self.events: list[OrderEvent] = []
         self.submitted: list[dict[str, Any]] = []     # audit of real submissions
@@ -194,6 +204,26 @@ class LiveOrderGateway(OrderGatewayLike):
         self._margin_mode_by_symbol: dict[str, str] = {}
         self._config_updated_at: dict[str, int] = {}
         self.risk_context.bind_preview(self._preview_risk)
+
+    def bind_execution_driver(self, driver: ExecutionDriver) -> None:
+        if self.commands:
+            raise RuntimeError("execution driver must be bound before order submission")
+        if self._execution_driver is not None and self._execution_driver is not driver:
+            raise RuntimeError("order gateway execution driver is already bound")
+        self._execution_driver = driver
+
+    def _submit_command(self, command: OrderCommand) -> None:
+        if self._execution_driver is None:
+            self._approval_consumer.consume(command)
+            return
+        self._execution_driver.submit(command)
+
+    def _record_execution_event(self, event: OrderEvent | FillView) -> None:
+        if self._execution_driver is None:
+            return
+        decoded = self._execution_driver.advance(event)
+        if decoded != (event,):
+            raise RuntimeError("execution driver did not accept a new canonical event")
 
     @property
     def dry_run(self) -> bool:
@@ -233,6 +263,10 @@ class LiveOrderGateway(OrderGatewayLike):
     @property
     def has_trading_rules(self) -> bool:
         return self._trading_rules is not None
+
+    @property
+    def trading_rules(self) -> InstrumentTradingRules | None:
+        return self._trading_rules
 
     def update_trading_rules(self, rules: InstrumentTradingRules) -> None:
         if not isinstance(rules, InstrumentTradingRules):
@@ -457,6 +491,18 @@ class LiveOrderGateway(OrderGatewayLike):
             if approved_quantity < float(intent.quantity or 0.0) - 1e-12:
                 intent = replace(intent, quantity=approved_quantity)
                 payload = intent_to_futures_payload(intent, symbol_fallback=self._symbol)
+
+        command = OrderCommand(
+            command_id=f"venue-command-{len(self.commands) + 1}",
+            engine_order_id=eid,
+            client_order_id=cid,
+            intent=intent,
+            approval=GateApprovalIdentity.from_authorization(authorization),
+            submitted_at=now,
+            sequence=len(self.commands) + 1,
+        )
+        self._submit_command(command)
+        self.commands.append(command)
 
         if self._dry_run:
             view = self._record(cid, eid, intent, OrderStatus.ACCEPTED, now)
@@ -696,6 +742,9 @@ class LiveOrderGateway(OrderGatewayLike):
             "venueUpdateTimes": dict(sorted(self._venue_update_times.items())),
             "seenTradeKeys": sorted(self._seen_trade_keys),
             "reportedAnomalies": [list(item) for item in sorted(self._reported_anomalies)],
+            "canonicalSequence": self._canonical_sequence,
+            "commands": [_snapshot_order_command(item) for item in self.commands],
+            "approvalConsumer": self._approval_consumer.snapshot(),
             "leverageBySymbol": dict(sorted(self._leverage_by_symbol.items())),
             "marginModeBySymbol": dict(sorted(self._margin_mode_by_symbol.items())),
             "configUpdatedAt": dict(sorted(self._config_updated_at.items())),
@@ -758,6 +807,30 @@ class LiveOrderGateway(OrderGatewayLike):
             (str(item[0]), str(item[1]))
             for item in state.get("reportedAnomalies") or []
         }
+        self._canonical_sequence = int(state.get(
+            "canonicalSequence",
+            max(
+                [
+                    *(event.sequence for event in self.events),
+                    *(fill.sequence for fill in self._fills),
+                    0,
+                ]
+            ),
+        ))
+        self.commands.clear()
+        self.commands.extend(
+            _restore_order_command(item)
+            for item in state.get("commands") or []
+        )
+        self._approval_consumer = GateApprovalConsumer()
+        approval_state = state.get("approvalConsumer")
+        if approval_state is not None:
+            if not isinstance(approval_state, Mapping):
+                raise ValueError("invalid live Gate approval checkpoint")
+            self._approval_consumer.restore(approval_state)
+        else:
+            for command in self.commands:
+                self._approval_consumer.consume(command)
         self._leverage_by_symbol = {
             str(key).upper(): float(value)
             for key, value in dict(state.get("leverageBySymbol") or {}).items()
@@ -1006,6 +1079,7 @@ class LiveOrderGateway(OrderGatewayLike):
         return view
 
     def _emit(self, view: OrderView, event_type: str, now: int, reason: str) -> None:
+        self._canonical_sequence += 1
         event = OrderEvent(
             time=now,
             client_order_id=view.client_order_id,
@@ -1019,7 +1093,14 @@ class LiveOrderGateway(OrderGatewayLike):
             quantity=view.executed_qty or view.orig_qty,
             reason=reason,
             order_view=snapshot_order_view(view),
+            sequence=self._canonical_sequence,
+            source_event_id=(
+                f"venue:order:{view.venue_order_id or view.engine_order_id}:"
+                f"{self._canonical_sequence}"
+            ),
+            backend_timestamp=now,
         )
+        self._record_execution_event(event)
         self.events.append(event)
         self._audit("order.lifecycle", event.to_dict(), now=now)
         self._record_risk_state(view, now, reconciliation_id="live-runtime")
@@ -1346,7 +1427,15 @@ class LiveOrderGateway(OrderGatewayLike):
                 is_maker=_as_bool(_dict_value(trade, "maker")),
                 time=fill_time,
                 role="venue",
+                position_side=view.position_side,
+                venue_trade_id=key,
             )
+            self._canonical_sequence += 1
+            fill.sequence = self._canonical_sequence
+            fill.source_event_id = f"venue:fill:{key}"
+            fill.liquidity_role = "maker" if fill.is_maker else "taker"
+            fill.backend_timestamp = fill_time
+            self._record_execution_event(fill)
             self._audit("venue.fill", fill.to_dict(), now=fill_time)
             self._fills.append(fill)
             self._fills_by_client_id.setdefault(client_id, []).append(fill)
@@ -1619,6 +1708,42 @@ def _restore_order_event(snapshot: Any) -> OrderEvent:
     if state.get("order_view") is not None:
         state["order_view"] = _restore_order_view(state["order_view"])
     return OrderEvent(**state)
+
+
+def _snapshot_order_command(command: OrderCommand) -> dict[str, Any]:
+    return {
+        "commandId": command.command_id,
+        "engineOrderId": command.engine_order_id,
+        "clientOrderId": command.client_order_id,
+        "intent": asdict(command.intent),
+        "approval": {
+            "decisionId": command.approval.decision_id,
+            "engineOrderId": command.approval.engine_order_id,
+            "intentId": command.approval.intent_id,
+            "approvedQuantity": str(command.approval.approved_quantity),
+        },
+        "submittedAt": command.submitted_at,
+        "sequence": command.sequence,
+    }
+
+
+def _restore_order_command(value: Any) -> OrderCommand:
+    row = dict(value)
+    approval = dict(row["approval"])
+    return OrderCommand(
+        command_id=str(row["commandId"]),
+        engine_order_id=str(row["engineOrderId"]),
+        client_order_id=str(row["clientOrderId"]),
+        intent=OrderIntent(**dict(row["intent"])),
+        approval=GateApprovalIdentity(
+            decision_id=str(approval["decisionId"]),
+            engine_order_id=str(approval["engineOrderId"]),
+            intent_id=str(approval["intentId"]),
+            approved_quantity=Decimal(str(approval["approvedQuantity"])),
+        ),
+        submitted_at=int(row["submittedAt"]),
+        sequence=int(row["sequence"]),
+    )
 
 
 def _risk_time_ms(value: int) -> int:

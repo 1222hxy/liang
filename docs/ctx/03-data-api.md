@@ -1,5 +1,9 @@
 # `ctx.data` 数据接口
 
+> 2026-07-14 统一后端切换后，同一 `ctx-v1` Bundle 在 Bar/L1 Replay Driver 与
+> Demo/Live Venue Driver 使用相同的数据读取表面和因果决策边界。Driver 的行情精度、
+> 撮合输入和陈旧度可以不同，但不得改变 `ctx.data` 的策略契约或暴露 backend 标识。
+
 ## 1. 当前契约
 
 **状态：当前可用（多 symbol 对齐 bar 数据与向上多周期聚合）**

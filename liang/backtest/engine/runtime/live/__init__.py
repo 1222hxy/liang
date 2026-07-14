@@ -6,6 +6,8 @@ types; only the provider backing (a ``FuturesExchangeAdapter``) differs.
 from __future__ import annotations
 
 from .event_log import LiveEventLog, LiveEventLogError
+from .fault_drill import run_demo_fault_drill
+from .order_soak import DEMO_ORDER_SOAK_CONFIRMATION, run_demo_order_soak
 from .orders import LiveOrderGateway, intent_to_futures_payload
 from .providers import (
     LiveAccountProvider,
@@ -27,6 +29,9 @@ __all__ = [
     "LIVE_KILL_SWITCH_RESET_CONFIRMATION",
     "LiveEventLog",
     "LiveEventLogError",
+    "DEMO_ORDER_SOAK_CONFIRMATION",
+    "run_demo_order_soak",
+    "run_demo_fault_drill",
     "run_demo_soak",
     "LiveUserStreamConnection",
     "LiveUserStreamStatus",
