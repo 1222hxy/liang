@@ -1,6 +1,6 @@
 # 统一策略后端与共享交易内核实施计划（阶段 A-I）
 
-> 状态：**阶段 A-H 已完成；阶段 I 收口与全量门禁进行中**
+> 状态：**阶段 A-I 已完成**
 > 更新日期：2026-07-14
 > 当前标准运行时：`liang/backtest/engine/runtime/`
 > 前置文档：[Strategy Bundle 契约](./21-strategy-bundle-contract-and-roadmap.md)、
@@ -13,6 +13,24 @@
 最终必须满足：同一个 `ctx-v1` Strategy Bundle、同一份参数和同一个运行配置，不修改
 策略源码即可运行在 Bar、L1、Demo 和 Live。后端差异只能影响行情精度、撮合结果和 venue
 响应，不能改变 `ctx`、订单状态、账户记账、保证金、风险或回调语义。
+
+---
+
+## 0. 实施状态
+
+- [x] 阶段 A：冻结统一契约与金标基线
+- [x] 阶段 B：规范执行事件与驱动端口
+- [x] 阶段 C：提取共享 Position Ledger 与 Account Kernel
+- [x] 阶段 D：提取 Cash/Cross/Isolated 保证金政策
+- [x] 阶段 E：收敛 Replay Driver（Bar + L1）
+- [x] 阶段 F：收敛 Venue Driver（Demo + Live）
+- [x] 阶段 G：冻结统一 `ctx-v1`、Bundle 与依赖契约
+- [x] 阶段 H：统一 checkpoint、报告和风险证据
+- [x] 阶段 I：四后端切换、重复实现扫描、文档/Skill 收口与全量门禁
+
+实现证据位于 `tests/test_unified_trading_kernel.py`、
+`tests/test_backend_conformance.py`、`tests/test_architecture_boundaries.py` 及各既有
+runtime/risk/report 测试。最终门禁证据见第 7 节。
 
 ---
 
@@ -34,22 +52,6 @@
 
 “四后端支持”定义为四个 backend 都通过相同 conformance suite。未通过的 backend 是平台
 未完成，不是某个策略“不兼容”。
-
-## 0. 实施状态
-
-- [x] 阶段 A：冻结统一契约与金标基线
-- [x] 阶段 B：规范执行事件与驱动端口
-- [x] 阶段 C：提取共享 Position Ledger 与 Account Kernel
-- [x] 阶段 D：提取 Cash/Cross/Isolated 保证金政策
-- [x] 阶段 E：收敛 Replay Driver（Bar + L1）
-- [x] 阶段 F：收敛 Venue Driver（Demo + Live）
-- [x] 阶段 G：冻结统一 `ctx-v1`、Bundle 与依赖契约
-- [x] 阶段 H：统一 checkpoint、报告和风险证据
-- [ ] 阶段 I：四后端切换、重复实现扫描、文档/Skill 收口与全量门禁
-
-阶段 A-H 的实现证据位于 `tests/test_unified_trading_kernel.py`、
-`tests/test_backend_conformance.py` 及各既有 runtime/risk/report 测试。阶段 I 只在文档、
-架构残留扫描和全部 Python/前端/Go 门禁均通过后勾选。
 
 ---
 
@@ -473,3 +475,22 @@ Demo 和 Live 共用 session、订单状态、用户流、REST reconcile 和账�
 
 达到该状态后，Liang 的一致性定义为“所有后端适配同一个策略运行时”，而不是“策略为
 每个后端编写兼容逻辑”。
+
+---
+
+## 7. 最终验收证据
+
+2026-07-14 在项目虚拟环境与本地工具链完成：
+
+- Python 全量：`990 passed, 1 skipped`；skip 为既有平台条件用例；
+- Ruff：`liang tests scripts` 全部通过；
+- 文档：51 个现行/链接文件、15 个历史标签、203 个本地链接通过；
+- 前端：TypeScript typecheck、Oxlint、Vitest `71 passed` 和生产构建通过；
+- Go：`go test ./cmd/... ./internal/...` 通过；
+- Skill 模板 validator 为 ready，真实因果行为测试通过；规范示例 Bundle hash 为
+  `20930ba5f530b336d98a5d130448c348aa398b22abf5eca10d0d0b2ad10e6e5a`；
+- 四后端 conformance checkpoint 均包含 Driver 单次 approval 消费记录和规范事件
+  fingerprint；架构测试锁定无 backend 策略导入、无编排层账户直写和实际 Driver 接线。
+
+本轮自动化只使用本地数据和 fake/offline adapter；没有连接 mainnet、读取真实密钥或
+提交真实订单。实现提交为 `7762e8d`。

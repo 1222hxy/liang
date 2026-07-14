@@ -61,7 +61,7 @@
 | [24-risk-product-evidence-r5.md](./24-risk-product-evidence-r5.md) | 已完成的 staged 报告、只读 API、风险工作区和 AI Context |
 | [25-risk-backend-parity-r6-progress.md](./25-risk-backend-parity-r6-progress.md) | 已完成的 R6 场所对账、四后端 Gate parity 与多策略调度证据 |
 | [26-risk-cutover-and-live-readiness-r7-r8.md](./26-risk-cutover-and-live-readiness-r7-r8.md) | R7 单 Gate 切换证据与 R8 离线恢复、熔断及外部待办 |
-| [27-unified-strategy-backend-convergence-plan.md](./27-unified-strategy-backend-convergence-plan.md) | A-I 统一策略后端、共享交易内核、保证金 policy 与四后端切换实施记录 |
+| [27-unified-strategy-backend-convergence-plan.md](./27-unified-strategy-backend-convergence-plan.md) | 已完成的 A-I 统一策略后端、共享交易内核、保证金 policy 与四后端切换证据 |
 
 ## 当前顶层对象
 
