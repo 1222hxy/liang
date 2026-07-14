@@ -367,7 +367,7 @@ export interface DatasetItem extends Record<string, unknown> {
   datasetVersion?: string
   duplicateBars?: number
   endNs?: number | null
-  error?: string
+  error?: string | null
   exchange?: string
   firstTime?: number | string | null
   gapCount?: number

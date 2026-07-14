@@ -7,7 +7,7 @@ from pathlib import Path
 from fastapi import APIRouter, HTTPException, Query
 
 from .errors import RiskStrategyInputError
-from .evidence import list_risk_reports, load_risk_report
+from .evidence import load_risk_report
 from .product import build_risk_ai_context, build_risk_workspace
 
 
@@ -18,18 +18,23 @@ router = APIRouter(prefix="/api/risk", tags=["risk"])
 
 @router.get("/workspace")
 def risk_workspace() -> dict:
-    reports = _reports()
+    reports, invalid_reports = _report_inventory()
     if not reports:
-        return build_risk_workspace(None)
+        return {**build_risk_workspace(None), "invalidReports": list(invalid_reports)}
     report = load_risk_report(_resolve_report(reports[0]["path"]))
-    return build_risk_workspace(report)
+    return {
+        **build_risk_workspace(report),
+        "invalidReports": list(invalid_reports),
+    }
 
 
 @router.get("/reports")
 def risk_reports() -> dict:
+    reports, invalid_reports = _report_inventory()
     return {
         "schemaVersion": 1,
-        "reports": list(_reports()),
+        "reports": list(reports),
+        "invalidReports": list(invalid_reports),
     }
 
 
@@ -55,14 +60,34 @@ def risk_ai_context(
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
-def _reports() -> tuple[dict, ...]:
-    try:
-        return list_risk_reports(RISK_REPORTS_ROOT)
-    except RiskStrategyInputError as exc:
-        raise HTTPException(
-            status_code=500,
-            detail=f"Risk evidence is invalid: {exc}",
-        ) from exc
+def _report_inventory() -> tuple[tuple[dict, ...], tuple[dict, ...]]:
+    if not RISK_REPORTS_ROOT.exists():
+        return (), ()
+    reports: list[dict] = []
+    invalid_reports: list[dict] = []
+    for path in RISK_REPORTS_ROOT.glob("*.risk.json"):
+        try:
+            payload = load_risk_report(path)
+        except RiskStrategyInputError as exc:
+            invalid_reports.append({"path": path.name, "error": str(exc)})
+            continue
+        summary = payload["summary"]
+        reports.append(
+            {
+                "reportId": payload["reportId"],
+                "runId": payload["runId"],
+                "activationStatus": payload["activationStatus"],
+                "generatedAtMs": payload["generatedAtMs"],
+                "path": path.name,
+                "totalDecisions": summary["totalDecisions"],
+                "clipCount": summary["clipCount"],
+                "rejectCount": summary["rejectCount"],
+            }
+        )
+    return (
+        tuple(sorted(reports, key=lambda item: (-item["generatedAtMs"], item["path"]))),
+        tuple(sorted(invalid_reports, key=lambda item: item["path"])),
+    )
 
 
 def _resolve_report(path: str) -> Path:

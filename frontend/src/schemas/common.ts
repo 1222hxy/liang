@@ -15,7 +15,7 @@ export const datasetItemSchema = z
     datasetVersion: z.string().optional(),
     duplicateBars: z.number().optional(),
     endNs: z.number().nullable().optional(),
-    error: z.string().optional(),
+    error: z.string().nullable().optional(),
     exchange: z.string().optional(),
     firstTime: z.union([z.string(), z.number()]).nullable().optional(),
     gapCount: z.number().optional(),

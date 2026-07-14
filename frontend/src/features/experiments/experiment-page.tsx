@@ -26,7 +26,7 @@ export const experimentSchema = z.object({
   name: z.string().trim().min(2, '请输入实验名称。').max(80),
   taskType: z.enum(['backtest', 'validation']),
   strategyMode: z.enum(['preset', 'local', 'inline']),
-  strategyId: z.string().trim().min(1, '请选择策略。'),
+  strategyId: z.string().trim(),
   sourcePath: z.string(),
   scriptName: z.string(),
   scriptSource: z.string(),
@@ -57,6 +57,7 @@ export const experimentSchema = z.object({
   monteCarloSeed: z.coerce.number().int().min(0).max(2_147_483_647),
   pboBlocks: z.coerce.number().int().min(2).max(32),
 }).superRefine((values, context) => {
+  if (values.strategyMode === 'preset' && !values.strategyId) context.addIssue({ code: 'custom', path: ['strategyId'], message: '请选择策略。' })
   if (new Date(values.endDate) < new Date(values.startDate)) context.addIssue({ code: 'custom', path: ['endDate'], message: '结束日期不能早于开始日期。' })
   if (values.strategyMode === 'local' && !values.sourcePath) context.addIssue({ code: 'custom', path: ['sourcePath'], message: '请选择本地策略。' })
   if (values.strategyMode === 'inline' && !values.scriptSource.includes('handle_data')) context.addIssue({ code: 'custom', path: ['scriptSource'], message: '脚本需要定义 handle_data。' })
@@ -280,13 +281,22 @@ export function ExperimentPage() {
     const strategy = objectValue(cloneSnapshot.strategy)
     const strategyParams = objectValue(strategy.params)
     const sourcePath = stringValue(strategyParams.sourcePath)
-    if (sourcePath && localStrategiesQuery.isLoading) return
+    const strategyId = stringValue(strategy.strategyId)
+    const expectedBundleSha256 = stringValue(strategy.expectedBundleSha256)
+    const isBundle = stringValue(strategy.interface) === 'ctx-v1'
+    if ((sourcePath || isBundle) && localStrategiesQuery.isLoading) return
 
-    const local = localStrategies.find((item) => item.path === sourcePath)
+    const local = localStrategies.find((item) => sourcePath
+      ? item.path === sourcePath
+      : isBundle && item.sourceKind === 'bundle' && (
+        item.strategyId === strategyId
+        || item.id === strategyId
+        || Boolean(expectedBundleSha256 && (item.bundleSha256 === expectedBundleSha256 || item.sourceSha256 === expectedBundleSha256))
+      ))
     const frozenSource = stringValue(strategyParams.sourceCode)
     const frozenHash = stringValue(strategyParams.sourceSha256)
     let strategyMode: ExperimentValues['strategyMode'] = 'preset'
-    if (sourcePath && local) {
+    if (local) {
       strategyMode = 'local'
       if (frozenHash && frozenHash !== local.sourceSha256) setCloneWarning('本地策略已在该报告之后修改，当前将使用磁盘上的最新版本。')
     } else if (sourcePath || frozenSource) {
@@ -315,8 +325,8 @@ export function ExperimentPage() {
       name: `${cloneState?.reportName || stringValue(strategy.strategyName) || '策略'} 重跑`,
       taskType: Object.keys(validation).length ? 'validation' : 'backtest',
       strategyMode,
-      strategyId: stringValue(strategy.strategyId),
-      sourcePath: local ? sourcePath : '',
+      strategyId,
+      sourcePath: local?.path || '',
       scriptName: stringValue(strategy.strategyName) || '历史冻结源码',
       scriptSource: frozenSource || scriptTemplate,
       primarySymbol,

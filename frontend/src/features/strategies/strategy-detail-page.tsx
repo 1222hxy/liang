@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { Area, AreaChart, CartesianGrid, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
-import { ArrowLeft, FileChartColumn, FlaskConical, Play, Square } from 'lucide-react'
-import { Link, useNavigate, useParams } from 'react-router-dom'
+import { ArrowLeft, FileChartColumn, Play, Square } from 'lucide-react'
+import { Link, useParams } from 'react-router-dom'
 import { toast } from 'sonner'
 import { PageHeader } from '@/components/layout/page-header'
 import { Badge } from '@/components/ui/badge'
@@ -33,7 +33,6 @@ interface PlaygroundValues {
 
 export function StrategyDetailPage() {
   const { strategyId = '' } = useParams()
-  const navigate = useNavigate()
   const strategiesQuery = useLocalStrategiesQuery()
   const strategy = strategiesQuery.data?.strategies.find(
     (item) => item.id === strategyId || item.strategyId === strategyId,
@@ -118,8 +117,6 @@ export function StrategyDetailPage() {
   }, [refetchRuns, taskId])
 
   const running = runStatus === 'creating' || runStatus === 'running'
-  const snapshot = strategy ? buildPlaygroundSnapshot(strategy, values, false) : undefined
-
   async function startRun(quick: boolean) {
     if (!strategy || !defaultsQuery.data || submitLock.current) return
     const runSnapshot = buildPlaygroundSnapshot(strategy, values, quick)
@@ -131,7 +128,7 @@ export function StrategyDetailPage() {
     setProgress(0)
     try {
       const task = await createBacktest.mutateAsync({
-        name: `${strategy.name} ${quick ? 'Quick Test' : '正式回测'}`,
+        name: `${strategy.name} ${quick ? '快速试跑' : '正式回测'}`,
         configSnapshot: runSnapshot,
         defaultsProfile: defaultsQuery.data.profile,
         quick,
@@ -146,11 +143,6 @@ export function StrategyDetailPage() {
     } finally {
       submitLock.current = false
     }
-  }
-
-  function openAdvancedWizard() {
-    if (!strategy || !snapshot) return
-    navigate('/experiments/new?clone=playground', { state: { configSnapshot: snapshot, reportName: strategy.name } })
   }
 
   if (strategiesQuery.isLoading) return <div className="space-y-4"><Skeleton className="h-9 w-64" /><Skeleton className="h-96 w-full" /></div>
@@ -202,17 +194,17 @@ export function StrategyDetailPage() {
       ) : null}
 
       <Tabs defaultValue="playground">
-        <TabsList><TabsTrigger value="playground">Playground</TabsTrigger><TabsTrigger value="progress">策略进步</TabsTrigger></TabsList>
+        <TabsList><TabsTrigger value="playground">回测</TabsTrigger><TabsTrigger value="progress">策略进步</TabsTrigger></TabsList>
         <TabsContent value="playground" className="space-y-[var(--section-gap)]">
           <Card className="shadow-none">
-            <CardHeader className="border-b"><CardTitle className="text-sm">Quick Test</CardTitle><CardDescription>使用完整 UTC 日期与真实仓库数据。参数修改后手动运行。</CardDescription></CardHeader>
+            <CardHeader className="border-b"><CardTitle className="text-sm">策略回测</CardTitle><CardDescription>配置策略参数并使用真实仓库数据运行。</CardDescription></CardHeader>
             <CardContent className="space-y-4">
               <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-6">
                 <Field label="开始日期"><Input type="date" value={values.startDate} max={values.endDate} onChange={(event) => setValues({ ...values, startDate: event.target.value })} /></Field>
                 <Field label="结束日期"><Input type="date" value={values.endDate} min={values.startDate} max={utcDate(-1)} onChange={(event) => setValues({ ...values, endDate: event.target.value })} /></Field>
                 <Field label="Bar 周期"><Select value={values.interval} onValueChange={(interval) => setValues({ ...values, interval: interval as KlineInterval })}><SelectTrigger className="w-full"><SelectValue /></SelectTrigger><SelectContent>{supportedIntervals.map((interval) => <SelectItem key={interval} value={interval}>{interval}</SelectItem>)}</SelectContent></Select></Field>
                 <Field label="初始资金"><Input type="number" min="1" value={values.capital} onChange={(event) => setValues({ ...values, capital: Number(event.target.value) })} /></Field>
-                <Field label="Quick Test 标的"><Select value={values.symbol} onValueChange={(symbol) => setValues({ ...values, symbol })}><SelectTrigger className="w-full font-mono"><SelectValue /></SelectTrigger><SelectContent>{strategy.declaredUniverse.map((symbol) => <SelectItem key={symbol} value={symbol}>{symbol}</SelectItem>)}</SelectContent></Select></Field>
+                <Field label="运行标的"><Select value={values.symbol} onValueChange={(symbol) => setValues({ ...values, symbol })}><SelectTrigger className="w-full font-mono"><SelectValue /></SelectTrigger><SelectContent>{strategy.declaredUniverse.map((symbol) => <SelectItem key={symbol} value={symbol}>{symbol}</SelectItem>)}</SelectContent></Select></Field>
                 <Field label="市场"><div className="grid h-[var(--control-height)] grid-cols-2 rounded-lg border p-0.5"><Button type="button" size="sm" disabled={!supportedMarkets.includes('spot')} variant={values.market === 'spot' ? 'secondary' : 'ghost'} onClick={() => setValues({ ...values, market: 'spot', leverage: 1 })}>现货</Button><Button type="button" size="sm" disabled={!supportedMarkets.includes('futures')} variant={values.market === 'futures' ? 'secondary' : 'ghost'} onClick={() => setValues({ ...values, market: 'futures', leverage: Math.max(1, strategyConfig.leverage) })}>合约</Button></div></Field>
               </div>
               {values.market === 'futures' ? <div className="max-w-56"><Field label="合约杠杆"><Input type="number" min="1" max="125" value={values.leverage} onChange={(event) => setValues({ ...values, leverage: Number(event.target.value) })} /></Field></div> : null}
@@ -230,7 +222,7 @@ export function StrategyDetailPage() {
                 </div>
               ) : null}
               <div className="flex flex-wrap gap-x-5 gap-y-2 border-y py-3 text-xs">
-                <span><span className="text-muted-foreground">策略默认</span> {strategyConfig.market === 'futures' ? `合约 ${strategyConfig.leverage}x` : '现货'}</span>
+                <span><span className="text-muted-foreground">账户运行默认</span> {strategyConfig.market === 'futures' ? `合约 · 杠杆上限 ${strategyConfig.leverage}x` : '现货'}</span>
                 <span><span className="text-muted-foreground">单标的上限</span> {formatPercent(strategyConfig.maxPositionFraction)}</span>
                 <span><span className="text-muted-foreground">总敞口上限</span> {formatPercent(strategyConfig.maxTotalExposure)}</span>
                 <span><span className="text-muted-foreground">正式组合</span> {strategy.declaredUniverse.join(' / ')}</span>
@@ -239,9 +231,8 @@ export function StrategyDetailPage() {
               {!strategy.declaredUniverse.length ? <p className="text-sm text-destructive">策略必须在 manifest 中声明至少一个标的。</p> : null}
               {!bundleParamsValid ? <p className="text-sm text-destructive">Bundle 参数超出 manifest 声明的类型或边界。</p> : null}
               <div className="flex flex-wrap items-center gap-2">
-                {running && taskId ? <Button variant="destructive" disabled={cancelBacktest.isPending} onClick={() => void cancelBacktest.mutateAsync(taskId).catch((error) => toast.error(error instanceof Error ? error.message : '取消失败。'))}><Square />取消</Button> : <Button disabled={!canRun || createBacktest.isPending} onClick={() => void startRun(true)}><Play />运行 Quick Test</Button>}
+                {running && taskId ? <Button variant="destructive" disabled={cancelBacktest.isPending} onClick={() => void cancelBacktest.mutateAsync(taskId).catch((error) => toast.error(error instanceof Error ? error.message : '取消失败。'))}><Square />取消</Button> : <Button disabled={!canRun || createBacktest.isPending} onClick={() => void startRun(true)}><Play />快速试跑</Button>}
                 <Button variant="outline" disabled={!canRun || running || createBacktest.isPending} onClick={() => setConfirmOpen(true)}><FileChartColumn />运行正式回测</Button>
-                <Button variant="ghost" disabled={!strategy.syntaxOk} onClick={openAdvancedWizard}><FlaskConical />高级向导</Button>
                 {taskId ? <span className="text-xs text-muted-foreground">{progress}% · {taskId}</span> : null}
               </div>
             </CardContent>

@@ -76,7 +76,8 @@ def test_backtest_stream_broadcasts_terminal_event_to_every_subscriber():
             _emit_backtest_event(task, task_id, "completed", reportPath="report.json")
             lines = await asyncio.wait_for(asyncio.gather(*readers), timeout=1.0)
 
-            assert lines == ["event: completed\n", "event: completed\n"]
+            assert all(line.startswith("event: completed\ndata: ") for line in lines)
+            assert all(line.endswith("\n\n") for line in lines)
         finally:
             for reader in readers:
                 if not reader.done():

@@ -97,6 +97,8 @@ describe('experiment request builder', () => {
   it('supports script snapshots and rejects the unsupported L1 validation combination', () => {
     const script = buildExperimentSnapshot(values({ strategyMode: 'inline', strategyId: '', universe: '' }))
     expect(script.strategy).toMatchObject({ interface: 'script', params: { sourceCode: expect.stringContaining('handle_data') } })
+    expect(experimentSchema.safeParse(values({ strategyMode: 'inline', strategyId: '' })).success).toBe(true)
+    expect(experimentSchema.safeParse(values({ strategyMode: 'local', sourcePath: 'alpha.py', strategyId: '' })).success).toBe(true)
 
     const parsed = experimentSchema.safeParse(values({ dataSource: 'l1-parquet', l1DatasetPath: 'data/l1', taskType: 'validation' }))
     expect(parsed.success).toBe(false)

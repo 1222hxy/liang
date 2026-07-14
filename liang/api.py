@@ -1862,8 +1862,7 @@ async def backtest_stream(backtest_id: str, request: Request) -> StreamingRespon
         terminal_at_subscription = task["status"] in BACKTEST_TASK_TERMINAL_STATUSES
         try:
             for event in historical_events:
-                yield f"event: {event['type']}\n"
-                yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+                yield _sse_frame(event)
             if terminal_at_subscription:
                 return
             while True:
@@ -1878,14 +1877,27 @@ async def backtest_stream(backtest_id: str, request: Request) -> StreamingRespon
                     ):
                         return
                     continue
-                yield f"event: {event['type']}\n"
-                yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+                yield _sse_frame(event)
                 if event["type"] in ("completed", "error"):
                     return
         finally:
             subscribers.discard(queue)
 
-    return StreamingResponse(event_source(), media_type="text/event-stream")
+    return StreamingResponse(
+        event_source(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+def _sse_frame(event: dict[str, Any]) -> str:
+    return (
+        f"event: {event['type']}\n"
+        f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+    )
 
 
 @app.get("/api/backtests/{backtest_id}/result")

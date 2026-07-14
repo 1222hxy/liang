@@ -170,6 +170,7 @@ def test_read_only_api_serves_empty_and_persisted_workspaces(monkeypatch, tmp_pa
         "activationStatus": "staged",
         "available": False,
         "report": None,
+        "invalidReports": [],
     }
 
     report, _ = _report()
@@ -200,3 +201,33 @@ def test_read_only_api_serves_empty_and_persisted_workspaces(monkeypatch, tmp_pa
     ]
     assert risk_routes
     assert all(route.methods == {"GET"} for route in risk_routes)
+
+
+def test_risk_workspace_skips_legacy_unsigned_reports(monkeypatch, tmp_path):
+    from liang.risk import api as risk_api
+
+    monkeypatch.setattr(risk_api, "RISK_REPORTS_ROOT", tmp_path)
+    report, _ = _report()
+    valid_path = tmp_path / "valid.risk.json"
+    write_risk_report(valid_path, report)
+    legacy = json.loads(valid_path.read_text(encoding="utf-8"))
+    legacy.pop("integritySha256")
+    (tmp_path / "legacy.risk.json").write_text(
+        json.dumps(legacy), encoding="utf-8"
+    )
+
+    client = TestClient(app)
+    workspace = client.get("/api/risk/workspace")
+    listing = client.get("/api/risk/reports")
+
+    assert workspace.status_code == 200
+    assert workspace.json()["report"]["reportId"] == "risk-report-fixture"
+    assert [item["path"] for item in listing.json()["reports"]] == [
+        "valid.risk.json"
+    ]
+    assert listing.json()["invalidReports"] == [
+        {
+            "path": "legacy.risk.json",
+            "error": "risk report fields differ: missing=['integritySha256'], extra=[]",
+        }
+    ]

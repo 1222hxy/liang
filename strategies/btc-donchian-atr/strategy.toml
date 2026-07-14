@@ -1,0 +1,80 @@
+schema = "liang.strategy-bundle"
+schema_version = 1
+id = "btc-donchian-atr"
+name = "BTC Donchian ATR"
+description = "Causal BTC futures trend following with Donchian breakouts and ATR risk sizing."
+interface = "ctx-v1"
+
+[market]
+supported = ["futures"]
+default = "futures"
+
+[timeframes]
+supported = ["4h"]
+default = "4h"
+
+[universe]
+configurable = false
+default = ["BTCUSDT"]
+min_size = 1
+max_size = 1
+
+[risk]
+mode = "dynamic"
+clip_policy = "auto"
+
+[parameters.entry_lookback]
+type = "integer"
+title = "Entry channel"
+default = 55
+minimum = 5
+maximum = 120
+step = 1
+
+[parameters.exit_lookback]
+type = "integer"
+title = "Exit channel"
+default = 20
+minimum = 2
+maximum = 60
+step = 1
+
+[parameters.atr_period]
+type = "integer"
+title = "ATR period"
+default = 20
+minimum = 2
+maximum = 60
+step = 1
+
+[parameters.atr_stop_multiple]
+type = "number"
+title = "ATR stop multiple"
+default = 2.5
+minimum = 1.0
+maximum = 6.0
+step = 0.25
+
+[parameters.risk_per_trade]
+type = "number"
+title = "Equity risk per trade"
+default = 0.0075
+minimum = 0.001
+maximum = 0.02
+step = 0.0005
+
+[parameters.max_target_fraction]
+type = "number"
+title = "Maximum notional fraction"
+default = 0.8
+minimum = 0.1
+maximum = 1.0
+step = 0.05
+
+[parameters.cooldown_bars]
+type = "integer"
+title = "Cooldown bars"
+default = 3
+minimum = 0
+maximum = 20
+step = 1

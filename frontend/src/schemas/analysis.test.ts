@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { analysisReportSchema } from './analysis'
+import { analysisReportSchema, datasetsResponseSchema } from './analysis'
 
 describe('analysisReportSchema custom series', () => {
   it('preserves custom points and unknown additive series fields', () => {
@@ -50,5 +50,23 @@ describe('analysisReportSchema custom series', () => {
     })
     expect(report.runtime?.runConfig).toEqual({ executionMode: 'bar', marginMode: 'isolated' })
     expect(report.riskEnforcementStatus).toBe('enforced')
+  })
+})
+
+describe('datasetsResponseSchema', () => {
+  it('accepts a warehouse dataset without a current error', () => {
+    const response = datasetsResponseSchema.parse({
+      datasets: [{ name: 'BTCUSDT · spot', path: 'data/bars/spot/BTCUSDT', error: null }],
+      inventory: {
+        binanceKlines: [],
+        csvKlines: [],
+        hftDatasets: [],
+        l1Datasets: [],
+        rawFeeds: [],
+        warehouseBars: [{ name: 'BTCUSDT · spot', path: 'data/bars/spot/BTCUSDT', error: null }],
+      },
+    })
+
+    expect(response.inventory.warehouseBars[0].error).toBeNull()
   })
 })
