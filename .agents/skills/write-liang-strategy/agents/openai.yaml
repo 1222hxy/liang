@@ -1,4 +1,0 @@
-interface:
-  display_name: "Write Liang Strategy"
-  short_description: "Create and validate Liang Strategy Bundles"
-  default_prompt: "Use $write-liang-strategy to create a validated ctx-v1 Strategy Bundle for Liang from my strategy idea."
