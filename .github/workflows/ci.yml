@@ -46,7 +46,7 @@ jobs:
         run: python scripts/check_docs.py
 
       - name: Run pytest suite
-        run: pytest -q
+        run: python -m pytest -q
 
       - name: Smoke-test zero-API-key offline demo
         run: python scripts/run_offline_demo.py --no-write
