@@ -1,5 +1,6 @@
 import asyncio
 import json
+import shutil
 import threading
 import time
 import zipfile
@@ -44,6 +45,15 @@ from liang.futures_adapter import (
     normalize_futures_trade,
 )
 from liang.network import ensure_binance_no_proxy
+
+
+@pytest.fixture(autouse=True)
+def _clean_api_tmp_dirs():
+    tmp_root = Path(".tmp").resolve()
+    yield
+    if tmp_root.is_dir():
+        for directory in tmp_root.glob("test-api-*"):
+            shutil.rmtree(directory, ignore_errors=True)
 
 
 def test_backtest_stream_broadcasts_terminal_event_to_every_subscriber():

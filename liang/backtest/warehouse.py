@@ -169,16 +169,44 @@ def write_month(
     if len(months) != 1:
         raise ValueError("write_month rows must belong to one UTC month")
     month = months.pop()
+    deduped = list({row["time"]: row for row in normalized}.values())
     directory = _symbol_dir(root, normalized_symbol, normalized_market)
     directory.mkdir(parents=True, exist_ok=True)
     destination = directory / f"{month}.parquet"
     temp = directory / f".{month}.{uuid.uuid4().hex}.parquet.tmp"
+    staging_csv = directory / f".{month}.{uuid.uuid4().hex}.staging.csv"
     connection = duckdb.connect()
     try:
         _create_table(connection)
-        connection.executemany(
-            f"INSERT OR REPLACE INTO incoming VALUES ({', '.join('?' for _ in BAR_COLUMNS)})",
-            [tuple(row[column] for column in BAR_COLUMNS) for row in normalized],
+        staging_csv.write_text(
+            "\n".join(
+                f"{row['time']},{row['open']!r},{row['high']!r},{row['low']!r},"
+                f"{row['close']!r},{row['volume']!r},{row['quoteVolume']!r},"
+                f"{row['trades']},{row['takerBuyVolume']!r}"
+                for row in deduped
+            ) + "\n",
+            encoding="utf-8",
+        )
+        connection.execute(
+            """
+            INSERT OR REPLACE INTO incoming
+            SELECT * FROM read_csv(
+                ?,
+                header=false,
+                columns={
+                    'time': 'BIGINT',
+                    'open': 'DOUBLE',
+                    'high': 'DOUBLE',
+                    'low': 'DOUBLE',
+                    'close': 'DOUBLE',
+                    'volume': 'DOUBLE',
+                    'quoteVolume': 'DOUBLE',
+                    'trades': 'BIGINT',
+                    'takerBuyVolume': 'DOUBLE'
+                }
+            )
+            """,
+            [str(staging_csv)],
         )
         if destination.exists():
             connection.execute(
@@ -197,6 +225,7 @@ def write_month(
     finally:
         connection.close()
         temp.unlink(missing_ok=True)
+        staging_csv.unlink(missing_ok=True)
 
     manifest_path = directory / "_manifest.json"
     manifest = _read_manifest(

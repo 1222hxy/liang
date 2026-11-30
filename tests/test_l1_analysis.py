@@ -1,13 +1,18 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 from liang.backtest.analysis import generate_l1_analysis_bundle
 from liang.marketdata.l1 import ParquetEventWriter, inventory_l1_datasets
 
 
-HELPER = Path(__file__).resolve().parents[1] / "bin" / "l1-parquet.exe"
+HELPER = (
+    Path(__file__).resolve().parents[1]
+    / "bin"
+    / ("l1-parquet.exe" if os.name == "nt" else "l1-parquet")
+)
 
 
 def test_l1_dataset_runs_runtime_strategy_and_writes_standard_report(tmp_path: Path) -> None:

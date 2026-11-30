@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -15,7 +16,11 @@ from liang.marketdata.l1.storage import (
 )
 
 
-HELPER = Path(__file__).resolve().parents[1] / "bin" / "l1-parquet.exe"
+HELPER = (
+    Path(__file__).resolve().parents[1]
+    / "bin"
+    / ("l1-parquet.exe" if os.name == "nt" else "l1-parquet")
+)
 
 
 def _row(
