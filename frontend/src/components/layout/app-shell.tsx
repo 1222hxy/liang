@@ -17,8 +17,8 @@ function Brand() {
         <span className="absolute size-2 rounded-full bg-current" />
       </span>
       <span className="min-w-0">
-        <strong className="block text-[0.94rem] leading-5 font-semibold tracking-[-0.02em]">Liang</strong>
-        <small className="block truncate text-[0.69rem] text-muted-foreground">Quantitative system</small>
+        <strong className="block text-[0.94rem] leading-5 font-semibold tracking-[-0.02em]">LiangQuant</strong>
+        <small className="block truncate text-[0.69rem] text-muted-foreground">Quant Research Workbench</small>
       </span>
     </NavLink>
   )

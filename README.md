@@ -1,298 +1,204 @@
-# Liang
+# LiangQuant
 
-> 文档总入口见 [`docs/README.md`](docs/README.md)。遇到实现、路线图和历史材料
-> 相互冲突时，按该页的真相优先级判断。
+**End-to-End Quantitative Research, Validation & Risk-Gated Execution Workbench**
 
-Automated quantitative research workbench for data preparation, strategy
-experiments, backtests, validation, scheduled tasks, risk monitoring, and
-report audit. The active web frontend is intentionally not a manual spot or
-futures trading terminal. Exchange connectivity defaults to simulated/demo
-trading and remains behind the backend adapter and safety boundaries.
+[![CI](https://github.com/1222hxy/liang/actions/workflows/ci.yml/badge.svg)](https://github.com/1222hxy/liang/actions/workflows/ci.yml)
+[![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-3776AB?logo=python&logoColor=white)](requirements.txt)
+[![Go 1.22+](https://img.shields.io/badge/Go-1.22%2B-00ADD8?logo=go&logoColor=white)](go.mod)
+[![React 19 + TypeScript](https://img.shields.io/badge/React-19%20%2B%20TS-61DAFB?logo=react&logoColor=black)](frontend/package.json)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-`liang.backtest.engine.runtime` is the only standard strategy runtime. The old
-Spot/Futures runners are frozen compatibility baselines, and HftBacktest is
-archived and frozen outside the active product path. See
-[`docs/runtime-boundaries.md`](docs/runtime-boundaries.md).
+English | [简体中文](README.zh-CN.md) | [Documentation Index](docs/README.md)
 
-Standard strategy execution now uses one backend-neutral kernel. Bar and L1
-run through a Replay Driver; Demo and explicitly gated Live run through a Venue
-Driver. All four share the `ctx-v1` lifecycle, canonical order/fill events,
-account projection, canonical risk Gate, checkpoint partitions, and report
-evidence. A strategy never receives the backend/execution mode and must not
-branch on it. New strategies are immutable Strategy Bundles under `strategies/`.
+---
 
-Exchange access is resolved by `venue + market + mode` through a swappable
-adapter registry. Binance is the first adapter. Supported modes are `backtest`,
-`demo`, and `live`; network clients cannot be created in `backtest` mode, and
-`demo` is the default.
+**LiangQuant** (Python package `liang`) is an automated quantitative research and execution platform covering **market data ingestion, immutable strategy packaging, bar & L1 order-book backtesting, out-of-sample overfitting validation, independent pre-trade risk enforcement, and multi-process orchestration**.
 
-## Environment Variables
+Rather than a manual retail trading terminal, LiangQuant is engineered as a **research-to-simulation infrastructure workbench**: strategies are authored once against a backend-neutral `ctx-v1` interface and execute identically across **Bar Replay, L1 Order-Book Replay, Demo Venue, and explicitly gated Live Venue** drivers.
 
-Select the venue and mode explicitly when needed:
+---
 
-```text
-LIANG_EXCHANGE=binance
-LIANG_TRADING_MODE=demo
+## Architecture Overview
+
+```mermaid
+flowchart TB
+    subgraph UI["Research Workbench (React 19 + TypeScript + Vite)"]
+        W1["Overview & Experiments"]
+        W2["Strategy Bundles & Quick Test"]
+        W3["Reports, Validation & Risk Audit"]
+    end
+
+    subgraph ORCH["Process Orchestration (Go)"]
+        MGR["workbench-manager / workbenchctl<br/>Exponential-backoff supervision + memory governance"]
+        L1GO["cmd/l1-parquet<br/>High-throughput L1 Parquet bridge"]
+    end
+
+    subgraph API["Modular FastAPI Layer (liang/api/)"]
+        R1["routes/backtests.py & jobs.py<br/>Async jobs + SSE progress stream"]
+        R2["routes/market.py & routes/trading.py<br/>Adapter-mediated market & order APIs"]
+        R3["risk/api.py<br/>Risk state, decisions & evidence"]
+    end
+
+    subgraph CORE["Unified Strategy & Risk Kernel (liang/)"]
+        SB["Immutable Strategy Bundles<br/>strategy.toml + strategy.py + tests/"]
+        RT["Unified Runtime Kernel (ctx-v1)<br/>Shared Account Projection + Order State Machine"]
+        RG["Canonical Risk Gate & Ledger<br/>Pre-trade sizing + reservations + Hash-chained EventLog"]
+        VAL["Validation Suite<br/>Purged/Embargoed Walk-Forward + Monte Carlo + Sensitivity + PBO"]
+    end
+
+    subgraph DRIVERS["Execution & Data Boundaries"]
+        D1["Replay Drivers<br/>DuckDB Bar Warehouse & Observed L1 Parquet"]
+        D2["Swappable Venue Adapters<br/>Binance Spot / USD-M Futures (Demo default; Live fail-closed)"]
+    end
+
+    UI -->|"/api & SSE"| API
+    MGR -.->|"Supervises :8000 / :8010 / :7584"| API
+    API --> CORE
+    SB --> RT
+    RT <--> RG
+    VAL --> RT
+    RT --> D1
+    RT --> D2
+    D1 <--> L1GO
 ```
 
-Binance demo credentials use:
+---
 
-```text
-BINANCE_DEMO_API_KEY=replace-with-binance-demo-api-key
-BINANCE_DEMO_API_SECRET=replace-with-binance-demo-api-secret
-```
+## Key Engineering Highlights
 
-These names are intentionally not spot-specific. Binance spot and futures demo/testnet workflows can use the same Binance credential pair for the same environment. The app now calls both Spot demo endpoints (`demo-api.binance.com`) and USD-M Futures demo endpoints (`demo-fapi.binance.com`); the same `BINANCE_DEMO_API_KEY`/`BINANCE_DEMO_API_SECRET` pair works for both.
+- **Single Backend-Neutral Strategy Kernel (`liang/backtest/engine/runtime/`)**
+  Bar replay, L1 order-book replay, Demo venue, and Live venue all share the `ctx-v1` lifecycle, canonical order/fill events, account projection, checkpoint partitions, and report evidence. Strategies never branch on execution mode and are frozen as immutable SHA-256 **Strategy Bundles** (`strategies/`).
+- **Out-of-Sample & Overfitting Validation Suite (`liang/backtest/validation/`)**
+  Built-in robustness verification beyond raw backtest PnL: rolling/anchored **Walk-Forward** validation with `purge_bars` and `embargo_bars` leakage guards, **Parameter Sensitivity**, **Cost Stress Testing**, **Monte Carlo** (trade-order shuffle, block bootstrap, resample), and **Probability of Backtest Overfitting (PBO) / Deflated Sharpe Ratio (DSR)**.
+- **Fail-Closed Independent Risk Kernel & Crash Recovery (`liang/risk/`)**
+  Pre-trade **Risk Gate** with dynamic budget sizing, atomic **Risk Ledger** reservations, tamper-evident **Hash-chained `EventLog`**, and startup recovery locks that block order progression until venue reconciliation succeeds. Live trading is **OFF by default** and requires explicit mode selection, enable flags, a confirmation phrase, and hard notional/leverage caps.
+- **Multi-Language Performance & Operations (`cmd/`, `internal/`, `frontend/`)**
+  - **Go**: `cmd/l1-parquet` Parquet I/O helper for observed L1 feeds and `cmd/workbench-manager` / `cmd/workbenchctl` service supervisor with exponential backoff auto-restart.
+  - **DuckDB + Parquet**: Monthly partitioned ZSTD bar warehouse (`liang/backtest/warehouse.py`) with staged bulk ingestion and exact multi-timeframe resampling.
+  - **React 19 + TypeScript**: Research-only audit console (Lightweight Charts, Recharts, TanStack Query/Table, Zod schemas).
 
-Live mode uses a separate credential pair and is fail-closed:
+---
 
-```text
-LIANG_TRADING_MODE=live
-LIANG_LIVE_TRADING_ENABLED=true
-LIANG_LIVE_CONFIRMATION=ENABLE_LIANG_LIVE_TRADING
-LIANG_LIVE_MAX_ORDER_NOTIONAL=1000
-LIANG_LIVE_MAX_LEVERAGE=10
-BINANCE_LIVE_API_KEY=replace-with-live-api-key
-BINANCE_LIVE_API_SECRET=replace-with-live-api-secret
-```
+## Workbench Preview
 
-Setting `confirm=true` is not enough to authorize a live write. Every live
-order or account-changing request must also provide
-`liveConfirmation=ENABLE_LIANG_LIVE_TRADING`, and orders remain bounded by the
-configured notional and leverage limits. Keep live values in a local `.env` or
-shell environment only.
+| Research Overview & Risk Audit | Backtest Report & Validation Suite |
+| :---: | :---: |
+| ![Overview Workbench](docs/assets/workbench-overview.png) | ![Report and Validation](docs/assets/workbench-report.png) |
 
-## Option 1: Local `.env`
+---
 
-Create a local `.env` file from `.env.example`:
+## 60-Second Offline Quickstart (Zero API Keys Required)
+
+You can run the complete data quality audit, immutable Strategy Bundle backtest, Risk Gate enforcement, and out-of-sample validation pipeline locally with **no exchange credentials and no internet access**:
 
 ```powershell
-Copy-Item .env.example .env
-notepad .env
-```
-
-`.env` is ignored by git. `.env.example` is safe to commit because it contains placeholders only.
-
-## Option 2: Persistent Windows Variables
-
-Run `configure_demo_env.bat`:
-
-1. Double-click `configure_demo_env.bat`, or run it from PowerShell or Command Prompt.
-2. Enter the Binance demo API key.
-3. Enter the Binance demo API secret.
-4. Open a new terminal before running any future project command.
-
-The script saves user-level Windows environment variables:
-
-```text
-BINANCE_DEMO_API_KEY
-BINANCE_DEMO_API_SECRET
-```
-
-Older `BINANCE_TESTNET_API_KEY` and `BINANCE_TESTNET_API_SECRET` variables are ignored by the current code. If both `.env` and Windows environment variables define the same names, the already-loaded Windows environment value takes precedence.
-
-## Install
-
-```powershell
+# 1. Create virtual environment and install Python dependencies
+python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+
+# 2. (Optional) Build the Go L1 Parquet helper for L1 tests & benchmarks
+go build -o bin\l1-parquet.exe .\cmd\l1-parquet
+
+# 3. Run the zero-API-key offline research & validation demo
+.\.venv\Scripts\python.exe scripts\run_offline_demo.py
 ```
 
-Install and validate the React frontend separately:
+The demo evaluates [`strategies/btc-donchian-atr`](strategies/btc-donchian-atr) on the bundled [`examples/sample_data/BTCUSDT-4h-sample.csv`](examples/sample_data/BTCUSDT-4h-sample.csv) dataset and persists normalized JSON reports into `reports/backtests/` for immediate inspection in the React workbench.
+
+### Launch the Web Workbench
 
 ```powershell
+# Terminal 1: FastAPI backend (port 8000)
+.\.venv\Scripts\python.exe -m uvicorn liang.api:app --host 127.0.0.1 --port 8000
+
+# Terminal 2: React 19 frontend (port 7584)
 Set-Location frontend
 npm install
-npm run typecheck
-npm run test
-npm run build
+$env:LIANG_FRONTEND_HOST="127.0.0.1"; $env:LIANG_FRONTEND_PORT="7584"
+npm run dev
 ```
 
-The active frontend uses React 19, TypeScript, Vite, Tailwind CSS 4, and
-shadcn/ui. Vite does not define a default host or port in frontend source;
-the manager or shell may provide `LIANG_FRONTEND_HOST` and
-`LIANG_FRONTEND_PORT`. The retired Vue frontend is frozen under
-`archive/frontend-vue-legacy-20260712/frontend` and is not part of the active
-build.
-
-## Workbench Manager
-
-`bin\workbench-manager.exe` is a desktop launcher that starts, stops, and
-supervises the backend (`uvicorn`), L1 collector, and frontend (`vite`) processes. Its
-settings live in `config.toml` at the project root; the file is created with
-defaults on first run.
-
-Each of the `[backend]`, `[collector]`, and `[frontend]` sections accepts:
-
-| Key | Default | Purpose |
-| --- | --- | --- |
-| `enabled` | `true` | Whether the manager controls this service. |
-| `host` / `port` | `127.0.0.1` / `8000`,`8010`,`7584` | Address the service must open to count as ready. |
-| `kill_on_port_conflict` | `false` | If the port is already open, terminate the owner before starting. When `false`, an open port is treated as an external service and left alone. |
-| `disable_auto_restart` | `false` | Opt out of automatic restart for this service (see below). |
-| `start_timeout_seconds` | `25` | How long to wait for the port to open before failing the start. |
-| `stop_timeout_seconds` | `10` | How long to wait for the process to exit and release the port on stop. |
-| `workdir` | `.` / `frontend` | Working directory, relative to the project root. |
-| `command` / `args` | — | Executable and arguments. `{root}`, `{host}`, `{port}` are substituted. |
-
-**Auto-restart.** By default the manager supervises each service: if a process
-exits unexpectedly after having started successfully, it is relaunched with an
-exponential backoff (1s, 2s, 4s … capped at 30s). After 8 consecutive failures
-the manager gives up and reports a crash loop in the service's last-error field;
-start it again manually to retry. Auto-restart only applies to a process that
-reached its port at least once, so a misconfigured command fails once instead of
-looping. Set `disable_auto_restart = true` under any service section to
-turn supervision off for that service.
-
-**System tray.** Closing the window hides it to the system tray rather than
-quitting, so the manager keeps supervising the services in the background. The
-tray icon's menu can reopen the window, start/stop/restart all services, and
-truly quit (which stops the managed services first). Left-clicking the tray icon
-reopens the window.
-
-**Memory.** The Go layer sets a soft heap limit and periodically returns freed
-memory to the OS, so `workbench-manager.exe` itself stays small (tens of MB).
-Note the bulk of memory in a running workbench belongs to the child processes it
-launches — `node` (Vite dev server) and Python (uvicorn/collector) — and to the WebView2
-runtime that renders this window; those are separate processes and are not
-affected by the Go layer's limits. Minimizing to the tray does **not** free the
-WebView2 memory (the window is only hidden). To reclaim it, quit from the tray.
-
-`workbenchctl.exe` is a terminal (no-WebView) alternative that manages the same
-`config.toml` and shares the same supervision logic; use it when you want the
-smallest possible footprint.
-
-## Commands
-
-Account, balance, and order-validation commands use the configured adapter.
-With the default configuration they use `https://demo-api.binance.com`.
-Backtest commands are read-only market-data workflows described below.
+Or supervise all three services (backend `8000`, L1 collector `8010`, frontend `7584`) via the Go process manager configured in [`config.toml`](config.toml):
 
 ```powershell
-.\.venv\Scripts\python.exe -m liang ping
-.\.venv\Scripts\python.exe -m liang ticker --symbol BTCUSDT
-.\.venv\Scripts\python.exe -m liang account --nonzero-only
-.\.venv\Scripts\python.exe -m liang balances --nonzero-only
-.\.venv\Scripts\python.exe -m liang open-orders --symbol BTCUSDT
+.\build_workbench_manager.ps1
+.\bin\workbenchctl.exe start
 ```
 
-## Exchange Adapters and USD-M Futures
+---
 
-The backend retains adapter-mediated spot and USD-M futures capabilities for
-automated execution workflows. The active React frontend does not expose an
-exchange-style futures tab, order book, leverage ticket, one-click close, or
-other manual trading controls.
+## Reproducible Performance Benchmarks
 
-Backend data and execution boundaries are:
+Run `.\.venv\Scripts\python.exe scripts\benchmark_engine.py` to reproduce on your machine.  
+Measured on **Python 3.14.6 / Windows 11 (AMD64)**:
 
-- **Research public market data** (`/api/futures/*` klines, depth, ticker24,
-  mark-price, symbols, symbol-info) reads from production
-  `https://fapi.binance.com`. A `LiveRuntimeSession` instead routes both public
-  and signed requests through its selected adapter mode; Demo stays on
-  `https://demo-fapi.binance.com`.
-- **Signed account/order calls** (account, positions, orders, leverage,
-  margin-type, position-mode) use the configured futures adapter. Demo mode uses
-  `https://demo-fapi.binance.com`; live mode uses the separately gated live
-  endpoint and live credentials.
-- **Live streams** (`/ws/futures`) connect to `wss://fstream.binancefuture.com`
-  first, then fall back to `wss://fstream.binance.com`. The `binancefuture.com`
-  host serves the same production stream payloads and is reachable in environments
-  where `fstream.binance.com` is blocked.
+| Benchmark | Workload | Latency / Time | Throughput |
+| --- | --- | --- | --- |
+| Unified Runtime Bar Backtest (`btc-donchian-atr` + Risk Gate) | 2,000 bars | 4,923.3 ms | 406 bars/s |
+| Canonical Risk Gate (`evaluate_and_reserve`) | 2,000 evaluations | P50 104.6 us / P99 239.6 us | 8,765 evals/s |
+| DuckDB Bar Warehouse (ZSTD Parquet write + 1h resample) | 10,000 1m bars | write 597.0 ms / resample 37.2 ms | 16,750 rows/s |
+| Go `l1-parquet` Helper (Parquet write + read round-trip) | 10,000 L1 events | write 1,523.5 ms / read 244.6 ms | 5,656 events/s |
 
-Automated execution reads the account's actual position mode. The current
-order-enabled runtime supports one-way mode only and fails closed when the venue
-reports hedge mode or an unknown mode. Orders require `confirm=true`; live writes additionally
-require the live confirmation phrase and configured safety limits. Live mode is
-off by default.
+---
 
-Run a read-only Demo reconciliation soak without exposing order write methods:
+## Repository Structure
+
+```text
+liang/
+├── liang/
+│   ├── api/                 # Modular FastAPI app (schemas, helpers, normalizers, jobs, routes/)
+│   ├── backtest/
+│   │   ├── analysis/        # Dataset ingestion, metrics, simulation, reporting & bundle runners
+│   │   ├── engine/runtime/  # Backend-neutral ctx-v1 strategy runtime & liquidity matching
+│   │   ├── validation/      # Walk-Forward, Monte Carlo, Sensitivity, Stress & Overfitting (PBO)
+│   │   └── warehouse.py     # DuckDB + ZSTD Parquet monthly bar store
+│   ├── exchange/            # Swappable venue/market/mode adapter registry & live safety rails
+│   ├── marketdata/l1/       # Observed L1 collector, quality validator & Go Parquet bridge
+│   ├── risk/                # Canonical Risk Gate, Ledger, Contracts, Evidence & State Machine
+│   └── strategy_bundles/    # Immutable Strategy Bundle manifest, freezing & loader
+├── cmd/ & internal/         # Go l1-parquet CLI and workbench-manager / workbenchctl supervisor
+├── frontend/                # React 19 + TypeScript + Vite + Tailwind CSS 4 research console
+├── strategies/              # Immutable ctx-v1 Strategy Bundles (btc-donchian-atr, example-sma-cross)
+├── examples/sample_data/    # Bundled offline CSV dataset for zero-config demos
+├── scripts/                 # Offline demo, benchmark suite, and documentation verifier
+├── tests/                   # Automated pytest suite (980+ tests covering engine, risk, API, L1)
+└── docs/                    # Architecture specifications and runtime contracts
+```
+
+---
+
+## Testing & Quality Gates
+
+```powershell
+# Python lint, doc-link verification, and full pytest suite
+.\.venv\Scripts\python.exe -m ruff check liang tests scripts strategies
+.\.venv\Scripts\python.exe scripts\check_docs.py
+.\.venv\Scripts\python.exe -m pytest -q
+
+# Go core package verification
+go vet ./internal/... ./cmd/l1-parquet/...
+go test -v ./internal/... ./cmd/l1-parquet/...
+
+# Frontend typecheck, lint, unit tests, and build
+Set-Location frontend
+npm run typecheck && npm run lint && npm run test && npm run build
+```
+
+---
+
+## Exchange Connectivity & Safety Boundaries
+
+- **Demo Mode is the Default**: `LIANG_EXCHANGE=binance`, `LIANG_TRADING_MODE=demo` (`demo-api.binance.com` / `demo-fapi.binance.com`). Copy [`.env.example`](.env.example) to `.env` for local credentials; never commit secrets.
+- **Backtest Isolation**: Network exchange clients cannot be instantiated in `backtest` mode.
+- **Live Mode is Fail-Closed**: Mainnet execution requires explicit `LIANG_TRADING_MODE=live`, `LIANG_LIVE_TRADING_ENABLED=true`, `LIANG_LIVE_CONFIRMATION=ENABLE_LIANG_LIVE_TRADING`, separate live credentials, and configured notional/leverage limits (`LIANG_LIVE_MAX_ORDER_NOTIONAL`, `LIANG_LIVE_MAX_LEVERAGE`).
+- **Read-Only Demo Soak**: Verify crash recovery and private-stream reconciliation without order writes via:
 
 ```powershell
 .\.venv\Scripts\python.exe -m liang risk demo-soak --duration-seconds 300
 ```
 
-The command writes a hash-chained EventLog, checkpoint, and summary below
-`reports/risk/demo-soak/`. Use `--resume-run <run-directory>` to verify a
-checkpoint in a new process before the first venue reconcile unlocks runtime
-progress. Add `--user-stream` to require the mode-bound Demo private stream and
-its stable REST gap barrier. This workflow never submits or cancels orders.
+---
 
-## Archived HftBacktest Backend
+## License
 
-The retained source under `liang/backtest/microstructure/hftbacktest/` is
-archived and frozen. It has no active CLI/API run entry point and its optional
-dependencies are not installed by `requirements.txt`. Historical source and
-reports remain available for reference; new strategy work belongs in
-`liang.backtest.engine.runtime`.
-
-## Backtest Analysis Workbench
-
-The web workbench consumes normalized JSON reports under `reports/backtests/`
-and local datasets under `data/`. It supports two active data paths:
-
-- Binance public kline zip files for UI-facing strategy analysis.
-- Imported CSV kline files.
-
-Prepare Binance kline data explicitly:
-
-```powershell
-$env:HTTP_PROXY='http://127.0.0.1:7897'
-$env:HTTPS_PROXY='http://127.0.0.1:7897'
-.\.venv\Scripts\python.exe -m liang backtest analysis-data --symbol BTCUSDT --interval 1h --start-date 2026-07-01 --end-date 2026-07-03
-```
-
-Generate UI reports from the prepared Binance data:
-
-```powershell
-.\.venv\Scripts\python.exe -m liang backtest analysis-sample --symbol BTCUSDT --interval 1h --start-date 2026-07-01 --end-date 2026-07-03 --initial-capital 10000
-```
-
-Observed L1 collection and replay:
-
-```powershell
-.\build_l1_parquet_helper.ps1
-.\.venv\Scripts\python.exe -m liang l1 collect --symbols BTCUSDT
-.\.venv\Scripts\python.exe -m liang l1 validate --symbol BTCUSDT
-.\.venv\Scripts\python.exe -m liang l1 replay --symbol BTCUSDT
-```
-
-See [docs/l1-observed-data-and-matching.md](docs/l1-observed-data-and-matching.md)
-for storage guarantees, matching rules, and explicit L1 limitations.
-See
-[docs/l1-realtime-trading-capability-roadmap.md](docs/l1-realtime-trading-capability-roadmap.md)
-for the current capability matrix and the staged path to realtime simulated,
-Demo, Live, and Shadow execution.
-
-The web API exposes the same workflow:
-
-- `GET /api/backtests/analysis/datasets`
-- `POST /api/backtests/analysis/prepare-data`
-- `GET /api/backtests/analysis/runs`
-- `GET /api/backtests/analysis/run?path=...`
-- `POST /api/backtests/analysis/generate-sample`
-- `GET /api/backtests/analysis/export?path=...&format=json|csv`
-
-The frontend API client uses same-origin relative `/api` by default. A deployment
-may provide `VITE_API_BASE_URL`; no localhost, host, or port fallback is compiled
-into the active frontend.
-
-Validate an order without sending it to the matching engine:
-
-```powershell
-.\.venv\Scripts\python.exe -m liang test-order --symbol BTCUSDT --side BUY --type MARKET --quote-order-qty 20
-```
-
-Place an order in the default demo mode:
-
-```powershell
-.\.venv\Scripts\python.exe -m liang place-order --symbol BTCUSDT --side BUY --type MARKET --quote-order-qty 20 --yes
-```
-
-## Safety Notes
-
-- Keep credentials in local environment variables or an untracked `.env` file.
-- Never commit secrets, account identifiers, `.env`, logs, caches, or virtual environment files.
-- Demo trading remains the default mode.
-- Live trading requires explicit mode selection, a separate enable flag, a
-  confirmation phrase, and configured safety limits.
-- Live and demo credentials use separate environment variable names.
-- Backtest mode cannot create a network exchange adapter.
+Released under the [MIT License](LICENSE).

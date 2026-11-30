@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 ACTIVE_DOCS = (
     Path("README.md"),
-    Path("CLAUDE.md"),
+    Path("README.zh-CN.md"),
     Path("frontend/README.md"),
     Path("docs/README.md"),
     Path("docs/runtime-boundaries.md"),
@@ -155,7 +155,6 @@ def _check_config_ports(errors: list[str]) -> None:
     }
     for relative in (
         Path("README.md"),
-        Path("CLAUDE.md"),
         Path("docs/system-design/00-overview.md"),
         Path("docs/system-design/04-orchestration.md"),
     ):
