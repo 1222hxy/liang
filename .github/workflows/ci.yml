@@ -1,0 +1,99 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  python:
+    name: Python (Lint, Docs, Pytest, Offline Demo)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go (for l1-parquet helper)
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+
+      - name: Build l1-parquet helper
+        run: |
+          mkdir -p bin
+          go build -o bin/l1-parquet ./cmd/l1-parquet
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: requirements.txt
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Lint with Ruff
+        run: ruff check liang tests scripts strategies
+
+      - name: Verify documentation links and contracts
+        run: python scripts/check_docs.py
+
+      - name: Run pytest suite
+        run: pytest -q
+
+      - name: Smoke-test zero-API-key offline demo
+        run: python scripts/run_offline_demo.py --no-write
+
+  go:
+    name: Go (L1 Parquet & Manager Core)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+
+      - name: Vet and test Go packages
+        run: |
+          go vet ./internal/... ./cmd/l1-parquet/...
+          go test -race -v ./internal/... ./cmd/l1-parquet/...
+
+  frontend:
+    name: Frontend (Typecheck, Lint, Vitest, Build)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Run unit tests
+        run: npm run test
+
+      - name: Build production bundle
+        run: npm run build
