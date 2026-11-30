@@ -14,7 +14,7 @@
 本文保留一次完整的外部底座评估，供未来比较架构、设计 provider contract、构造
 parity/golden test 和评估迁移成本。它不是现行规范；当前事实和实施方向以
 [运行时边界](../runtime-boundaries.md)、风险路线、代码和测试为准。任何未来评估也不得
-降低 [`AGENTS.md`](../../AGENTS.md) 中的 exchange adapter、Demo 默认和 Live 安全约束。
+降低 [根 README](../../README.md) 中的 exchange adapter、Demo 默认和 Live 安全约束。
 
 ## 1. 原始备选方案摘要（冻结）
 

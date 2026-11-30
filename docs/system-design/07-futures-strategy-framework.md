@@ -322,7 +322,7 @@ register_strategy(MyFundingCarry.id, lambda p: MyFundingCarry(p))
 
 ### 8.3 mark price vs last price 一以贯之【约束】
 
-盈亏、保证金率、强平**一律用 mark price**；成交价用「盘口/开盘价 + 滑点」。两者不能混——混了强平会被 last price 插针误触发，正是 mark price 要防的。见 [finance-quant.md §6](../../.claude/skills/chief-architect/references/finance-quant.md)。
+盈亏、保证金率、强平**一律用 mark price**；成交价用「盘口/开盘价 + 滑点」。两者不能混——混了强平会被 last price 插针误触发，正是 mark price 要防的。
 
 ---
 
