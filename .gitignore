@@ -1,3 +1,4 @@
+# Python
 .venv/
 __pycache__/
 *.py[cod]
@@ -6,11 +7,23 @@ pytest-cache-files-*/
 .tmp/
 .mypy_cache/
 .ruff_cache/
+
+# Environment & Secrets
 .env
 .env.*
 !.env.example
+
+# Logs & Local Tooling
 *.log
 Typora_Hook_Log.txt
+.mindfs/
+.claude/
+.agents/
+AGENTS.md
+CLAUDE.md
+cloc
+
+# Runtime Data & Reports
 /docs/external/
 data/
 reports/
@@ -18,10 +31,13 @@ reports/
 !frontend/src/features/data/**
 !frontend/src/features/reports/
 !frontend/src/features/reports/**
+
+# Frontend & Build Artifacts
 frontend/node_modules/
 frontend/dist/
 frontend/playwright-report/
 frontend/test-results/
 bin/*.exe
+bin/*.lnk
 cmd/workbench-manager/frontend/node_modules/
 cmd/workbench-manager/frontend/dist/
