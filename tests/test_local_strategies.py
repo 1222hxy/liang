@@ -233,7 +233,7 @@ def test_source_path_is_frozen_and_preserved_in_report(monkeypatch, tmp_path: Pa
         "    pass\n"
     )
     path = strategy_root / "local.py"
-    path.write_text(source, encoding="utf-8")
+    path.write_text(source, encoding="utf-8", newline="\n")
     monkeypatch.setattr("liang.local_strategies.STRATEGIES_ROOT", strategy_root)
     monkeypatch.setattr("liang.api.ANALYSIS_REPORTS_ROOT", reports_root)
     monkeypatch.setattr("liang.api.DATA_ROOT", data_root)
@@ -250,7 +250,7 @@ def test_source_path_is_frozen_and_preserved_in_report(monkeypatch, tmp_path: Pa
 
     params = report["configSnapshot"]["strategy"]["params"]
     assert params["sourcePath"] == "local.py"
-    assert params["sourceCode"] == source.replace("\n", "\r\n")
+    assert params["sourceCode"] == source
     assert params["sourceKind"] == "local"
     assert params["sourceMtime"].endswith("Z")
     assert report["configSnapshot"]["strategy"]["strategyHash"] == params["sourceSha256"]
